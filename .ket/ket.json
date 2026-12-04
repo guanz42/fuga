@@ -11,7 +11,7 @@
     "contracts_directory": "contracts/data",
     "archive_directory": "archive",
     "entrypoints": [
-      "SKILL.md",
+      "README.md",
       "skills/knowledge/SKILL.md",
       "skills/development/SKILL.md",
       "skills/review/SKILL.md"

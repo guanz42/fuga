@@ -19,7 +19,7 @@
 - **需求 / 设计 / 变更评审前**：读取 `.ket/skills/review/SKILL.md`。
 - **任务研发、缺口登记、先行假设与答复核对**：读取 `.ket/skills/development/SKILL.md`。
 - **建库、规则/ADR 起草、答复回写与任务收尾**：读取 `.ket/skills/knowledge/SKILL.md`。
-- 完整导航与模板路径见 `.ket/SKILL.md` 与 `.ket/templates/`。
+- 完整导航与模板路径见 `.ket/README.md` 与 `.ket/templates/`。
 
 ### 标准执行约束
 

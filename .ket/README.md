@@ -2,6 +2,8 @@
 
 KET 方法版本 0.1.0
 
+本文件是 Fuga 的 KET 项目知识导航入口；可被 Codex 自动加载的标准 Skill 位于 `.agents/skills/ket/SKILL.md`。
+
 ## 协作定位（Agent-Executed, Human-Decided）
 
 - KET 采用 **「Agent 执行、人类拍板」** 协作模式：由 Coding Agent 负责加载上下文、运行校验、维护任务与 `.meta.json` 元数据同步、起草评审报告与知识回写；人类聚焦审阅 `02-review.md` 与拍板业务/架构决策。

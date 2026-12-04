@@ -20,7 +20,7 @@
 - 盲审 Prompt 基线模板：[docs/prompts/code-review.md](docs/prompts/code-review.md)
 - 品牌设计规范：[docs/brand/BRAND.md](docs/brand/BRAND.md)
 - Agent 协作开发约束：[AGENTS.md](AGENTS.md)
-- 研发知识与任务上下文（KET v2）：[.ket/SKILL.md](.ket/SKILL.md)
+- 研发知识与任务上下文（KET v2）：[.ket/README.md](.ket/README.md)
 
 ## 品牌资产
 
