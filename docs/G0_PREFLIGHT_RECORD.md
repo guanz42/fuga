@@ -19,7 +19,7 @@
 | **PF-04** | 子进程退出确认 | **PASS** | 发送 `SIGTERM` 后子进程干净退出。 |
 | **PF-05** | 耗时与用量可见性 | **PASS** | Claude `--output-format json` 返回精确 `total_cost_usd` 与 `usage`；Codex 返回 `tokens used`。 |
 
-## 3. 实测锁定的工程铁律（已合入 PRD v1.3 与技术方案）
+## 3. 实测锁定的工程铁律（已合入 PRD v0.1 与技术方案）
 
 1. **禁止 `/tmp` 存任务目录**：由于 Codex `workspace-write` 默认放行 `/tmp` 和 `$TMPDIR`，任务目录必须位于 `~/.fuga/runs/<task-id>/`。
 2. **禁止从 Codex stdout 直接解析 JSON**：本机 Codex 运行时会触发 `SessionStart` / `UserPromptSubmit` / `Stop` hooks 日志混入 stdout，必须始终通过 `-o <file>` 获取结构化输出。
