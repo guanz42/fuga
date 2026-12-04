@@ -1,0 +1,13 @@
+# Binaries & build artifacts
+/fuga
+/bin/
+*.exe
+*.out
+*.test
+coverage.out
+
+# Local config & runs
+.fuga.json
+.DS_Store
+*.swp
+*.tmp
