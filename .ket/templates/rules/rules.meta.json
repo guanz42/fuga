@@ -1,0 +1,66 @@
+{
+  "schema_version": 2,
+  "document": "rules.md",
+  "capability": "example-capability",
+  "owners": [
+    "@owner"
+  ],
+  "status": "draft",
+  "provenance": "written",
+  "sources": [
+    {
+      "type": "doc",
+      "ref": "docs/example-spec.md",
+      "note": "替换为权威需求文档、PR、Issue 或 Q-ID 来源"
+    }
+  ],
+  "interacting_capabilities": [],
+  "contracts": [],
+  "coverage_check": true,
+  "dimensions": {
+    "channel": [
+      "app",
+      "web"
+    ],
+    "subject_state": [
+      "active",
+      "future",
+      "soft_deleted"
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "active-default",
+      "status": "defined",
+      "when": {
+        "channel": "*",
+        "subject_state": "active"
+      },
+      "summary": "描述各渠道下生效中（active）主体的预期业务行为。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/example-spec.md"
+        }
+      ]
+    },
+    {
+      "id": "future-pending",
+      "status": "undefined",
+      "when": {
+        "channel": "*",
+        "subject_state": "future"
+      },
+      "summary": "待确认未来生效（future）记录是否参与资格判定或清理。"
+    },
+    {
+      "id": "soft-deleted-subject",
+      "status": "undefined",
+      "when": {
+        "channel": "*",
+        "subject_state": "soft_deleted"
+      },
+      "summary": "待确认加锁与清理路径如何处理已软删（soft_deleted）主体。"
+    }
+  ]
+}

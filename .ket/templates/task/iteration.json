@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "task_slug": "example-task",
+  "title": "示例任务",
+  "source_type": "unspecified",
+  "source": null,
+  "owner": null,
+  "status": "in_progress",
+  "stages": [],
+  "knowledge_base_sha": null,
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "example-capability"
+  ],
+  "related_contracts": [],
+  "related_questions": [],
+  "knowledge_refs": [],
+  "closure": null
+}

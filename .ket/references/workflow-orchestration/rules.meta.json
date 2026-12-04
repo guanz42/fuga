@@ -1,0 +1,185 @@
+{
+  "schema_version": 2,
+  "document": "rules.md",
+  "capability": "workflow-orchestration",
+  "owners": [
+    "guanz42"
+  ],
+  "status": "recorded",
+  "provenance": "written",
+  "sources": [
+    {
+      "type": "doc",
+      "ref": "docs/PRD.md",
+      "note": "工作流、FR-02/FR-07/FR-09/FR-10、AC-03/AC-08/AC-11"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/TECH_DESIGN.md",
+      "note": "顺序编排、修订上限、调用预算与质量状态判定"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/IMPLEMENTATION.md",
+      "note": "internal/engine 接口契约与里程碑拆解"
+    },
+    {
+      "type": "doc",
+      "ref": "AGENTS.md",
+      "note": "架构红线、安全底线与提交前检查"
+    },
+    {
+      "type": "question",
+      "ref": "Q-001",
+      "note": "并发 run/resume 的陈旧写锁判定仍待确认"
+    }
+  ],
+  "interacting_capabilities": [
+    "task-state-recovery",
+    "workspace-integrity",
+    "provider-governance",
+    "report-validation"
+  ],
+  "contracts": [],
+  "verified_against": [
+    {
+      "repository_id": "main",
+      "verified_on": "2026-12-04"
+    }
+  ],
+  "coverage_check": true,
+  "dimensions": {
+    "template": [
+      "bug",
+      "feature"
+    ],
+    "gate": [
+      "review_open",
+      "review_clear",
+      "revision_exhausted",
+      "budget_exhausted"
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "bug-review-open",
+      "status": "defined",
+      "when": {
+        "template": "bug",
+        "gate": "review_open"
+      },
+      "summary": "有效代码评审仍有阻塞且未达修订上限时执行定向修复并重新评审。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/PRD.md"
+        }
+      ]
+    },
+    {
+      "id": "bug-review-clear",
+      "status": "defined",
+      "when": {
+        "template": "bug",
+        "gate": "review_clear"
+      },
+      "summary": "无阻塞后在冻结 checkpoint 上验证、重建补丁并交付。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/TECH_DESIGN.md"
+        }
+      ]
+    },
+    {
+      "id": "bug-revision-exhausted",
+      "status": "defined",
+      "when": {
+        "template": "bug",
+        "gate": "revision_exhausted"
+      },
+      "summary": "达到修订上限仍阻塞时暂停为 WAITING_USER，不执行第 3 轮。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/PRD.md"
+        }
+      ]
+    },
+    {
+      "id": "bug-budget-exhausted",
+      "status": "defined",
+      "when": {
+        "template": "bug",
+        "gate": "budget_exhausted"
+      },
+      "summary": "调用预算耗尽时停止模型调用，保留本地只读与导出能力。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/TECH_DESIGN.md"
+        }
+      ]
+    },
+    {
+      "id": "feature-review-open",
+      "status": "defined",
+      "when": {
+        "template": "feature",
+        "gate": "review_open"
+      },
+      "summary": "先完成设计评审闭环，再按代码评审规则处理阻塞项。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/PRD.md"
+        }
+      ]
+    },
+    {
+      "id": "feature-review-clear",
+      "status": "defined",
+      "when": {
+        "template": "feature",
+        "gate": "review_clear"
+      },
+      "summary": "设计与代码评审均无阻塞后按同快照验证与补丁重建交付。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/TECH_DESIGN.md"
+        }
+      ]
+    },
+    {
+      "id": "feature-revision-exhausted",
+      "status": "defined",
+      "when": {
+        "template": "feature",
+        "gate": "revision_exhausted"
+      },
+      "summary": "设计或代码任一阶段达到修订上限即暂停，不得跨阶段借用额度。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/PRD.md"
+        }
+      ]
+    },
+    {
+      "id": "feature-budget-exhausted",
+      "status": "defined",
+      "when": {
+        "template": "feature",
+        "gate": "budget_exhausted"
+      },
+      "summary": "设计与代码共享同一调用预算，耗尽后保留证据等待人工决策。",
+      "sources": [
+        {
+          "type": "doc",
+          "ref": "docs/TECH_DESIGN.md"
+        }
+      ]
+    }
+  ]
+}

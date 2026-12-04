@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "question_id": "Q-001",
+  "document": "Q-001.md",
+  "capability": "workflow-orchestration",
+  "status": "open",
+  "raised_by": "guanz42",
+  "raised_on": "2026-12-04",
+  "owner": "guanz42",
+  "impact_repositories": [
+    "main"
+  ],
+  "interim_assumption": "锁记录进程标识与启动标识；原进程仍存活或无法确认时拒绝并发执行，不做自动抢占。"
+}

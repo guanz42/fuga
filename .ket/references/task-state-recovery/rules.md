@@ -1,0 +1,38 @@
+# 能力规则 — task-state-recovery
+
+## 适用范围与状态流转
+
+覆盖任务状态权威源 `state.json`、追加式审计流 `events.jsonl`、输入与产物哈希、阶段完成判定，以及 `fuga resume` 的最早必要阶段计算。
+
+`state.json` 经 `.tmp → fsync → os.Rename` 原子替换，是恢复与状态判定的唯一权威源；`events.jsonl` 仅用于通知与审计。每次跃迁先原子提交 `state.json`，再追加事件；若两者之间崩溃，下次恢复以 `state.json` 为准并补写 `state_reconciled` 事件。
+
+`task.md` 拆为两个独立哈希：`task_spec`（剔除 `## Verification Command` 区块后的目标/不做事项/验收清单）与 `test_cmd`（验证命令）。`decision.md`、`design.md` 与工作区脏状态分别参与失效判定。恢复起点始终取“首个尚未完成的必要阶段”与“输入变化使之失效的最早阶段”两者中的较早者。
+
+## 决策表
+
+| 场景 ID | 触发条件 | 预期行为 / 待确认内容 | 来源 / Q-ID |
+| --- | --- | --- | --- |
+| `idle-none` | `process_state=idle`, `change_set=none` | 确认原进程组已退出且无输入变化后，从首个尚未有效完成的必要阶段继续；Bug 模板必要阶段为 `dev/review/test`，功能模板为 `design/design-review/dev/review/test`。全部完成时只补做当前候选尚未完成的补丁重建与导出。 | `docs/TECH_DESIGN.md` §5.3 |
+| `idle-task-spec` | `process_state=idle`, `change_set=task_spec` | `task_spec` 或 `decision.md` 变化使设计与实现失效：启用设计时回到 `design`，未启用时回到 `dev`；不得越过尚未完成的更早阶段。 | `docs/TECH_DESIGN.md` §5.3、AC-10 |
+| `idle-test-cmd` | `process_state=idle`, `change_set=test_cmd` | 仅 `test_cmd` 或测试证据规则变化时从 `test` 重跑；保留已有评审与补丁证据，但必须使旧测试结果失效。 | `docs/TECH_DESIGN.md` §5.3、AC-10 |
+| `idle-code-dirty` | `process_state=idle`, `change_set=code_dirty` | 人工手改代码后，恢复起点至少回到 `review`：先为当前工作区创建新 checkpoint，再要求新评审覆盖该快照；拒绝直接跳到 `test`。 | `docs/TECH_DESIGN.md` §5.3、AC-10 |
+| `running-any-change` | `process_state=running`, `change_set=*` | 原执行子进程组仍存活（含父进程已退但同组子进程存活）时拒绝 `resume`，退出 `2` 并保留任务与日志；不向身份未经确认的历史 PGID 发送终止信号。 | `docs/TECH_DESIGN.md` §3.2、AC-09 |
+| `launching-unknown-any-change` | `process_state=launching_or_unknown`, `change_set=*` | `LAUNCHING` 或 `UNKNOWN` 状态一律阻断恢复并退出 `2`。仅已确认系统重新启动可证明旧组已退；对缺少启动标识的历史未知状态，保留现场供人工核实，不得靠重试或编辑计数解除。 | `docs/TECH_DESIGN.md` §3.2、AC-09 |
+
+## 边界与异常
+
+- **事件补齐与去重：** 每次跃迁分配单调递增的 `transition_seq`；恢复时先补齐缺失事件，重复恢复按序号去重，不得产生重复轨迹。
+- **质量状态纯函数：** `ComputeQualityStatus` 只读取绑定当前快照的结构化证据。已有失败验证或重建失败优先 `FAILED`；证据不全为 `PENDING`；有忽略阻塞项为 `ACCEPTED_WITH_RISKS`；全部满足才 `PASSED`。
+- **哈希拆分：** 验证命令变化不得使评审证据失效，目标或验收变化不得只重跑测试；两类变化同时发生时取更早阶段。
+- **并发写锁：** 同一任务的本地独占写锁的陈旧判定与解除方式见 [Q-001](../../questions/Q-001.md)（`ai_draft`，待维护者确认）；答复前按先行假设拒绝无法确认的锁。
+
+## 跨能力约束
+
+- 与 `workflow-orchestration` 共享阶段顺序与暂停语义。
+- 与 `workspace-integrity` 共享 checkpoint、脏工作区与补丁重建证据。
+- 与 `report-validation` 共享“报告是否绑定当前快照”的有效性判定。
+
+## 来源与未知项
+
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`AGENTS.md`。
+- **待确认项：** [Q-001](../../questions/Q-001.md) 并发写锁的陈旧判定。

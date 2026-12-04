@@ -2,6 +2,32 @@
 
 在 `fuga` 仓库中参与开发或评审的 Coding Agent 必须遵守以下铁律，所有功能与验收以 `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md` 为唯一准绳。
 
+## KET 知识工程工作流
+
+本仓库使用 KET v2（`schema_version: 2`）自举管理能力规则、待决问题（`Q-ID`）、决策记录（`ADR`）与任务上下文；知识库统一位于 `.ket/`，共享配置见 `.ket/ket.json`。Codex 从 `.agents/skills/ket/SKILL.md` 进入 KET 工作流；Claude Code 直接读取本文件。
+
+### 项目能力划分
+
+- `workflow-orchestration`：顺序阶段编排、Bug/功能模板、双评审有界修订、人工暂停、交付导出与 CLI 退出码（`cmd/fuga/**`、`internal/{engine,prompt,report}/**`）
+- `task-state-recovery`：任务生命周期与质量状态、原子状态持久化、`events.jsonl`、哈希失效与安全恢复（`internal/state/**`）
+- `workspace-integrity`：`runs_root` 路径红线、隔离克隆、checkpoint、篡改检测与 Tree SHA 补丁重建（`internal/{config,gitops}/**`）
+- `provider-governance`：Codex/Claude 适配、模型身份准入与复核、进程组生命周期与调用预算（`internal/provider/**`、`scripts/g0/**`）
+- `report-validation`：`findings.json` / `design-review.json` 的目标绑定、结构、严重度、处置与行号校验（`internal/validator/**`）
+
+### 按场景加载 Skill
+
+- **需求 / 设计 / 变更评审前**：读取 `.ket/skills/review/SKILL.md`。
+- **任务研发、缺口登记、先行假设与答复核对**：读取 `.ket/skills/development/SKILL.md`。
+- **建库、规则/ADR 起草、答复回写与任务收尾**：读取 `.ket/skills/knowledge/SKILL.md`。
+- 完整导航与模板路径见 `.ket/SKILL.md` 与 `.ket/templates/`。
+
+### 标准执行约束
+
+1. 任务开始时运行 `ket doctor`；按需执行 `ket task init <slug>`，在 `.ket/iterations/<slug>/iteration.json` 填写关联能力、契约与问题后运行 `ket context --task <slug> --format markdown`。
+2. 评审前运行 `ket validate --task <slug> --as-of YYYY-MM-DD --json`；涉及代码改动时补充运行 `ket impact --base <SHA> --worktree --json` 与 `ket stale --json`。
+3. 严格区分权威规则（`recorded` + `written`/`oral_recorded`）与候选内容（`draft`/`code_derived`/`ai_draft`）。AI 新提出的场景或待确认问题必须标记 `ai_draft`，不得伪造正式产品答复。
+4. 提交前运行 `go vet ./...`、`go test -race ./...` 与 `ket validate`，再走项目原 Git 评审流程（KET CLI 永不自动 `git commit` / `git push`）。
+
 ## 1. 架构红线
 - **零第三方依赖起步**：优先使用 Go 1.22+ 标准库，不引入重型 CLI/ORM/工作流框架。
 - **单向依赖**：`cmd/fuga` → `internal/engine` → `{config, state, gitops, provider, validator, prompt, report}`，禁止循环依赖。
@@ -23,4 +49,5 @@
 ```bash
 go test -race ./...
 go vet ./...
+ket validate
 ```

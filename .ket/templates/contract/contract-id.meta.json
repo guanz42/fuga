@@ -1,0 +1,35 @@
+{
+  "schema_version": 2,
+  "contract_id": "contract-id",
+  "document": "contract-id.md",
+  "kind": "data_table",
+  "status": "draft",
+  "provenance": "written",
+  "tables": [
+    {
+      "name": "example_table",
+      "description": "说明该共享数据表的核心业务用途。"
+    }
+  ],
+  "owner_repository": "main",
+  "owners": [
+    "@owner"
+  ],
+  "declared_writers": [
+    {
+      "repository_id": "main",
+      "paths": [
+        "db/migrations"
+      ]
+    }
+  ],
+  "declared_readers": [
+    {
+      "repository_id": "main"
+    }
+  ],
+  "capabilities": [
+    "example-capability"
+  ],
+  "change_rules": "变更表名、字段结构或状态语义前，须提前通知已声明读方与维护人。"
+}
