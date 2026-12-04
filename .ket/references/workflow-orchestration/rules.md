@@ -24,7 +24,7 @@
 - **状态与证据诚实：** 缺少当前快照评审、验证或补丁重建证据时保持 `PENDING`；已有失败验证或重建失败证据时优先记 `FAILED`。未知用量或费用记 `null`/`unknown`，绝不填 `0`。
 - **人工处置不可自关：** 报告绑定阶段、目标哈希、`attempt_id` 与 Finding ID；新报告的同号 Finding 初始为 OPEN，旧处置不能关闭新问题。重复相同决定幂等，过期或歧义引用拒绝。
 - **导出不篡改状态：** `export --force` 允许导出失败候选，但 `task_status` 与 `quality_status` 不得被导出动作改写。
-- **并发入口：** `run`/`resume` 需持有同一任务的本地独占写锁。锁的陈旧判定与自动解除边界见 [Q-001](../../questions/Q-001.md)（`ai_draft`，待维护者确认）。
+- **并发入口：** `run`、`resume`、`ignore`、`export` 均须获取 `<task-dir>/task.lock` 的非阻塞 `flock(LOCK_EX|LOCK_NB)` 本地独占写锁（永不 `unlink`，获锁后写入 `pid`/`command`/`started_at`/`boot_id` 仅作冲突诊断）；`status` 无锁只读原子 `state.json`。遇 `EWOULDBLOCK`/`EAGAIN` 或其他 `flock` 错误时 Fail-Closed，严禁修改 `state.json` 或 `events.jsonl`，输出提示并返回退出码 `2`（见 [Q-001](../../questions/Q-001.md) 与 `docs/TECH_DESIGN.md` §3.2）。
 - **退出码优先级：** 参数、配置或安全拦截返回 `2`，优先于质量失败或阻塞暂停的 `1`。
 
 ## 跨能力约束
@@ -36,5 +36,5 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`。
-- **待确认项：** [Q-001](../../questions/Q-001.md) 并发写锁的陈旧判定；在答复前按先行假设执行，不自动抢占。
+- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)（已确认并回写）。
+- **待确认项：** 无。

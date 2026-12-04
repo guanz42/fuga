@@ -31,7 +31,7 @@
     {
       "type": "question",
       "ref": "Q-001",
-      "note": "并发写锁的陈旧判定仍待确认"
+      "note": "已确认采用 task.lock 非阻塞 flock 独占写锁并与 state.json 子进程组守卫职责分层"
     }
   ],
   "interacting_capabilities": [

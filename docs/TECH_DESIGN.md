@@ -62,7 +62,11 @@ fuga/
 
 ### 3.2 进程组生命周期与安全停止（AC-09）
 
-对同一任务串行提交状态变更；运行中的引擎持有本地独占写锁，避免两个 CLI 同时通过恢复检查。所有外部命令使用独立进程组。启动协议如下。
+对同一任务串行提交状态变更；并发互斥与子进程组守卫分为两层职责：
+
+- **本地独占写锁（CLI 并发互斥）**：在任务目录下使用常驻锁文件 `<task-dir>/task.lock`，通过标准库 `syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)` 非阻塞加锁。`run`、`resume`、`ignore`、`export` 均须获取该独占写锁；`status` 只读经原子替换的 `state.json`，不加锁。退出时仅解锁并关闭 fd，**永不 `unlink` `task.lock`**，避免 inode 分裂。获锁后截断写入轻量 JSON 诊断信息（`pid`、`command`、`started_at`、`boot_id`），仅用于锁冲突提示，不作为锁有效性判定依据。由于进程退出、`SIGKILL` 或系统重启时内核会自动释放 `flock`，且 Go 打开文件默认带 `O_CLOEXEC`、子进程不会继承锁 fd，因此不存在手工陈旧锁清理与 PID 复用误判；若主进程在子进程存活时崩溃，后续 `resume` 获锁后立即进入下方第 4 条 `state.json` 进程组核验并被拦截。遇 `EWOULDBLOCK`/`EAGAIN` 或其他 `flock` 系统错误时遵循 Fail-Closed：**严禁修改 `state.json` 或 `events.jsonl`**，向 stderr 打印持锁信息（不可读时降级提示）或错误原因，并返回退出码 `2`。
+
+所有外部命令使用独立进程组。启动协议如下。
 
 1. 在启动前原子记录尝试 ID、当前系统启动标识及 `LAUNCHING`。属于 Agent 的调用同时预占预算。预登记失败时停止，尚无新进程。
 2. 用 `Setpgid: true` 启动；`Start` 明确失败可写回 `IDLE`。启动成功即原子登记 PID/PGID 为 `RUNNING`。登记失败时，持有进程句柄的引擎立即终止新组、回收子进程并复核退出。如无法持久化结果，保留原预登记，恢复时按未知处理。

@@ -24,7 +24,7 @@
 - **事件补齐与去重：** 每次跃迁分配单调递增的 `transition_seq`；恢复时先补齐缺失事件，重复恢复按序号去重，不得产生重复轨迹。
 - **质量状态纯函数：** `ComputeQualityStatus` 只读取绑定当前快照的结构化证据。已有失败验证或重建失败优先 `FAILED`；证据不全为 `PENDING`；有忽略阻塞项为 `ACCEPTED_WITH_RISKS`；全部满足才 `PASSED`。
 - **哈希拆分：** 验证命令变化不得使评审证据失效，目标或验收变化不得只重跑测试；两类变化同时发生时取更早阶段。
-- **并发写锁：** 同一任务的本地独占写锁的陈旧判定与解除方式见 [Q-001](../../questions/Q-001.md)（`ai_draft`，待维护者确认）；答复前按先行假设拒绝无法确认的锁。
+- **并发写锁与进程组守卫分层：** `<task-dir>/task.lock` 通过非阻塞 `flock(LOCK_EX|LOCK_NB)`（永不 `unlink`，Go 默认 `O_CLOEXEC` 不被子进程继承）负责 CLI 进程间并发互斥，覆盖 `run`/`resume`/`ignore`/`export`（`status` 无锁只读）；进程退出、`SIGKILL` 或系统重启由内核自动释放，不存在手工陈旧锁清理。子进程组存活与 `LAUNCHING`/`UNKNOWN` 启动窗口拦截仍由 `state.json`（`process_state`/`active_pgid`/`active_boot_id`）负责；若主进程在子进程存活时崩溃，下次 `resume` 获锁后立即进入进程组核验并被拦截。锁冲突或 `flock` 错误时 Fail-Closed，严禁改写 `state.json` 或 `events.jsonl`，返回退出码 `2`（见 [Q-001](../../questions/Q-001.md) 与 `docs/TECH_DESIGN.md` §3.2）。
 
 ## 跨能力约束
 
@@ -34,5 +34,5 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`AGENTS.md`。
-- **待确认项：** [Q-001](../../questions/Q-001.md) 并发写锁的陈旧判定。
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)（已确认并回写）。
+- **待确认项：** 无。

@@ -31,7 +31,7 @@
     {
       "type": "question",
       "ref": "Q-001",
-      "note": "并发 run/resume 的陈旧写锁判定仍待确认"
+      "note": "已确认采用 task.lock 非阻塞 flock 独占写锁（覆盖 run/resume/ignore/export，status 无锁只读），冲突 Fail-Closed 返回退出码 2"
     }
   ],
   "interacting_capabilities": [
