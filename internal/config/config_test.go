@@ -1,0 +1,245 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// setupSafeEnv creates an isolated sandbox directory outside $TMPDIR so default ~/.fuga/runs is valid.
+func setupSafeEnv(t *testing.T) (homeDir, repoDir, tmpDir string) {
+	t.Helper()
+	// Create base dir via os.MkdirTemp in current temp, then point TMPDIR to a dedicated subdir
+	// so homeDir/repoDir are NOT inside $TMPDIR or /tmp.
+	// Note: on macOS t.TempDir() is under /var/folders/.../T/ (not /tmp), so redirecting TMPDIR
+	// cleanly separates $TMPDIR from homeDir/repoDir.
+	base := t.TempDir()
+	homeDir = filepath.Join(base, "home")
+	repoDir = filepath.Join(base, "repo")
+	tmpDir = filepath.Join(base, "tmpdir")
+	for _, d := range []string{homeDir, repoDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("TMPDIR", tmpDir)
+	return homeDir, repoDir, tmpDir
+}
+
+func TestLoadDefaults(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+
+	wantRuns, err := resolvePathAllowMissing(filepath.Join(homeDir, ".fuga", "runs"))
+	if err != nil {
+		t.Fatalf("resolve expected runs root: %v", err)
+	}
+	if cfg.RunsRoot != wantRuns {
+		t.Errorf("RunsRoot = %q, want %q", cfg.RunsRoot, wantRuns)
+	}
+	if cfg.MaxRevisions != 2 {
+		t.Errorf("MaxRevisions = %d, want 2", cfg.MaxRevisions)
+	}
+	if cfg.MaxAgentCalls != 16 {
+		t.Errorf("MaxAgentCalls = %d, want 16", cfg.MaxAgentCalls)
+	}
+	if cfg.StageTimeoutSec != 600 {
+		t.Errorf("StageTimeoutSec = %d, want 600", cfg.StageTimeoutSec)
+	}
+	if cfg.DevProvider.CLI != "codex" || cfg.DevProvider.Sandbox != "workspace-write" {
+		t.Errorf("unexpected DevProvider: %+v", cfg.DevProvider)
+	}
+	if cfg.ReviewProvider.CLI != "claude" || cfg.ReviewProvider.DisallowedTools != "Edit,Write,Bash" {
+		t.Errorf("unexpected ReviewProvider: %+v", cfg.ReviewProvider)
+	}
+	if len(cfg.IgnoreBuildGlobs) == 0 {
+		t.Errorf("expected default IgnoreBuildGlobs to be populated")
+	}
+}
+
+func TestLoadMergeGlobalAndProject(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatalf("mkdir globalDir: %v", err)
+	}
+	globalJSON := `{
+  "max_revisions": 1,
+  "max_agent_calls": 20,
+  "default_test_cmd": "go test ./...",
+  "dev_provider": {
+    "model": "gpt-5-codex"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(globalJSON), 0o644); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+
+	customRuns := filepath.Join(homeDir, "custom-runs")
+	projectJSON := `{
+  "runs_root": "` + filepath.ToSlash(customRuns) + `",
+  "max_revisions": 0,
+  "test_evidence_regex": "PASSED \\d+ tests",
+  "review_provider": {
+    "model": "claude-opus-4-6"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(projectJSON), 0o644); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+
+	wantRuns, _ := resolvePathAllowMissing(customRuns)
+	if cfg.RunsRoot != wantRuns {
+		t.Errorf("RunsRoot = %q, want %q", cfg.RunsRoot, wantRuns)
+	}
+	if cfg.MaxRevisions != 0 {
+		t.Errorf("MaxRevisions = %d, want 0 (explicit project override)", cfg.MaxRevisions)
+	}
+	if cfg.MaxAgentCalls != 20 {
+		t.Errorf("MaxAgentCalls = %d, want 20 (from global)", cfg.MaxAgentCalls)
+	}
+	if cfg.DefaultTestCmd != "go test ./..." {
+		t.Errorf("DefaultTestCmd = %q, want %q", cfg.DefaultTestCmd, "go test ./...")
+	}
+	if cfg.TestEvidenceRegex != `PASSED \d+ tests` {
+		t.Errorf("TestEvidenceRegex = %q", cfg.TestEvidenceRegex)
+	}
+	// Nested fields not overridden must be preserved.
+	if cfg.DevProvider.CLI != "codex" || cfg.DevProvider.Sandbox != "workspace-write" || cfg.DevProvider.Model != "gpt-5-codex" {
+		t.Errorf("unexpected DevProvider after merge: %+v", cfg.DevProvider)
+	}
+	if cfg.ReviewProvider.CLI != "claude" || cfg.ReviewProvider.DisallowedTools != "Edit,Write,Bash" || cfg.ReviewProvider.Model != "claude-opus-4-6" {
+		t.Errorf("unexpected ReviewProvider after merge: %+v", cfg.ReviewProvider)
+	}
+}
+
+func TestRunsRootSecurityBoundaries(t *testing.T) {
+	homeDir, repoDir, tmpDir := setupSafeEnv(t)
+
+	// Create a symlink inside homeDir that points into /tmp.
+	symlinkToTmp := filepath.Join(homeDir, "link-to-tmp")
+	if err := os.Symlink("/tmp", symlinkToTmp); err != nil {
+		t.Fatalf("create symlink to /tmp: %v", err)
+	}
+	// Create a symlink inside homeDir that points into repoDir.
+	symlinkToRepo := filepath.Join(homeDir, "link-to-repo")
+	if err := os.Symlink(repoDir, symlinkToRepo); err != nil {
+		t.Fatalf("create symlink to repo: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		runsRoot string
+		wantErr  string
+	}{
+		{"exact /tmp", "/tmp", "unsafe runs_root"},
+		{"subdir of /tmp", "/tmp/fuga-runs", "unsafe runs_root"},
+		{"exact /private/tmp", "/private/tmp", "unsafe runs_root"},
+		{"subdir of /private/tmp", "/private/tmp/fuga-runs/sub", "unsafe runs_root"},
+		{"inside $TMPDIR", filepath.Join(tmpDir, "fuga-runs"), "unsafe runs_root"},
+		{"symlink to /tmp", filepath.Join(symlinkToTmp, "nested-runs"), "unsafe runs_root"},
+		{"exact origRepo", repoDir, "unsafe runs_root"},
+		{"subdir of origRepo", filepath.Join(repoDir, ".fuga-runs"), "unsafe runs_root"},
+		{"symlink to origRepo", filepath.Join(symlinkToRepo, "runs"), "unsafe runs_root"},
+		{"empty runs_root", "", "must not be empty"},
+		{"filesystem root", "/", "filesystem root"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateRunsRoot(tc.runsRoot, repoDir)
+			if err == nil {
+				t.Fatalf("ValidateRunsRoot(%q) succeeded, want error containing %q", tc.runsRoot, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunsRootCaseInsensitiveSameFile(t *testing.T) {
+	_, repoDir, tmpDir := setupSafeEnv(t)
+
+	// Check if the underlying filesystem is case-insensitive (e.g. macOS APFS).
+	upperRepo := filepath.Join(filepath.Dir(repoDir), strings.ToUpper(filepath.Base(repoDir)))
+	infoLower, err1 := os.Stat(repoDir)
+	infoUpper, err2 := os.Stat(upperRepo)
+	if err1 != nil || err2 != nil || !os.SameFile(infoLower, infoUpper) {
+		t.Skip("filesystem is case-sensitive; skipping case-variant APFS test")
+	}
+
+	upperTmp := filepath.Join(filepath.Dir(tmpDir), strings.ToUpper(filepath.Base(tmpDir)))
+	cases := []struct {
+		name     string
+		runsRoot string
+	}{
+		{"case-variant exact origRepo", upperRepo},
+		{"case-variant non-existent subdir inside origRepo", filepath.Join(upperRepo, "not-yet-created", "runs")},
+		{"case-variant /TMP subdir", "/TMP/fuga-runs/nested"},
+		{"case-variant $TMPDIR subdir", filepath.Join(upperTmp, "nested-runs")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateRunsRoot(tc.runsRoot, repoDir); err == nil {
+				t.Fatalf("ValidateRunsRoot(%q) unexpectedly succeeded for case-variant forbidden path", tc.runsRoot)
+			}
+		})
+	}
+
+	// Ensure a sibling directory with a matching prefix is still allowed.
+	sibling := filepath.Join(filepath.Dir(repoDir), strings.ToUpper(filepath.Base(repoDir))+"-runs")
+	if _, err := ValidateRunsRoot(sibling, repoDir); err != nil {
+		t.Fatalf("ValidateRunsRoot(%q) should allow sibling directory outside repo, got: %v", sibling, err)
+	}
+}
+
+func TestConfigValidationBounds(t *testing.T) {
+	_, repoDir, _ := setupSafeEnv(t)
+
+	cases := []struct {
+		name    string
+		jsonCfg string
+		wantErr string
+	}{
+		{"max_revisions > 2", `{"max_revisions": 3}`, "invalid max_revisions"},
+		{"max_revisions < 0", `{"max_revisions": -1}`, "invalid max_revisions"},
+		{"max_agent_calls == 0", `{"max_agent_calls": 0}`, "invalid max_agent_calls"},
+		{"max_agent_calls < 0", `{"max_agent_calls": -5}`, "invalid max_agent_calls"},
+		{"stage_timeout_sec <= 0", `{"stage_timeout_sec": 0}`, "invalid stage_timeout_sec"},
+		{"invalid test_evidence_regex", `{"test_evidence_regex": "[unclosed"}`, "invalid test_evidence_regex"},
+		{"unknown field", `{"does_not_exist": true}`, "unknown field"},
+		{"empty dev cli", `{"dev_provider": {"cli": ""}}`, "invalid dev_provider.cli"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			subRepo := filepath.Join(repoDir, tc.name)
+			if err := os.MkdirAll(subRepo, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(subRepo, ".fuga.json"), []byte(tc.jsonCfg), 0o644); err != nil {
+				t.Fatalf("write .fuga.json: %v", err)
+			}
+			_, err := Load(subRepo)
+			if err == nil {
+				t.Fatalf("Load succeeded, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
