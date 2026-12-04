@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-labelledby="title desc">
+  <title id="title">Fuga 赋格标志，深色背景版本</title>
+  <desc id="desc">两条错拍进入的声部构成开放的 F 形。黄铜色外层先落拍，象牙白内层随后对位。</desc>
+  <path
+    fill="#E8B66A"
+    d="M10 85V40C10 22 22 10 41 10H94L81 27H43C32 27 27 33 27 43V66Z"
+  />
+  <path
+    fill="#F1EADC"
+    d="M37 91V57C37 45 45 37 57 37H79L66 54H59Q54 54 54 60V72Z"
+  />
+</svg>

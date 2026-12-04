@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/logo-badge.svg" width="88" alt="Fuga（赋格）标志">
+</p>
+
 # Fuga（赋格）
 
 面向个人软件工程师的本地轻量多 Agent 研发协作与质量闭环 CLI（Go 单二进制，零运行时依赖）。
@@ -14,7 +18,15 @@
 - 验证方案与底线参考（SA-01～07）：[docs/MVP0_PLAN.md](docs/MVP0_PLAN.md)
 - G0 实测环境与边界归档：[docs/G0_PREFLIGHT_RECORD.md](docs/G0_PREFLIGHT_RECORD.md)
 - 盲审 Prompt 基线模板：[docs/prompts/code-review.md](docs/prompts/code-review.md)
+- 品牌设计规范：[docs/brand/BRAND.md](docs/brand/BRAND.md)
 - Agent 协作开发约束：[AGENTS.md](AGENTS.md)
+
+## 品牌资产
+
+- [浅色背景主标志](assets/brand/logo.svg)
+- [深色背景标志](assets/brand/logo-dark.svg)
+- [单色标志](assets/brand/logo-mono.svg)
+- [favicon / PWA 徽章](assets/brand/logo-badge.svg)
 
 ## 本地构建与测试
 
@@ -27,6 +39,7 @@ go build -o ./bin/fuga ./cmd/fuga
 ## 目录结构
 
 ```text
+assets/brand/     # Fuga 标志的浅底、深底、单色与徽章版本
 cmd/fuga/         # 薄 CLI 入口（init / run / resume / ignore / status / export）
 internal/
   config/         # 配置加载与 runs_root 安全校验
@@ -38,5 +51,6 @@ internal/
   engine/         # 无终端耦合核心编排引擎（供 CLI 与未来远程控制共用）
   report/         # delivery.md 渲染与状态输出
 docs/             # 冻结的需求、技术方案、实施文档、G0 归档与 Prompt 模板
+docs/brand/       # 品牌内核、标志规范、色彩与内容表达规则
 scripts/g0/       # G0 阶段沉淀的前测、单样本只读盲审与 JSON 校验参考脚本
 ```
