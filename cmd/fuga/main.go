@@ -41,6 +41,7 @@ Commands:
   ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
   status <task-id>
   export <task-id> [--force]
+  serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]
   version
 
 Run task commands from the source repository when it sets a project-specific runs_root.
@@ -65,6 +66,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "init", "run", "resume", "ignore", "status", "export":
 		return runCommand(args, stdout, stderr)
+	case "serve":
+		return runServeCommand(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "fuga: unknown command %q\n\n", args[0])
 		usage(stderr)

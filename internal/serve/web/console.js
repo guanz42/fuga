@@ -120,10 +120,45 @@
     window.addEventListener("beforeunload", function () { abort.abort(); });
   }
 
+  function wireActions(container) {
+    var csrf = container.getAttribute("data-csrf") || "";
+    var out = document.getElementById("action-result");
+    var forms = container.querySelectorAll("form.action-form");
+    for (var i = 0; i < forms.length; i++) {
+      forms[i].addEventListener("submit", function (evt) {
+        evt.preventDefault();
+        var form = evt.currentTarget;
+        var body = new URLSearchParams(new FormData(form));
+        var headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" };
+        if (csrf) headers["X-Fuga-CSRF"] = csrf;
+        fetch(form.action, { method: "POST", headers: headers, body: body.toString() })
+          .then(function (resp) {
+            return resp.text().then(function (txt) { return { status: resp.status, text: txt }; });
+          })
+          .then(function (res) {
+            if (out) {
+              out.style.display = "block";
+              out.textContent = "HTTP " + res.status + "\n" + res.text;
+            }
+          })
+          .catch(function (err) {
+            if (out) {
+              out.style.display = "block";
+              out.textContent = "Request failed: " + err;
+            }
+          });
+      });
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     var box = document.getElementById("timeline");
     if (box) {
       startTimeline(box, box.getAttribute("data-task"));
+    }
+    var actions = document.getElementById("actions");
+    if (actions) {
+      wireActions(actions);
     }
   });
 })();

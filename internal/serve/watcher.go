@@ -247,6 +247,44 @@ func (w *Watcher) seedBaseline(taskDir, taskID string) {
 	w.mu.Unlock()
 }
 
+// EventDeduper persists processed inbound Feishu event_ids to prevent replay execution.
+type EventDeduper interface {
+	HasProcessedEvent(eventID string) bool
+	ClaimEvent(eventID string) (alreadyProcessed bool, err error)
+}
+
+// HasProcessedEvent reports whether eventID has already been recorded in ServeState.
+func (w *Watcher) HasProcessedEvent(eventID string) bool {
+	if eventID == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.state.ProcessedEvents[eventID]
+	return ok
+}
+
+// ClaimEvent atomically checks and records eventID in ServeState and persists serve-state.json.
+// It returns (true, nil) if eventID was already processed, or (false, nil) when newly claimed.
+func (w *Watcher) ClaimEvent(eventID string) (bool, error) {
+	if eventID == "" {
+		return false, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, exists := w.state.ProcessedEvents[eventID]; exists {
+		return true, nil
+	}
+	now := w.now()
+	w.state.pruneProcessedEvents(now)
+	w.state.ProcessedEvents[eventID] = now.Unix()
+	if err := w.persist(); err != nil {
+		delete(w.state.ProcessedEvents, eventID)
+		return false, err
+	}
+	return false, nil
+}
+
 // CursorFor returns a copy of the current cursor for taskID.
 func (w *Watcher) CursorFor(taskID string) (TaskCursor, bool) {
 	w.mu.Lock()

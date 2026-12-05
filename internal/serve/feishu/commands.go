@@ -1,0 +1,477 @@
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/larksuite/oapi-sdk-go/v3"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+
+	"fuga/internal/serve"
+	"fuga/internal/validator"
+)
+
+// InboundMessage is the normalized representation of a Feishu im.message.receive_v1 text message,
+// decoupling command security guards and parsing from the SDK wire structs for offline testing.
+type InboundMessage struct {
+	EventID    string
+	MessageID  string
+	ChatID     string
+	OpenID     string
+	SenderType string
+	Text       string
+}
+
+// ReplyFunc delivers a text reply back to the originating Feishu message/chat.
+type ReplyFunc func(ctx context.Context, messageID, chatID, text string) error
+
+// CommandConfig controls whitelist authorization for inbound Feishu remote commands (Q-008).
+type CommandConfig struct {
+	AllowedOpenIDs []string
+	AllowedChatIDs []string
+}
+
+// CommandHandler authorizes, deduplicates, parses, and dispatches inbound Feishu remote commands
+// per TECH_DESIGN_v0.2.md §6.3 and R-AC-06.
+type CommandHandler struct {
+	allowedOpenIDs map[string]struct{}
+	allowedChatIDs map[string]struct{}
+	deduper        serve.EventDeduper
+	svc            serve.CommandService
+	reply          ReplyFunc
+}
+
+// NewCommandHandler constructs a CommandHandler with Fail-Closed whitelists.
+func NewCommandHandler(cfg CommandConfig, deduper serve.EventDeduper, svc serve.CommandService, reply ReplyFunc) *CommandHandler {
+	openSet := make(map[string]struct{}, len(cfg.AllowedOpenIDs))
+	for _, id := range cfg.AllowedOpenIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			openSet[id] = struct{}{}
+		}
+	}
+	chatSet := make(map[string]struct{}, len(cfg.AllowedChatIDs))
+	for _, id := range cfg.AllowedChatIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			chatSet[id] = struct{}{}
+		}
+	}
+	return &CommandHandler{
+		allowedOpenIDs: openSet,
+		allowedChatIDs: chatSet,
+		deduper:        deduper,
+		svc:            svc,
+		reply:          reply,
+	}
+}
+
+// HandleMessage runs the strict security pipeline:
+//  1. event_id replay check
+//  2. sender type filter
+//  3. allowed_open_ids (Fail-Closed when empty) & optional allowed_chat_ids check
+//  4. persistent event_id claim before any command execution
+//  5. parse & dispatch
+func (h *CommandHandler) HandleMessage(ctx context.Context, msg InboundMessage) error {
+	eventID := strings.TrimSpace(msg.EventID)
+	if eventID != "" && h.deduper != nil && h.deduper.HasProcessedEvent(eventID) {
+		return nil
+	}
+	if msg.SenderType != "" && msg.SenderType != "user" {
+		return nil
+	}
+
+	// Fail-Closed whitelist: empty AllowedOpenIDs disables ALL remote commands (including list/status).
+	if len(h.allowedOpenIDs) == 0 {
+		return h.sendReply(ctx, msg, "远程遥控未启用：请在全局配置设置 remote.feishu.allowed_open_ids")
+	}
+	openID := strings.TrimSpace(msg.OpenID)
+	if _, ok := h.allowedOpenIDs[openID]; !ok {
+		return h.sendReply(ctx, msg, "无权限：当前发送者不在 remote.feishu.allowed_open_ids 白名单内")
+	}
+	if len(h.allowedChatIDs) > 0 {
+		chatID := strings.TrimSpace(msg.ChatID)
+		if _, ok := h.allowedChatIDs[chatID]; !ok {
+			return h.sendReply(ctx, msg, "无权限：当前会话不在 remote.feishu.allowed_chat_ids 白名单内")
+		}
+	}
+
+	// Persist event_id atomically BEFORE executing the command to prevent duplicate writes on reconnect.
+	if eventID != "" && h.deduper != nil {
+		already, err := h.deduper.ClaimEvent(eventID)
+		if err != nil {
+			slog.Warn("feishu: failed to persist event_id dedupe; refusing command", "event_id", eventID, "error", err)
+			return h.sendReply(ctx, msg, fmt.Sprintf("事件去重落盘失败，已拒绝执行：%v", err))
+		}
+		if already {
+			return nil
+		}
+	}
+
+	replyText := h.executeText(msg.Text)
+	return h.sendReply(ctx, msg, replyText)
+}
+
+func (h *CommandHandler) sendReply(ctx context.Context, msg InboundMessage, text string) error {
+	if h.reply == nil {
+		return nil
+	}
+	return h.reply(ctx, msg.MessageID, msg.ChatID, text)
+}
+
+func (h *CommandHandler) executeText(rawText string) string {
+	cmd, err := ParseCommand(rawText)
+	if err != nil {
+		return fmt.Sprintf("指令格式错误：%v\n\n%s", err, commandHelp())
+	}
+	if h.svc == nil {
+		return "服务尚未就绪"
+	}
+
+	switch cmd.Name {
+	case "help":
+		return commandHelp()
+
+	case "list":
+		tasks, err := h.svc.ListTasks()
+		if err != nil {
+			return fmt.Sprintf("读取任务列表失败：%v", err)
+		}
+		if len(tasks) == 0 {
+			return "当前 runs_root 下无任务。"
+		}
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("任务列表（共 %d 个）：\n", len(tasks)))
+		for _, t := range tasks {
+			if t.Corrupt {
+				b.WriteString(fmt.Sprintf("- %s [CORRUPT] %s\n", t.TaskID, t.Error))
+				continue
+			}
+			b.WriteString(fmt.Sprintf("- %s | %s | quality=%s | stage=%s | calls=%d/%d\n",
+				t.TaskID, t.TaskStatus, t.QualityStatus, t.CurrentStage, t.AgentCallsUsed, t.MaxAgentCalls))
+		}
+		return strings.TrimRight(b.String(), "\n")
+
+	case "status":
+		d, err := h.svc.TaskDetail(cmd.TaskID)
+		if err != nil {
+			return fmt.Sprintf("查询任务 %s 失败：%v", cmd.TaskID, err)
+		}
+		var b strings.Builder
+		st := d.State
+		b.WriteString(fmt.Sprintf("任务 %s\nstatus=%s | quality=%s | stage=%s | process=%s\n",
+			st.TaskID, st.TaskStatus, st.QualityStatus, st.CurrentStage, st.ProcessState))
+		b.WriteString(fmt.Sprintf("revisions: design %d/%d, code %d/%d | calls=%d/%d | active_job=%t\n",
+			st.DesignRevisionCount, st.MaxRevisions, st.CodeRevisionCount, st.MaxRevisions,
+			st.AgentCallsUsed, st.MaxAgentCalls, d.ActiveJob))
+		var blockingLines []string
+		for _, rev := range d.ActiveReviews {
+			for _, f := range rev.Findings {
+				if f.Disposition == validator.StatusOpen {
+					blockingLines = append(blockingLines, fmt.Sprintf("- [%s] %s (%s) --report %s: %s",
+						f.Severity, f.ID, rev.Stage, rev.AttemptID, f.Claim))
+				}
+			}
+		}
+		if len(blockingLines) > 0 {
+			b.WriteString("阻塞项：\n")
+			for _, l := range blockingLines {
+				b.WriteString(l + "\n")
+			}
+		}
+		return strings.TrimRight(b.String(), "\n")
+
+	case "resume":
+		if err := h.svc.StartResume(cmd.TaskID, cmd.FromStage); err != nil {
+			return fmt.Sprintf("恢复任务 %s 被拒绝：%v", cmd.TaskID, err)
+		}
+		if cmd.FromStage != "" {
+			return fmt.Sprintf("已受理恢复任务 %s（from=%s），后续进度将通过卡片通知。", cmd.TaskID, cmd.FromStage)
+		}
+		return fmt.Sprintf("已受理恢复任务 %s，后续进度将通过卡片通知。", cmd.TaskID)
+
+	case "ignore":
+		st, err := h.svc.Ignore(cmd.TaskID, cmd.ReportID, cmd.FindingID, cmd.Reason)
+		if err != nil {
+			return fmt.Sprintf("忽略 %s/%s 失败：%v", cmd.TaskID, cmd.FindingID, err)
+		}
+		return fmt.Sprintf("已记录忽略 %s（task=%s, status=%s, quality=%s）",
+			cmd.FindingID, st.TaskID, st.TaskStatus, st.QualityStatus)
+
+	case "export":
+		res, err := h.svc.Export(cmd.TaskID, cmd.Force)
+		if err != nil {
+			return fmt.Sprintf("导出任务 %s 失败：%v", cmd.TaskID, err)
+		}
+		return fmt.Sprintf("导出成功：%s\npatch=%s\ndelivery=%s\ntask_status=%s | quality_status=%s",
+			res.State.TaskID, res.PatchPath, res.DeliveryPath, res.State.TaskStatus, res.State.QualityStatus)
+
+	default:
+		return commandHelp()
+	}
+}
+
+func commandHelp() string {
+	return strings.TrimSpace(`可用指令：
+- list
+- status <task-id>
+- resume <task-id> [--from <stage>]
+- ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]
+- export <task-id> [--force]`)
+}
+
+// ParsedCommand is the structured result of parsing a Feishu remote text command.
+type ParsedCommand struct {
+	Name      string
+	TaskID    string
+	FromStage string
+	FindingID string
+	Reason    string
+	ReportID  string
+	Force     bool
+}
+
+// ParseCommand strips leading @mentions and tokenizes a shell-like Fuga remote command.
+func ParseCommand(raw string) (ParsedCommand, error) {
+	tokens, err := splitShellTokens(raw)
+	if err != nil {
+		return ParsedCommand{}, err
+	}
+	// Strip leading Feishu @mention placeholders such as "@_user_1" or "@fuga-bot".
+	for len(tokens) > 0 && strings.HasPrefix(tokens[0], "@") {
+		tokens = tokens[1:]
+	}
+	// Allow optional leading "fuga" prefix for ergonomics.
+	if len(tokens) > 0 && strings.EqualFold(tokens[0], "fuga") {
+		tokens = tokens[1:]
+	}
+	if len(tokens) == 0 {
+		return ParsedCommand{Name: "help"}, nil
+	}
+
+	verb := strings.ToLower(tokens[0])
+	args := tokens[1:]
+
+	switch verb {
+	case "help", "-h", "--help":
+		return ParsedCommand{Name: "help"}, nil
+
+	case "list":
+		if len(args) != 0 {
+			return ParsedCommand{}, fmt.Errorf("list 不接受额外参数")
+		}
+		return ParsedCommand{Name: "list"}, nil
+
+	case "status":
+		if len(args) != 1 {
+			return ParsedCommand{}, fmt.Errorf("用法：status <task-id>")
+		}
+		return ParsedCommand{Name: "status", TaskID: args[0]}, nil
+
+	case "resume":
+		if len(args) < 1 {
+			return ParsedCommand{}, fmt.Errorf("用法：resume <task-id> [--from <stage>]")
+		}
+		cmd := ParsedCommand{Name: "resume", TaskID: args[0]}
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--from":
+				if i+1 >= len(args) {
+					return ParsedCommand{}, fmt.Errorf("--from 缺少阶段参数")
+				}
+				i++
+				cmd.FromStage = args[i]
+			default:
+				if strings.HasPrefix(args[i], "--from=") {
+					cmd.FromStage = strings.TrimPrefix(args[i], "--from=")
+				} else {
+					return ParsedCommand{}, fmt.Errorf("resume 未知参数 %q", args[i])
+				}
+			}
+		}
+		return cmd, nil
+
+	case "ignore":
+		if len(args) < 2 {
+			return ParsedCommand{}, fmt.Errorf(`用法：ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]`)
+		}
+		cmd := ParsedCommand{Name: "ignore", TaskID: args[0], FindingID: args[1]}
+		for i := 2; i < len(args); i++ {
+			switch args[i] {
+			case "--reason":
+				if i+1 >= len(args) {
+					return ParsedCommand{}, fmt.Errorf("--reason 缺少原因文本")
+				}
+				i++
+				cmd.Reason = args[i]
+			case "--report":
+				if i+1 >= len(args) {
+					return ParsedCommand{}, fmt.Errorf("--report 缺少 attempt_id")
+				}
+				i++
+				cmd.ReportID = args[i]
+			default:
+				switch {
+				case strings.HasPrefix(args[i], "--reason="):
+					cmd.Reason = strings.TrimPrefix(args[i], "--reason=")
+				case strings.HasPrefix(args[i], "--report="):
+					cmd.ReportID = strings.TrimPrefix(args[i], "--report=")
+				default:
+					return ParsedCommand{}, fmt.Errorf("ignore 未知参数 %q", args[i])
+				}
+			}
+		}
+		if strings.TrimSpace(cmd.Reason) == "" {
+			return ParsedCommand{}, fmt.Errorf("ignore 必须提供非空 --reason")
+		}
+		return cmd, nil
+
+	case "export":
+		if len(args) < 1 {
+			return ParsedCommand{}, fmt.Errorf("用法：export <task-id> [--force]")
+		}
+		cmd := ParsedCommand{Name: "export", TaskID: args[0]}
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--force" {
+				cmd.Force = true
+			} else {
+				return ParsedCommand{}, fmt.Errorf("export 未知参数 %q", args[i])
+			}
+		}
+		return cmd, nil
+
+	default:
+		return ParsedCommand{Name: "help"}, nil
+	}
+}
+
+// splitShellTokens splits s by whitespace while respecting single/double quotes and backslash escapes.
+func splitShellTokens(s string) ([]string, error) {
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	var quote rune
+	escaped := false
+
+	for _, r := range s {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			inToken = true
+			continue
+		}
+		if quote != 0 {
+			if quote == '"' && r == '\\' {
+				escaped = true
+				continue
+			}
+			if r == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteRune(r)
+			inToken = true
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+			inToken = true
+		case '"', '\'':
+			quote = r
+			inToken = true
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if escaped || quote != 0 {
+		return nil, fmt.Errorf("引号或转义未闭合")
+	}
+	if inToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens, nil
+}
+
+// BuildEventDispatcher builds a Feishu SDK EventDispatcher wired to h for im.message.receive_v1.
+func BuildEventDispatcher(h *CommandHandler) *dispatcher.EventDispatcher {
+	return dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(func(ctx context.Context, ev *larkim.P2MessageReceiveV1) error {
+		if ev == nil || ev.Event == nil || ev.Event.Message == nil {
+			return nil
+		}
+		msg := ev.Event.Message
+		if msg.MessageType == nil || *msg.MessageType != "text" {
+			return nil
+		}
+		var body struct {
+			Text string `json:"text"`
+		}
+		if msg.Content != nil {
+			if err := json.Unmarshal([]byte(*msg.Content), &body); err != nil {
+				return nil
+			}
+		}
+		in := InboundMessage{
+			MessageID: deref(msg.MessageId),
+			ChatID:    deref(msg.ChatId),
+			Text:      body.Text,
+		}
+		if ev.EventV2Base != nil && ev.EventV2Base.Header != nil {
+			in.EventID = ev.EventV2Base.Header.EventID
+		}
+		if ev.Event.Sender != nil {
+			in.SenderType = deref(ev.Event.Sender.SenderType)
+			if ev.Event.Sender.SenderId != nil {
+				in.OpenID = deref(ev.Event.Sender.SenderId.OpenId)
+			}
+		}
+		if err := h.HandleMessage(ctx, in); err != nil {
+			slog.Warn("feishu: handle inbound message failed", "event_id", in.EventID, "error", err)
+		}
+		return nil
+	})
+}
+
+// NewSDKReplyFunc returns a ReplyFunc that sends plain text replies using the Feishu IM Reply API.
+func NewSDKReplyFunc(client *lark.Client) ReplyFunc {
+	return func(ctx context.Context, messageID, _ string, text string) error {
+		if client == nil || strings.TrimSpace(messageID) == "" {
+			return nil
+		}
+		payload, err := json.Marshal(map[string]string{"text": text})
+		if err != nil {
+			return err
+		}
+		req := larkim.NewReplyMessageReqBuilder().
+			MessageId(messageID).
+			Body(larkim.NewReplyMessageReqBodyBuilder().
+				MsgType(larkim.MsgTypeText).
+				Content(string(payload)).
+				Build()).
+			Build()
+		resp, err := client.Im.Message.Reply(ctx, req)
+		if err != nil {
+			return fmt.Errorf("feishu: reply message: %w", err)
+		}
+		if !resp.Success() {
+			return fmt.Errorf("feishu: reply message failed: code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		return nil
+	}
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}

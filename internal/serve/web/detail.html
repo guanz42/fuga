@@ -82,6 +82,30 @@
   </dl>
 </div>
 
+{{if .ActionsEnabled}}
+<div class="card" id="actions" data-task="{{.Detail.TaskID}}" data-csrf="{{.CSRFToken}}">
+  <h3 style="margin-top:0">Controlled actions</h3>
+  <form class="action-form" data-action="resume" method="post" action="/api/tasks/{{.Detail.TaskID}}/resume" style="margin-bottom:.6rem">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <label>Resume from stage (optional): <input type="text" name="from" placeholder="design | dev | review | test"></label>
+    <button type="submit">Resume</button>
+  </form>
+  <form class="action-form" data-action="ignore" method="post" action="/api/tasks/{{.Detail.TaskID}}/ignore" style="margin-bottom:.6rem">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="text" name="finding_id" placeholder="F-001" required>
+    <input type="text" name="reason" placeholder="reason" required>
+    <input type="text" name="report" placeholder="report attempt_id (optional)">
+    <button type="submit">Ignore finding</button>
+  </form>
+  <form class="action-form" data-action="export" method="post" action="/api/tasks/{{.Detail.TaskID}}/export">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <label><input type="checkbox" name="force" value="true"> force</label>
+    <button type="submit">Export candidate</button>
+  </form>
+  <pre id="action-result" class="muted" style="display:none;margin-top:.6rem"></pre>
+</div>
+{{end}}
+
 <div class="card">
   <h3 style="margin-top:0">Live event timeline</h3>
   <div id="timeline" data-task="{{.Detail.TaskID}}"></div>

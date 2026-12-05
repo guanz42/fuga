@@ -25,9 +25,11 @@ type indexView struct {
 
 // detailView is the data model rendered by the task detail page.
 type detailView struct {
-	IsIndex   bool
-	Detail    TaskDetail
-	ActiveJob bool
+	IsIndex        bool
+	Detail         TaskDetail
+	ActiveJob      bool
+	CSRFToken      string
+	ActionsEnabled bool
 }
 
 func newConsoleTemplates() (*consoleTemplates, error) {
@@ -57,9 +59,16 @@ func (c *consoleTemplates) renderIndex(w http.ResponseWriter, tasks []TaskSummar
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail) {
+func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail, csrfToken string, actionsEnabled bool) {
 	var buf bytes.Buffer
-	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", detailView{IsIndex: false, Detail: detail, ActiveJob: detail.ActiveJob}); err != nil {
+	view := detailView{
+		IsIndex:        false,
+		Detail:         detail,
+		ActiveJob:      detail.ActiveJob,
+		CSRFToken:      csrfToken,
+		ActionsEnabled: actionsEnabled,
+	}
+	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
 		http.Error(w, "render error", http.StatusInternalServerError)
 		return
 	}

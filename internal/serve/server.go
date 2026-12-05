@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,21 +11,20 @@ import (
 	"fuga/internal/state"
 )
 
-// Server is the read-only Fuga remote control console plus its JSON/SSE API. Write actions
-// (ignore/export/resume) and Feishu integration are layered on in later milestones; this file
-// focuses on T4.3's task enumeration, detail views, and event streaming.
+// Server is the Fuga remote control console plus its JSON/SSE/write API.
 type Server struct {
 	RunsRoot string
 
 	tmpl    *consoleTemplates
 	watcher *Watcher
 	hub     *TaskEventHub
+	actions *ActionService
+	auth    *AuthPolicy
 
-	// jobActive reports whether an in-process resume is running for a task (wired in M-C).
+	// jobActive reports whether an in-process resume is running for a task.
 	jobActive func(taskID string) bool
 
-	// authorize guards non-loopback access (wired in M-C auth middleware). A nil authorize
-	// allows all requests (loopback/default console usage).
+	// authorize guards custom/test request authorization when auth policy is not installed.
 	authorize func(r *http.Request) bool
 }
 
@@ -34,6 +34,8 @@ type Options struct {
 	ServeStatePath string
 	PollInterval   time.Duration
 	Notifier       Notifier
+	Auth           *AuthPolicy
+	Actions        *ActionService
 }
 
 // New constructs a Server and its watcher.
@@ -54,19 +56,39 @@ func New(opts Options) (*Server, error) {
 	if err := watcher.LoadCursor(); err != nil {
 		return nil, err
 	}
-	return &Server{
+	srv := &Server{
 		RunsRoot: opts.RunsRoot,
 		tmpl:     tmpl,
 		watcher:  watcher,
 		hub:      hub,
-	}, nil
+		actions:  opts.Actions,
+		auth:     opts.Auth,
+	}
+	if opts.Actions != nil {
+		srv.jobActive = opts.Actions.Jobs().IsActive
+	}
+	return srv, nil
 }
 
 // SetJobActive wires the in-process resume liveness predicate.
 func (s *Server) SetJobActive(fn func(taskID string) bool) { s.jobActive = fn }
 
-// SetAuthorize wires the request authorization gate (non-loopback token/Host/CSRF checks).
+// SetAuthorize wires a custom request authorization predicate.
 func (s *Server) SetAuthorize(fn func(r *http.Request) bool) { s.authorize = fn }
+
+// SetAuthPolicy installs the loopback/non-loopback authentication and write CSRF middleware.
+func (s *Server) SetAuthPolicy(p *AuthPolicy) { s.auth = p }
+
+// SetActions wires the controlled write action service (ignore/export/async resume).
+func (s *Server) SetActions(a *ActionService) {
+	s.actions = a
+	if a != nil && s.jobActive == nil {
+		s.jobActive = a.Jobs().IsActive
+	}
+}
+
+// Actions returns the configured ActionService (may be nil in read-only mode).
+func (s *Server) Actions() *ActionService { return s.actions }
 
 // Watcher returns the underlying watcher (for tests and lifecycle management).
 func (s *Server) Watcher() *Watcher { return s.watcher }
@@ -79,7 +101,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/tasks", s.handleAPITasks)
 	mux.HandleFunc("/api/tasks/", s.handleAPITaskSubtree)
 	mux.Handle("/static/", staticHandler())
-	return s.withAuth(mux)
+	var h http.Handler = mux
+	if s.auth != nil {
+		h = s.auth.Wrap(h)
+	}
+	return s.withAuth(h)
 }
 
 // withAuth applies the authorize gate to every request when one is configured.
@@ -108,6 +134,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.auth.setCSRFCookie(w)
 	s.tmpl.renderIndex(w, tasks)
 }
 
@@ -131,7 +158,12 @@ func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.tmpl.renderDetail(w, detail)
+	s.auth.setCSRFCookie(w)
+	csrf := ""
+	if s.auth != nil {
+		csrf = s.auth.CSRFToken
+	}
+	s.tmpl.renderDetail(w, detail, csrf, s.actions != nil)
 }
 
 func (s *Server) handleAPITasks(w http.ResponseWriter, r *http.Request) {
@@ -167,9 +199,139 @@ func (s *Server) handleAPITaskSubtree(w http.ResponseWriter, r *http.Request) {
 	switch parts[1] {
 	case "events":
 		s.handleEvents(w, r, taskID)
+	case "ignore":
+		s.handleIgnore(w, r, taskID)
+	case "export":
+		s.handleExport(w, r, taskID)
+	case "resume":
+		s.handleResume(w, r, taskID)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) handleIgnore(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
+		return
+	}
+	var req struct {
+		FindingID string `json:"finding_id"`
+		Reason    string `json:"reason"`
+		Report    string `json:"report"`
+	}
+	if err := decodeActionPayload(r, &req, func(r *http.Request) {
+		req.FindingID = r.PostFormValue("finding_id")
+		req.Reason = r.PostFormValue("reason")
+		req.Report = r.PostFormValue("report")
+	}); err != nil {
+		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	st, err := s.actions.Ignore(taskID, req.Report, req.FindingID, req.Reason)
+	if err != nil {
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id":        st.TaskID,
+		"finding_id":     strings.TrimSpace(req.FindingID),
+		"task_status":    st.TaskStatus,
+		"quality_status": st.QualityStatus,
+		"state":          st,
+	})
+}
+
+func (s *Server) handleExport(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if err := decodeActionPayload(r, &req, func(r *http.Request) {
+		v := strings.ToLower(strings.TrimSpace(r.PostFormValue("force")))
+		req.Force = v == "true" || v == "1" || v == "on" || v == "yes"
+	}); err != nil {
+		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	res, err := s.actions.Export(taskID, req.Force)
+	if err != nil {
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id":        res.State.TaskID,
+		"patch_path":     res.PatchPath,
+		"delivery_path":  res.DeliveryPath,
+		"task_status":    res.State.TaskStatus,
+		"quality_status": res.State.QualityStatus,
+		"state":          res.State,
+	})
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
+		return
+	}
+	var req struct {
+		From string `json:"from"`
+	}
+	if err := decodeActionPayload(r, &req, func(r *http.Request) {
+		req.From = r.PostFormValue("from")
+	}); err != nil {
+		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	if err := s.actions.StartResume(taskID, req.From); err != nil {
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":  "accepted",
+		"task_id": taskID,
+		"from":    strings.TrimSpace(req.From),
+	})
+}
+
+func decodeActionPayload(r *http.Request, dst any, fromForm func(*http.Request)) error {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+		if err := r.ParseForm(); err != nil {
+			return err
+		}
+		fromForm(r)
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(body, dst)
 }
 
 func (s *Server) handleAPITaskDetail(w http.ResponseWriter, r *http.Request, taskID string) {
@@ -330,6 +492,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeJSONErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
 }
 
 // itoa converts an int64 to its base-10 string form.
