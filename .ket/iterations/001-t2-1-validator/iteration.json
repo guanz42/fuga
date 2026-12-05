@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "task_slug": "001-t2-1-validator",
+  "title": "T2.1 评审报告校验器（internal/validator）",
+  "source_type": "product",
+  "source": "docs/IMPLEMENTATION.md#T2.1",
+  "owner": "guanz42",
+  "status": "closed",
+  "stages": [],
+  "knowledge_base_sha": "fb50011b31ac5f3d1b2bfc711cd332af3047e09e",
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "report-validation",
+    "workspace-integrity"
+  ],
+  "closure": {
+    "disposition": "no_update_needed",
+    "summary": "已按既有 report-validation 规则与 docs/IMPLEMENTATION.md T2.1 契约完成 internal/validator 实现与单测，无新增产品语义缺口或长期规则变更。"
+  }
+}
