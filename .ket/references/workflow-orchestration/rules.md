@@ -15,7 +15,7 @@
 | `bug-revision-exhausted` | `template=bug`, `gate=revision_exhausted` | 达到 `max_revisions` 后仍有 OPEN 的 `CRITICAL/HIGH` 时立即暂停为 `WAITING_USER`，绝不执行第 3 轮自动修订；`status`、人工 `ignore` 与 `export` 仍可用。 | `docs/PRD.md` FR-07/FR-10、`AGENTS.md` 安全底线 |
 | `bug-budget-exhausted` | `template=bug`, `gate=budget_exhausted` | `agent_calls_used == max_agent_calls` 时不再启动任何模型探测、生成、评审或重试，暂停为 `WAITING_USER` 并展示剩余额度；本地 Git、验证命令、状态查看与导出不占模型额度。 | `docs/TECH_DESIGN.md` §5.2 |
 | `feature-review-open` | `template=feature`, `gate=review_open` | 先完成 `design.md` 与绑定 `design_hash` 的异构设计评审；设计评审仍有阻塞时按 `design_revision_count < max_revisions` 定向修订。进入代码阶段后，代码评审阻塞按 `bug-review-open` 相同规则处理。 | `docs/PRD.md` FR-02/FR-07、`docs/TECH_DESIGN.md` §5.2 |
-| `feature-review-clear` | `template=feature`, `gate=review_clear` | 设计评审无阻塞后按需等待人工确认 `decision.md`；若实质改方案须复审。代码阶段完成后与 Bug 模板相同：同快照验证、补丁 Tree SHA 校验与交付。 | `docs/PRD.md` 第 3 节、`docs/TECH_DESIGN.md` §4 |
+| `feature-review-clear` | `template=feature`, `gate=review_clear` | 设计评审无阻塞后默认自动进入 `dev`（支持可选 `--pause-after-design` 暂停等待人工审阅）；人工修改 `decision.md` 或 `design.md` 后通过 `fuga resume` 触发复审。代码阶段完成后与 Bug 模板相同：同快照验证、补丁 Tree SHA 校验与交付。 | `docs/PRD.md` 第 3 节、`docs/TECH_DESIGN.md` §4、[Q-002](../../questions/Q-002.md) |
 | `feature-revision-exhausted` | `template=feature`, `gate=revision_exhausted` | 设计与代码分别计数并分别受 `max_revisions` 约束；任一阶段耗尽仍阻塞即 `WAITING_USER`，不得用另一阶段的剩余额度越过上限。 | `docs/PRD.md` FR-07、AC-08 |
 | `feature-budget-exhausted` | `template=feature`, `gate=budget_exhausted` | 设计与代码阶段共享同一持久化调用预算；预算耗尽后保留当前候选、报告与事件流，等待人工决策或重新初始化任务，不擅自续借额度。 | `docs/TECH_DESIGN.md` §5.2 |
 
@@ -26,6 +26,8 @@
 - **导出不篡改状态：** `export --force` 允许导出失败候选，但 `task_status` 与 `quality_status` 不得被导出动作改写。
 - **并发入口：** `run`、`resume`、`ignore`、`export` 均须获取 `<task-dir>/task.lock` 的非阻塞 `flock(LOCK_EX|LOCK_NB)` 本地独占写锁（永不 `unlink`，获锁后写入 `pid`/`command`/`started_at`/`boot_id` 仅作冲突诊断）；`status` 无锁只读原子 `state.json`。遇 `EWOULDBLOCK`/`EAGAIN` 或其他 `flock` 错误时 Fail-Closed，严禁修改 `state.json` 或 `events.jsonl`，输出提示并返回退出码 `2`（见 [Q-001](../../questions/Q-001.md) 与 `docs/TECH_DESIGN.md` §3.2）。
 - **退出码优先级：** 参数、配置或安全拦截返回 `2`，优先于质量失败或阻塞暂停的 `1`。
+- **设计评审通过后的流转边界：** 启用设计阶段且有效 `design-review.json` 无 OPEN 阻塞项时，`fuga run` 默认自动继续进入 `dev`；仅当显式启用 `--pause-after-design` 时暂停 `WAITING_USER` 等待人工确认（见 [Q-002](../../questions/Q-002.md)）。
+- **内置 `go test` 非零用例判定边界：** `go test -json` 与 `go test -v` 按具名通过记录累计精确非零数；普通 `go test ./...`（无 `-v`/`-json`）在排除 `[no test files]`、`[no tests to run]` 与 `testing: warning: no tests to run` 后出现至少一个通过包行时，记 `ExecutedConfirmed=true`、`ExecutedCount=null`；若需严格识别全 `t.Skip`，应使用 `-v`/`-json` 或配置 `test_evidence_regex`（见 [Q-003](../../questions/Q-003.md)）。
 
 ## 跨能力约束
 
@@ -36,5 +38,5 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)（已确认并回写）。
+- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)、[Q-002](../../questions/Q-002.md)、[Q-003](../../questions/Q-003.md)（均已确认并回写）。
 - **待确认项：** 无。

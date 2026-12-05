@@ -25,7 +25,9 @@
 - **启动登记失败：** `Start` 成功后若持久化登记失败，立即终止新组、回收子进程并复核退出；无法持久化结果时保留预登记，恢复按未知处理。
 - **调用预算：** 每次探测、生成、评审与重试都占一次额度；在同一次启动预登记中持久增加计数。已预占额度在启动失败或中断后保留，不自动返还。
 - **用量诚实：** 未知 Token 或费用记 `null`/`unknown`；不得从提示正文、模型自述或 hooks 同名字段推断可信身份。
-- **适配器输出：** Codex 产物读取 `-o` 文件，严禁从可能混入 hooks 日志的 stdout 解析 JSON；Claude 解析末行 JSON envelope。
+- **适配器输出：** Codex 产物读取 `-o` 文件，严禁从可能混入 hooks 日志的 stdout 解析 JSON；Claude 解析末行 JSON envelope（模型身份仅取 `modelUsage` 唯一归一化模型）。
+- **CLI 版本准入粒度：** 后端准入采用经验证的最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`）+ 必需权限参数组合 + 首次探测可信元数据可解析校验，实测版本号原样冻结写入 `state.json`；不锁死 patch 版本，若升级破坏元数据格式则按 `unknown` Fail-Closed 拦截（见 [Q-004](../../questions/Q-004.md)）。
+- **评审模型字段对齐：** Prompt 向 Reviewer 明确注入冻结的归一化 `ActualModel`，报告校验保持精确字符串匹配，避免路由前缀或上下文后缀导致误拒。
 
 ## 跨能力约束
 
@@ -36,4 +38,4 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`docs/G0_PREFLIGHT_RECORD.md`、`AGENTS.md`。
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`docs/G0_PREFLIGHT_RECORD.md`、`AGENTS.md`、[Q-004](../../questions/Q-004.md)（已确认并回写）。

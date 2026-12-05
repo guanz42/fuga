@@ -32,6 +32,16 @@
       "type": "question",
       "ref": "Q-001",
       "note": "已确认采用 task.lock 非阻塞 flock 独占写锁（覆盖 run/resume/ignore/export，status 无锁只读），冲突 Fail-Closed 返回退出码 2"
+    },
+    {
+      "type": "question",
+      "ref": "Q-002",
+      "note": "已确认启用设计阶段且设计评审 0 阻塞后默认自动继续进入 dev，支持可选 --pause-after-design 暂停人工审阅"
+    },
+    {
+      "type": "question",
+      "ref": "Q-003",
+      "note": "已确认内置 go test 解析器三档分级规则：-json/-v 精确非零计数，普通 go test ./... 过滤无测试/零匹配后有通过包行记 ExecutedConfirmed=true、ExecutedCount=null"
     }
   ],
   "interacting_capabilities": [
@@ -44,7 +54,7 @@
   "verified_against": [
     {
       "repository_id": "main",
-      "verified_on": "2026-12-04"
+      "verified_on": "2026-12-05"
     }
   ],
   "coverage_check": true,
@@ -88,6 +98,10 @@
         {
           "type": "doc",
           "ref": "docs/TECH_DESIGN.md"
+        },
+        {
+          "type": "question",
+          "ref": "Q-003"
         }
       ]
     },
@@ -143,11 +157,19 @@
         "template": "feature",
         "gate": "review_clear"
       },
-      "summary": "设计与代码评审均无阻塞后按同快照验证与补丁重建交付。",
+      "summary": "设计评审无阻塞默认自动进入 dev（可选 --pause-after-design），代码评审无阻塞后按同快照验证与补丁重建交付。",
       "sources": [
         {
           "type": "doc",
           "ref": "docs/TECH_DESIGN.md"
+        },
+        {
+          "type": "question",
+          "ref": "Q-002"
+        },
+        {
+          "type": "question",
+          "ref": "Q-003"
         }
       ]
     },

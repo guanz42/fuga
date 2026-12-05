@@ -56,9 +56,9 @@ fuga/
 
 **角色准入与模型身份（AC-02）。** 引擎只依赖角色能力和标准化结果。按已验证的 CLI 版本与有效权限配置选择适配器。开发需要限定目录写入；评审需要独立新会话和只读访问。适配器负责命令、权限映射、产物提取和模型身份归一化。新后端通过编译期注册，沿用相同的状态机。归档中 Claude Code 路由到 DeepSeek 是执行后端与实际模型不同的一个实例。
 
-1. 在第一次业务调用前分别执行一次只读探测，默认模型配置允许为空。探测采用与正式调用一致的后端、模型选择及路由配置。权限配置与已验证组合不符即阻断。
+1. 在第一次业务调用前分别执行一次只读探测，默认模型配置允许为空。探测采用与正式调用一致的后端、模型选择及路由配置。版本准入采用最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`）+ 必需权限参数组合 + 可信元数据实测可解析校验（不锁死 patch 版本，实测版本号冻结到 `state.json`）；权限配置与已验证组合不符或元数据无法解析即阻断。
 2. 每个适配器须标明经该 CLI 版本样本核验的身份来源，例如后端产生的运行头或按模型列出的结构化用量元数据。记录后端、版本、请求模型、归一化实际模型和来源。忽略提示正文、模型自述和 hooks 的同名字段。别名只按已验证的映射归一；无法排除同一模型或出现多个不可唯一归属的模型即视为未知。
-3. 双方身份明确且不同后冻结到任务。每次调用复核实际身份与冻结值；未知、相同、漂移或缺少可信元数据则保留原始日志、暂停当前阶段，相关产物不入账为有效证据。若可写调用已改动副本，隔离该次改动并恢复阶段前候选，再允许重试。后续恢复须满足原身份约束；改变模型组合须新建任务。评审报告中的模型字段必须与该次元数据一致。
+3. 双方身份明确且不同后冻结到任务。每次调用复核实际身份与冻结值；未知、相同、漂移或缺少可信元数据则保留原始日志、暂停当前阶段，相关产物不入账为有效证据。若可写调用已改动副本，隔离该次改动并恢复阶段前候选，再允许重试。后续恢复须满足原身份约束；改变模型组合须新建任务。评审 Prompt 向 Reviewer 明确注入冻结后的归一化 `ActualModel`，评审报告中的 `reviewer_model` 字段必须与该值精确一致。
 
 ### 3.2 进程组生命周期与安全停止（AC-09）
 
@@ -99,7 +99,7 @@ git -C "<repo>" remote remove origin
 ## 5. 状态数据模型、事件流与核心算法（`internal/state`）
 
 ### 5.1 `state.json` 与 `events.jsonl`（恢复权威源约定）
-`state.json` 关键字段与 PRD v0.1 完全一致，包含 `task_status`（`RUNNING/WAITING_USER/COMPLETED/FAILED`）、`quality_status`（`PENDING/PASSED/ACCEPTED_WITH_RISKS/FAILED`）、`process_state`（`IDLE/LAUNCHING/RUNNING/UNKNOWN`）、`active_pid/active_pgid`、`ignored_findings`、`candidate_available`、`design_revision_count`、`code_revision_count`、`hashes`（含 `task_spec`、`test_cmd`、`test_rule`、`decision_md`、`design_md`）、`agent_calls_used`、`max_agent_calls`、`completed_stages`、`evidence`（当前快照的评审/验证/补丁绑定记录）、`models` 与 `stage_history`。
+`state.json` 关键字段与 PRD v0.1 完全一致，包含 `task_status`（`RUNNING/WAITING_USER/COMPLETED/FAILED`）、`quality_status`（`PENDING/PASSED/ACCEPTED_WITH_RISKS/FAILED`）、`process_state`（`IDLE/LAUNCHING/RUNNING/UNKNOWN`）、`active_pid/active_pgid`、`active_design_path`（启用设计阶段时的当前生效 `v<N>/design.md` 单一路径）、`ignored_findings`、`candidate_available`、`design_revision_count`、`code_revision_count`、`hashes`（含 `task_spec`、`test_cmd`、`test_rule`、`decision_md`、`design_md`）、`agent_calls_used`、`max_agent_calls`、`completed_stages`、`evidence`（当前快照的评审/验证/补丁绑定记录）、`models` 与 `stage_history`。
 
 **状态与事件流崩溃恢复口径**：`state.json`（经 `.tmp` → `Sync` → `os.Rename` 原子替换）是恢复与状态判定的**唯一权威源**；`events.jsonl` 为追加式通知/审计流。每次跃迁分配单调递增的 transition_seq，状态和事件使用同一序号。在处理下一次跃迁之前先补齐上次缺失事件；重复恢复按序号去重。每次状态跃迁先原子提交 `state.json`，再追加 `events.jsonl`；若在两者之间崩溃，下次 `resume` 严格以 `state.json` 为准，并追加一条 `state_reconciled` 事件补齐轨迹。
 
@@ -197,7 +197,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 }
 ```
 
-工程验证结果绑定 checkpoint、验证命令和证据规则哈希。只解析本次运行的测试输出。内置解析器累计已实际执行且成功的测试，例如 Go 测试事件中具名用例的通过记录，或 pytest、Jest、Vitest 的非零通过数。单个包零用例不否定其他包的有效用例。全部跳过、零用例、无法识别输出或命令退出非零均判失败；自定义命令可用 `test_evidence_regex` 匹配项目输出的正向执行证据。原始日志和采用的规则随尝试归档。
+工程验证结果绑定 checkpoint、验证命令和证据规则哈希。只解析本次运行的测试输出。内置解析器累计已实际执行且成功的测试，例如 `go test -json` / `go test -v` 中具名用例的通过记录，或 pytest、Jest、Vitest 的非零通过数；对于普通 `go test ./...`（无 `-v`/`-json`），排除 `[no test files]`、`[no tests to run]` 与 `testing: warning: no tests to run` 后出现至少一个通过包行时记 `ExecutedConfirmed=true`、`ExecutedCount=null`（如需严格拦截包内全 `t.Skip`，建议使用 `-v`/`-json` 或 `test_evidence_regex`）。单个包零用例不否定其他包的有效用例。全部跳过（在可识别格式下）、零用例、无法识别输出或命令退出非零均判失败；自定义命令可用 `test_evidence_regex` 匹配项目输出的正向执行证据。原始日志和采用的规则随尝试归档。
 
 ### 5.5 Finding 处置（AC-07 / AC-12）
 
@@ -207,7 +207,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `fuga init <repo> --base <sha> --template <bug\|feature> [--design] --goal "..."` | 在 `~/.fuga/runs/<task-id>/` 初始化独立副本、`task.md`、`state.json`、`events.jsonl` |
+| `fuga init <repo> --base <sha> --template <bug\|feature> [--design] [--pause-after-design] --goal "..."` | 在 `~/.fuga/runs/<task-id>/` 初始化独立副本、`task.md`、`state.json`、`events.jsonl`（启用设计时 0 阻塞默认自动进入 `dev`，传 `--pause-after-design` 则暂停等待人工确认） |
 | `fuga run <task-id>` | 按模板顺序运行全部阶段，直至 `COMPLETED` 或 `WAITING_USER` |
 | `fuga resume <task-id> [--from <stage>]` | 确认原进程组退出 → 多变更哈希校验最早阶段 → 继续运行 |
 | `fuga ignore <task-id> <F-ID> [--report <attempt-id>] --reason "..."` | 将指定阻塞 Finding 标为 `IGNORED` 并记录原因（不篡改原始证据） |
