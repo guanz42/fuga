@@ -11,10 +11,7 @@
     "contracts_directory": "contracts/data",
     "archive_directory": "archive",
     "entrypoints": [
-      "README.md",
-      "skills/knowledge/SKILL.md",
-      "skills/development/SKILL.md",
-      "skills/review/SKILL.md"
+      "README.md"
     ]
   },
   "capabilities": [

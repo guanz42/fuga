@@ -11,9 +11,10 @@ description: 使用 KET 任务上下文、快速 Q-ID 缺口登记、先行假�
 
 ## 启动任务与加载上下文
 
-1. 从明确的用户需求或授权 Issue 启动。运行 `ket doctor` 检查环境与知识就绪度，优先复用同一需求的已有迭代。需要新建时，在实施前执行 `ket task init <slug> [--capability ID] [--contract ID] [--question Q-NNN] [--repo ID] [--stages design,review]` 创建任务工作区（单仓自动填充 `repositories`，优先复用知识根目录 `templates/task/` 模板）。
+1. 从明确的用户需求或授权 Issue 启动。运行 `ket doctor` 检查环境与知识就绪度，优先复用同一需求的已有迭代。需要新建时，在实施前执行 `ket task init <slug> [--capability ID] [--contract ID] [--question Q-NNN] [--repo ID]` 创建任务工作区（单仓自动填充 `repositories`，优先复用知识根目录 `templates/task/` 模板）。项目在 `ket.json` 中配置阶段后，可以用 `--stages` 选择阶段。
    - 迭代统一使用 `NNN-<主题>`，如 `010-iteration-directory-order`。序号从 `001` 到 `999`，表示登记顺序。在配置的任务目录中检查已提交和工作树中的 `iteration.json`，取已用最大序号加一。空仓从 `001` 开始。并行工作树之间先协调编号再创建。
    - 将完整 slug 传给 `ket task init` 并用于后续命令和引用。已有无编号迭代须同时迁移目录、`task_slug` 和相关引用（如 `source_task`）。
+   - 填写新建迭代的 `00-index.md` 和 `00-knowledge-changes.md` 时，先读生成稿，在原有小节内替换占位提示并补充正文，保留模板的标题、说明、小节和导航链接。较长的验收或实测记录可放在当前迭代的阶段笔记中，从 `00-index.md` 链接。
 2. 如后续有新增关联，继续在 `<task_directory>/<slug>/iteration.json`（默认 `.ket/iterations/<slug>/iteration.json`）中维护 `related_capabilities`、`related_contracts`、`related_questions` 与 `knowledge_refs`，并用 `ket task status <slug>` 随时核对实时汇总。
 3. 运行 `ket context --task <slug> --format markdown`，阅读权威的 `recorded` 规则（`written` 与 `oral_recorded`）、已采纳 ADR、已声明数据契约、关联的未决/待回写问题及当前任务本地笔记：
    - 任务草案严格隔离在各自任务目录内，不跨任务互引。
@@ -23,7 +24,7 @@ description: 使用 KET 任务上下文、快速 Q-ID 缺口登记、先行假�
 ## 快速检索与新建 Q-ID（目标 ≤ 2 分钟）
 
 1. 当评审、设计或编码过程中暴露规则缺口、语义歧义或边界问题时，先检查 `<questions_directory>/` 已有问题与当前 `ket context` 输出，优先复用既有 `Q-ID`，避免重复建单。
-2. 若尚无对应 `Q-ID`，优先运行 `ket question init --capability <id> --title "<问题标题>" [--task <slug>] [--due YYYY-MM-DD]` 自动分配下一个未占用编号并独占创建 `Q-NNN.md` + `Q-NNN.meta.json` 配对文件（或手工从 `templates/question/` 复制）。
+2. 若尚无对应 `Q-ID`，运行 `ket question init --capability <id> --title "<问题标题>" [--task <slug>] [--due YYYY-MM-DD]` 自动分配下一个未占用编号并独占创建 `Q-NNN.md` + `Q-NNN.meta.json` 配对文件。
 3. 核对并补充元数据字段，并将该 `Q-ID` 加入 `iteration.json` 的 `related_questions`（`ket question init` 严格只增不改，不原地修改已有 `iteration.json`）。
 
 ## 先行假设与 PR 引用
@@ -42,7 +43,7 @@ description: 使用 KET 任务上下文、快速 Q-ID 缺口登记、先行假�
 
 ## 交接与任务收尾
 
-1. 使用 [Knowledge Skill](../knowledge/SKILL.md) 回写可复用规则或 ADR、更新 `written_back_to`，并完成 `iteration.json` 的 `closure`（`updated`、`no_update_needed` 或 `deferred`）。
+1. 使用 [Knowledge 工作流](knowledge.md) 回写可复用规则或 ADR、更新 `written_back_to`，并完成 `iteration.json` 的 `closure`（`updated`、`no_update_needed` 或 `deferred`）。
 2. 运行 `ket validate --task <slug>`（并用 `ket validate --as-of YYYY-MM-DD` 确认无超期未决问题），随后走项目正常 Git 评审流程。
 
 ## 最小示例与交接

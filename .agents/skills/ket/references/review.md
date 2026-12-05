@@ -80,5 +80,5 @@ description: 结合 context、validate、scan、impact 与基线代码/DDL 核�
 
 ## 交接
 
-- 将新发现的缺口交由 [Development Skill](../development/SKILL.md) 复用或新建 `Q-NNN`、登记 `interim_assumption` 并在原沟通渠道跟踪答复。
-- 将评审确认后的结论交由 [Knowledge Skill](../knowledge/SKILL.md) 完成长期知识回写与任务收尾。
+- 按 [Development 工作流](development.md) 复用或新建 `Q-NNN`、登记 `interim_assumption` 并在原沟通渠道跟踪答复。
+- 按 [Knowledge 工作流](knowledge.md) 将评审确认后的结论写入长期知识并完成任务收尾。

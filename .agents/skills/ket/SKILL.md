@@ -12,13 +12,13 @@ description: 在 KET 项目中评审需求、设计或变更，按项目规则�
 - `NOT_INITIALIZED` 时，先检查仓库根是否存在 `.ket/ket.json`。若存在，按 CLI 不兼容处理，不重新初始化。否则仅在用户要求接入工作树时运行 `ket setup --dry-run --project-id <id> --json`，确认预览后用同一项目 ID 运行 `ket setup --yes --project-id <id> --json`，再运行 doctor。普通评审或开发请求遇到未接入仓库时，只说明当前可用证据和接入选项。
 - 遇到配置冲突、Git 不可用或诊断错误时，先处理相应诊断，再使用知识根。
 
-从知识根按需读取项目提供的工作流文件。以下为默认路径，项目有定制入口时按 `ket.json` 的 `knowledge.entrypoints` 和项目说明查找。
+以下路径相对于本 Skill 目录。按意图读取工作流，并根据项目说明和 `ket.json` 的 `knowledge.entrypoints` 补充项目约定。
 
 | 用户意图 | 读取 |
 | --- | --- |
-| 评审需求、设计或变更 | `skills/review/SKILL.md` |
-| 研发任务、登记缺口或核对答复 | `skills/development/SKILL.md` |
-| 建库、更新规则或契约、起草 ADR、回写结论或收尾 | `skills/knowledge/SKILL.md` |
+| 评审需求、设计或变更 | [Review](references/review.md) |
+| 研发任务、登记缺口或核对答复 | [Development](references/development.md) |
+| 建库、更新规则或契约、起草 ADR、回写结论或收尾 | [Knowledge](references/knowledge.md) |
 
 评审有对应任务时，用 `ket context --task <slug> --format markdown` 加载关联知识，再按 Review 工作流检查。没有任务且请求仅需评审意见时，固定 `result.head_revision` 或用户指定的完整提交 SHA，运行 `ket validate --scope baseline --knowledge-rev <SHA> --as-of <YYYY-MM-DD> --json`。通过 `git show <SHA>:<knowledge_prefix>/<path>` 读取该提交中的规则、ADR 和来源。`worktree_dirty: true` 时尤其不得把工作树文件当作该固定提交的权威内容，并在答复中说明核对范围。需要建立任务工作区时按 Development 工作流初始化。
 

@@ -6,7 +6,7 @@
 
 本仓库使用 KET v2（`schema_version: 2`）管理能力规则、待决问题（`Q-ID`）、ADR 与迭代上下文（配置见 `.ket/ket.json`，导航见 `.ket/README.md`；Codex 入口为 `.agents/skills/ket/SKILL.md`）。
 
-- **按场景加载 Skill**：评审读 `.ket/skills/review/SKILL.md`；研发与缺口跟踪读 `.ket/skills/development/SKILL.md`；知识回写与收尾读 `.ket/skills/knowledge/SKILL.md`。
+- **按场景加载 Skill**：评审读 `.agents/skills/ket/references/review.md`；研发与缺口跟踪读 `.agents/skills/ket/references/development.md`；知识回写与收尾读 `.agents/skills/ket/references/knowledge.md`。
 - **迭代命名**：新建迭代统一使用 `NNN-<主题>`（`001–999`，如 `002-t2-2-provider`），通过 `ket task init <NNN-slug>` 创建并用 `ket context --task <NNN-slug> --format markdown` 加载上下文。
 - **来源纪律**：仅以 `recorded`（`written`/`oral_recorded`）规则和已采纳 ADR 为权威依据；AI 新提出的缺口必须标为 `ai_draft`，不得伪造正式产品答复。
 
