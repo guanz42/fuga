@@ -9,6 +9,8 @@
 - **Dev 默认后端**：`/opt/homebrew/bin/codex`（`codex-cli 0.171.0`，实际模型 `gpt-6.2-sol`，provider `openai`）
 - **Review 默认后端**：`/Users/gz/.local/bin/claude`（`2.1.332 (Claude Code)`，实际路由模型 `workbuddy/deepseek-v4.1-flash[1m]`）
 
+> 说明：以上为 G0 时点的实测快照，也是 `codex >= 0.171.0` / `claude >= 2.1.332` 准入最低基线的来源。后续本机 CLI 已升级（`codex-cli 0.174.0` / `claude 2.1.336`），T3.3 全链路烟雾即在升级后环境跑通；准入按最低基线 + 实测版本冻结，不锁死 patch（见 [Q-004](../.ket/questions/Q-004.md)）。
+
 ## 2. PF-01～PF-05 实测结果
 
 | 编号 | 测试项 | 结论 | 关键实测事实 |

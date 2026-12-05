@@ -37,6 +37,8 @@ go build -o ./bin/fuga ./cmd/fuga
 ./bin/fuga --help
 ```
 
+> 如需通过 `go install` 从远端拉取，将 `go.mod` 的 module 由 `fuga` 改为 `github.com/<you>/fuga` 并同步 `internal/*` 导入路径即可；仅本地构建无需修改。
+
 ## 目录结构
 
 ```text

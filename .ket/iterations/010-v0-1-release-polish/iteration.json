@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "task_slug": "010-v0-1-release-polish",
+  "title": "v0.1 收尾：report 补测与版本基线对齐",
+  "source_type": "product",
+  "source": "docs/IMPLEMENTATION.md#4",
+  "owner": "guanz42",
+  "status": "closed",
+  "stages": [],
+  "knowledge_base_sha": "b0c01c9998432f005e66b68da15c5dc51c910df9",
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "workflow-orchestration",
+    "provider-governance"
+  ],
+  "related_questions": [
+    "Q-004"
+  ],
+  "closure": {
+    "disposition": "updated",
+    "summary": "为 internal/report 补齐交付渲染测试；将 PRD/TECH_DESIGN/IMPLEMENTATION/G0 与 README 的 CLI 版本表述统一为“最低兼容基线 + 实测版本冻结”口径（Q-004），消除文档基线与实测环境漂移。",
+    "knowledge_refs": [
+      {
+        "path": "references/provider-governance/rules.md"
+      }
+    ]
+  }
+}
