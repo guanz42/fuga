@@ -175,18 +175,16 @@ func TestWatcherSeedsBaselineThenAdvances(t *testing.T) {
 	)
 
 	hub := NewTaskEventHub()
-	var notified []state.Event
-	w := NewWatcher(runsRoot, statePath, 50*time.Millisecond, hub, notifierFunc(func(_ string, evs []state.Event) {
-		notified = append(notified, evs...)
-	}))
+	fake := NewFakeNotifier(0)
+	w := NewWatcher(runsRoot, statePath, 50*time.Millisecond, hub, fake)
 	if err := w.LoadCursor(); err != nil {
 		t.Fatalf("LoadCursor: %v", err)
 	}
 
 	// First tick seeds baseline; must NOT notify historical events.
 	w.tick(context.Background())
-	if len(notified) != 0 {
-		t.Fatalf("first tick must not replay history, got %d notified", len(notified))
+	if len(fake.Received()) != 0 {
+		t.Fatalf("first tick must not replay history, got %d notified", len(fake.Received()))
 	}
 	cursor, ok := w.CursorFor("task-w")
 	if !ok || cursor.LastTransitionSeq != 3 {
@@ -198,13 +196,14 @@ func TestWatcherSeedsBaselineThenAdvances(t *testing.T) {
 		t.Fatalf("save state: %v", err)
 	}
 
-	// Append a new event; next tick should notify exactly it.
-	if err := state.AppendEvent(taskDir, state.Event{TS: "t4", TaskID: "task-w", TransitionSeq: 4, TaskStatus: state.TaskWaitingUser}); err != nil {
+	// Append a notifiable transition (→ WAITING_USER); next tick should notify exactly it.
+	if err := state.AppendEvent(taskDir, state.Event{TS: "t4", TaskID: "task-w", TransitionSeq: 4, Event: "stage_blocked", TaskStatus: state.TaskWaitingUser}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
 	w.tick(context.Background())
-	if len(notified) != 1 || notified[0].TransitionSeq != 4 {
-		t.Fatalf("expected only the new event notified, got %+v", notified)
+	got := fake.Received()
+	if len(got) != 1 || got[0].TransitionSeq != 4 {
+		t.Fatalf("expected only the new event notified, got %+v", got)
 	}
 	cursor, _ = w.CursorFor("task-w")
 	if cursor.LastTransitionSeq != 4 || cursor.LastTaskStatus != state.TaskWaitingUser {
@@ -218,8 +217,8 @@ func TestWatcherRestartContinuesFromPersistedCursor(t *testing.T) {
 	st := mkState("task-r", "2026-12-01T10:00:00Z")
 	st.TransitionSeq = 2
 	writeTask(t, runsRoot, st,
-		state.Event{TS: "t1", TaskID: "task-r", TransitionSeq: 1},
-		state.Event{TS: "t2", TaskID: "task-r", TransitionSeq: 2},
+		state.Event{TS: "t1", TaskID: "task-r", TransitionSeq: 1, Event: "stage_started", TaskStatus: state.TaskRunning},
+		state.Event{TS: "t2", TaskID: "task-r", TransitionSeq: 2, Event: "stage_completed", TaskStatus: state.TaskRunning},
 	)
 
 	// Pre-persist a cursor at seq 1 as if a previous run had consumed up to it.
@@ -229,23 +228,15 @@ func TestWatcherRestartContinuesFromPersistedCursor(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 
-	var notified []state.Event
-	w := NewWatcher(runsRoot, statePath, time.Second, nil, notifierFunc(func(_ string, evs []state.Event) {
-		notified = append(notified, evs...)
-	}))
+	fake := NewFakeNotifier(0)
+	w := NewWatcher(runsRoot, statePath, time.Second, nil, fake)
 	if err := w.LoadCursor(); err != nil {
 		t.Fatalf("LoadCursor: %v", err)
 	}
 	w.tick(context.Background())
-	// Should resume from seq 1 and notify only seq 2 (no dup, no miss).
-	if len(notified) != 1 || notified[0].TransitionSeq != 2 {
-		t.Fatalf("expected only seq 2 notified after restart, got %+v", notified)
+	// Should resume from seq 1 and notify only seq 2 (no dup, no miss). seq 2 is stage_completed.
+	got := fake.Received()
+	if len(got) != 1 || got[0].TransitionSeq != 2 {
+		t.Fatalf("expected only seq 2 notified after restart, got %+v", got)
 	}
-}
-
-// notifierFunc adapts a func to EventNotifier.
-type notifierFunc func(taskID string, events []state.Event)
-
-func (f notifierFunc) OnEvents(_ context.Context, taskID string, events []state.Event) {
-	f(taskID, events)
 }

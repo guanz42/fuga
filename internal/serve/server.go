@@ -33,7 +33,7 @@ type Options struct {
 	RunsRoot       string
 	ServeStatePath string
 	PollInterval   time.Duration
-	Notifier       EventNotifier
+	Notifier       Notifier
 }
 
 // New constructs a Server and its watcher.

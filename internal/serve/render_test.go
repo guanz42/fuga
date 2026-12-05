@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -192,24 +191,17 @@ func TestStartupVsRuntimeTaskEventDelivery(t *testing.T) {
 		state.Event{TS: "t2", TaskID: "task-hist", TransitionSeq: 2},
 	)
 
-	var mu sync.Mutex
-	var got []state.Event
-	w := NewWatcher(runsRoot, statePath, time.Hour, nil, notifierFunc(func(_ string, evs []state.Event) {
-		mu.Lock()
-		got = append(got, evs...)
-		mu.Unlock()
-	}))
+	fake := NewFakeNotifier(0)
+	w := NewWatcher(runsRoot, statePath, time.Hour, nil, fake)
 	if err := w.LoadCursor(); err != nil {
 		t.Fatalf("LoadCursor: %v", err)
 	}
 
 	// First launch scan: seeds baseline, must NOT replay history.
 	w.tick(context.Background())
-	mu.Lock()
-	if len(got) != 0 {
-		t.Fatalf("startup must not replay history, got %d", len(got))
+	if len(fake.Received()) != 0 {
+		t.Fatalf("startup must not replay history, got %d", len(fake.Received()))
 	}
-	mu.Unlock()
 
 	// A new task appears AFTER startup with an immediately-failing sequence: seq1 initialized,
 	// seq2 admission_rejected — all within one poll window.
@@ -221,16 +213,20 @@ func TestStartupVsRuntimeTaskEventDelivery(t *testing.T) {
 	)
 
 	w.tick(context.Background())
-	mu.Lock()
-	defer mu.Unlock()
+	// The runtime task's seq 1 must NOT be swallowed: the cursor must have advanced to seq 2, and the
+	// notifiable admission_rejected (seq 2) must have been delivered.
+	cursor, ok := w.CursorFor("task-late")
+	if !ok || cursor.LastTransitionSeq != 2 {
+		t.Fatalf("runtime task cursor = %+v ok=%v, want seq 2 (events must not be swallowed)", cursor, ok)
+	}
 	var lateSeqs []int64
-	for _, ev := range got {
-		if ev.TaskID == "task-late" {
-			lateSeqs = append(lateSeqs, ev.TransitionSeq)
+	for _, n := range fake.Received() {
+		if n.TaskID == "task-late" {
+			lateSeqs = append(lateSeqs, n.TransitionSeq)
 		}
 	}
-	if len(lateSeqs) != 2 || lateSeqs[0] != 1 || lateSeqs[1] != 2 {
-		t.Fatalf("runtime-created task must deliver seq 1 and 2, got %+v (all=%+v)", lateSeqs, got)
+	if len(lateSeqs) != 1 || lateSeqs[0] != 2 {
+		t.Fatalf("runtime-created task must notify its admission_rejected (seq 2), got %+v", lateSeqs)
 	}
 }
 

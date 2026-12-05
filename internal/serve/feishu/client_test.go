@@ -1,0 +1,234 @@
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	lark "github.com/larksuite/oapi-sdk-go/v3"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+
+	"fuga/internal/serve"
+)
+
+func TestBuildCardContentIncludesBlockingAndConsole(t *testing.T) {
+	n := serve.Notification{
+		TaskID:        "task-abc",
+		TransitionSeq: 7,
+		Stage:         "review",
+		Event:         "stage_blocked",
+		TaskStatus:    "WAITING_USER",
+		QualityStatus: "PENDING",
+		Summary:       "2 blocking findings remain",
+		Blocking: []serve.BlockingItem{
+			{Stage: "review", FindingID: "F-001", AttemptID: "att-9", Severity: "HIGH", Claim: "nil deref"},
+			{Stage: "review", FindingID: "F-002", AttemptID: "att-9", Severity: "CRITICAL", Claim: "sql injection"},
+		},
+		ConsoleURL: "https://box.tailnet.ts.net/tasks/task-abc",
+	}
+
+	content, err := BuildCardContent(n)
+	if err != nil {
+		t.Fatalf("BuildCardContent: %v", err)
+	}
+	if !json.Valid([]byte(content)) {
+		t.Fatalf("card content is not valid JSON: %s", content)
+	}
+
+	var card map[string]any
+	if err := json.Unmarshal([]byte(content), &card); err != nil {
+		t.Fatalf("unmarshal card: %v", err)
+	}
+
+	// Header title must carry the task id and status; template red for WAITING_USER-with-blocking.
+	header, ok := card["header"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing header: %+v", card)
+	}
+	title := header["title"].(map[string]any)["content"].(string)
+	if !strings.Contains(title, "task-abc") || !strings.Contains(title, "WAITING_USER") {
+		t.Errorf("header title = %q", title)
+	}
+	if header["template"] != "orange" {
+		t.Errorf("header template = %v, want orange (WAITING_USER)", header["template"])
+	}
+
+	// Body markdown must include both finding ids, attempt ids, console link.
+	elements := card["elements"].([]any)
+	body := elements[0].(map[string]any)["text"].(map[string]any)["content"].(string)
+	for _, want := range []string{"F-001", "F-002", "att-9", "nil deref", "sql injection", "https://box.tailnet.ts.net/tasks/task-abc"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("card body missing %q; body=%q", want, body)
+		}
+	}
+}
+
+func TestBuildCardContentStatusSeverityColors(t *testing.T) {
+	cases := map[string]string{
+		"FAILED":       "red",
+		"COMPLETED":    "green",
+		"WAITING_USER": "orange",
+		"RUNNING":      "blue",
+	}
+	for status, want := range cases {
+		content, err := BuildCardContent(serve.Notification{TaskID: "t", TaskStatus: status, Event: "x", TransitionSeq: 1})
+		if err != nil {
+			t.Fatalf("status %s: %v", status, err)
+		}
+		var card map[string]any
+		_ = json.Unmarshal([]byte(content), &card)
+		if got := card["header"].(map[string]any)["template"]; got != want {
+			t.Errorf("status %s template = %v, want %s", status, got, want)
+		}
+	}
+}
+
+func TestNewCardNotifierValidation(t *testing.T) {
+	if _, err := NewCardNotifier("", "secret", "oc_chat"); err == nil {
+		t.Errorf("expected error for empty app_id")
+	}
+	if _, err := NewCardNotifier("app", "", "oc_chat"); err == nil {
+		t.Errorf("expected error for empty app_secret")
+	}
+	if _, err := NewCardNotifier("app", "secret", ""); err == nil {
+		t.Errorf("expected error for empty notify_chat_id")
+	}
+
+	cn, err := NewCardNotifier("app", "secret", "oc_chat")
+	if err != nil {
+		t.Fatalf("NewCardNotifier: %v", err)
+	}
+	if cn.Name() != "feishu" {
+		t.Errorf("Name() = %q", cn.Name())
+	}
+	if cn.receiveType != "chat_id" {
+		t.Errorf("receiveType = %q, want chat_id for oc_ prefix", cn.receiveType)
+	}
+
+	on, err := NewCardNotifier("app", "secret", "ou_user")
+	if err != nil {
+		t.Fatalf("NewCardNotifier open_id: %v", err)
+	}
+	if on.receiveType != "open_id" {
+		t.Errorf("receiveType = %q, want open_id", on.receiveType)
+	}
+}
+
+func TestNewLongConnValidation(t *testing.T) {
+	if _, err := NewLongConn("", "secret"); err == nil {
+		t.Errorf("expected error for empty app_id")
+	}
+	lc, err := NewLongConn("app", "secret")
+	if err != nil {
+		t.Fatalf("NewLongConn: %v", err)
+	}
+	// Start without installing a handler must error (no network attempted).
+	if err := lc.Start(context.Background()); err == nil {
+		t.Errorf("expected Start to error when handler not installed")
+	}
+}
+
+func TestCardNotifierSatisfiesServeNotifier(t *testing.T) {
+	var _ serve.Notifier = (*CardNotifier)(nil)
+}
+
+// fakeHTTPClient mocks larkcore.HttpClient by dispatching canned responses on request path,
+// letting CardNotifier.Notify be exercised offline (no real network).
+type fakeHTTPClient struct {
+	code int    // biz code returned by the message-create endpoint
+	msg  string // biz msg
+}
+
+func (f *fakeHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	body := ""
+	status := 200
+	switch {
+	case strings.Contains(req.URL.Path, "app_access_token") ||
+		strings.Contains(req.URL.Path, "tenant_access_token"):
+		body = `{"code":0,"msg":"ok","app_access_token":"a-token","tenant_access_token":"t-token","expire":7200}`
+	case strings.Contains(req.URL.Path, "/im/v1/messages"):
+		body = `{"code":` + strconv.Itoa(f.code) + `,"msg":"` + f.msg + `","data":{"message_id":"om_x"}}`
+	default:
+		status = 404
+		body = `{"code":404,"msg":"not found"}`
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func TestCardNotifierNotifyOffline(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		cn := &CardNotifier{
+			client:      lark.NewClient("app", "secret", lark.WithHttpClient(&fakeHTTPClient{code: 0, msg: "ok"})),
+			receiveID:   "oc_chat",
+			receiveType: larkim.ReceiveIdTypeChatId,
+		}
+		if err := cn.Notify(context.Background(), serve.Notification{TaskID: "t1", Event: "stage_blocked", TransitionSeq: 2, TaskStatus: "WAITING_USER"}); err != nil {
+			t.Fatalf("Notify success path returned error: %v", err)
+		}
+	})
+
+	t.Run("non-zero business code", func(t *testing.T) {
+		cn := &CardNotifier{
+			client:      lark.NewClient("app", "secret", lark.WithHttpClient(&fakeHTTPClient{code: 99991663, msg: "invalid receive_id"})),
+			receiveID:   "oc_bad",
+			receiveType: larkim.ReceiveIdTypeChatId,
+		}
+		err := cn.Notify(context.Background(), serve.Notification{TaskID: "t1", Event: "x", TransitionSeq: 1})
+		if err == nil {
+			t.Fatalf("expected error on non-zero business code")
+		}
+		if !strings.Contains(err.Error(), "99991663") {
+			t.Errorf("error should carry the business code: %v", err)
+		}
+	})
+}
+
+// TestLongConnStartReturnsOnCancel verifies Start does not hang when ctx is already cancelled,
+// guarding against the oapi-sdk-go v3.3.0 `select {}` in ws.Client.Start (graceful shutdown).
+func TestLongConnStartReturnsOnCancel(t *testing.T) {
+	lc, err := NewLongConn("app", "secret")
+	if err != nil {
+		t.Fatalf("NewLongConn: %v", err)
+	}
+	disp := dispatcher.NewEventDispatcher("", "")
+	if err := lc.InstallHandler(disp); err != nil {
+		t.Fatalf("InstallHandler: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // already cancelled
+
+	done := make(chan error, 1)
+	go func() { done <- lc.Start(ctx) }()
+	select {
+	case <-done:
+		// returned promptly — good
+	case <-time.After(3 * time.Second):
+		t.Fatalf("LongConn.Start did not return after ctx cancellation (would hang graceful shutdown)")
+	}
+}
+
+// TestInstallHandlerRejectsNil guards against nil handler panics on first inbound message.
+func TestInstallHandlerRejectsNil(t *testing.T) {
+	lc, err := NewLongConn("app", "secret")
+	if err != nil {
+		t.Fatalf("NewLongConn: %v", err)
+	}
+	if err := lc.InstallHandler(nil); err == nil {
+		t.Errorf("expected InstallHandler(nil) to return an error")
+	}
+	if err := lc.Start(context.Background()); err == nil {
+		t.Errorf("expected Start to error after rejected nil handler")
+	}
+}

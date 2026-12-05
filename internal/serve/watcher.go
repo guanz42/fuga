@@ -9,12 +9,6 @@ import (
 	"fuga/internal/state"
 )
 
-// EventNotifier receives a task's newly observed events as the watcher advances its cursor.
-// M-B plugs a Feishu-backed implementation here; the read-only console ignores it.
-type EventNotifier interface {
-	OnEvents(ctx context.Context, taskID string, events []state.Event)
-}
-
 // TaskEventHub fans out live event notifications to SSE subscribers, keyed by task_id.
 type TaskEventHub struct {
 	mu   sync.Mutex
@@ -74,7 +68,10 @@ type Watcher struct {
 	now          func() time.Time
 
 	hub      *TaskEventHub
-	notifier EventNotifier
+	notifier Notifier
+
+	// consoleBaseURL optionally prefixes task deep links in notifications (e.g. a Tailscale URL).
+	consoleBaseURL string
 
 	// baselineSeeded is false until the first full scan completes. Only that first scan seeds
 	// cursor baselines for pre-existing tasks; tasks that appear afterward are consumed from
@@ -85,8 +82,9 @@ type Watcher struct {
 	state ServeState
 }
 
-// NewWatcher constructs a Watcher. A nil hub is replaced with a fresh one.
-func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *TaskEventHub, notifier EventNotifier) *Watcher {
+// NewWatcher constructs a Watcher. A nil hub is replaced with a fresh one. A nil notifier disables
+// outbound notifications.
+func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *TaskEventHub, notifier Notifier) *Watcher {
 	if pollInterval <= 0 {
 		pollInterval = 1000 * time.Millisecond
 	}
@@ -103,6 +101,12 @@ func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *Tas
 		state:        newServeState(),
 	}
 }
+
+// SetNotifier installs (or replaces) the outbound notifier.
+func (w *Watcher) SetNotifier(n Notifier) { w.notifier = n }
+
+// SetConsoleBaseURL sets the optional prefix used for task deep links in notifications.
+func (w *Watcher) SetConsoleBaseURL(u string) { w.consoleBaseURL = u }
 
 // Hub returns the event hub so the HTTP layer can register SSE subscribers.
 func (w *Watcher) Hub() *TaskEventHub { return w.hub }
@@ -198,8 +202,14 @@ func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 	for _, ev := range events {
 		w.hub.publish(taskID, ev)
 	}
-	if w.notifier != nil {
-		w.notifier.OnEvents(ctx, taskID, events)
+	// Notify before advancing the cursor (bounded retries; never blocks the engine). A send failure
+	// must not prevent cursor advancement, so this is fire-and-forget within the retry budget.
+	w.dispatchNotifications(ctx, taskDir, events, cursor)
+
+	if ctx.Err() != nil {
+		// Local shutdown/cancel raced the batch: do NOT advance the cursor, so the unprocessed events
+		// are re-delivered on the next run instead of being silently skipped (§6.2 / R-AC-05).
+		return false
 	}
 
 	last := events[len(events)-1]
