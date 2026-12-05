@@ -1,6 +1,8 @@
 package validator
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -491,4 +493,49 @@ func TestValidateInvalidInputsAndMalformedJSON(t *testing.T) {
 		t.Fatalf("unexpected error for null findings: %v", err)
 	}
 	assertContainsIssue(t, issues, "invalid 'findings': must be a JSON array")
+}
+
+func TestLocationUnmarshalAcceptsIntegerAndStringParagraph(t *testing.T) {
+	// Integer-valued paragraph (as accepted by validation) must round-trip through
+	// plain json.Unmarshal into ReviewReport, which report/engine rely on.
+	reportJSON := `{
+		"reviewer_model": "claude-sonnet-4",
+		"design_hash": "abc",
+		"summary": "s",
+		"findings": [
+			{"id":"D-001","severity":"HIGH","location":{"file":"a.md","paragraph":4},
+			 "claim":"c","evidence":"e","suggestion":"s","status":"OPEN"},
+			{"id":"D-002","severity":"LOW","location":{"file":"b.md","paragraph":"§7"},
+			 "claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}
+		]
+	}`
+	var rep ReviewReport
+	if err := json.Unmarshal([]byte(reportJSON), &rep); err != nil {
+		t.Fatalf("unmarshal with integer paragraph failed: %v", err)
+	}
+	if got := rep.Findings[0].Location.Paragraph; got != "4" {
+		t.Fatalf("integer paragraph = %q, want \"4\"", got)
+	}
+	if got := rep.Findings[1].Location.Paragraph; got != "§7" {
+		t.Fatalf("string paragraph = %q, want \"§7\"", got)
+	}
+
+	// Omitted / null paragraph decodes to empty string.
+	var loc Location
+	if err := json.Unmarshal([]byte(`{"file":"c.md"}`), &loc); err != nil || loc.Paragraph != "" {
+		t.Fatalf("omitted paragraph: loc=%+v err=%v", loc, err)
+	}
+
+	// Invalid paragraph (zero, float, empty string) is rejected with the sentinel
+	// error so callers scanning rejected history can treat it as recoverable.
+	for _, bad := range []string{`{"file":"x.md","paragraph":0}`, `{"file":"x.md","paragraph":1.5}`, `{"file":"x.md","paragraph":""}`} {
+		var badLoc Location
+		err := json.Unmarshal([]byte(bad), &badLoc)
+		if err == nil {
+			t.Fatalf("expected rejection for %s", bad)
+		}
+		if !errors.Is(err, ErrInvalidLocationParagraph) {
+			t.Fatalf("expected ErrInvalidLocationParagraph for %s, got %v", bad, err)
+		}
+	}
 }

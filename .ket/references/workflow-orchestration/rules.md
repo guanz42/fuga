@@ -38,5 +38,5 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)、[Q-002](../../questions/Q-002.md)、[Q-003](../../questions/Q-003.md)（均已确认并回写）。
+- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)、[Q-002](../../questions/Q-002.md)、[Q-003](../../questions/Q-003.md)、[Q-005](../../questions/Q-005.md)（均已确认并回写）。
 - **待确认项：** 无。

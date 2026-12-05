@@ -103,10 +103,13 @@ func writeStatus(out *strings.Builder, taskDir string, st state.TaskState) {
 			out.WriteByte('\n')
 		}
 	}
-	for _, finding := range st.IgnoredFindings {
-		fmt.Fprintf(out, "- %s %s %s target %s --report %s on %s, reason %q\n",
-			finding.Stage, finding.FindingID, finding.Status, finding.TargetHash,
-			finding.ReportAttemptID, finding.DecidedAt, finding.Reason)
+	if len(st.IgnoredFindings) > 0 {
+		out.WriteString("\nIgnored findings:\n")
+		for _, finding := range st.IgnoredFindings {
+			fmt.Fprintf(out, "- %s %s %s target %s --report %s on %s, reason %q\n",
+				finding.Stage, finding.FindingID, finding.Status, finding.TargetHash,
+				finding.ReportAttemptID, finding.DecidedAt, finding.Reason)
+		}
 	}
 }
 

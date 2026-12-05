@@ -240,3 +240,87 @@ func readDeliveryArtifact(t *testing.T, path string) []byte {
 	}
 	return data
 }
+
+func TestSelectReviewSkipsRejectedTypeMismatchHistory(t *testing.T) {
+	taskDir := t.TempDir()
+	const sha = "deadbeef"
+	const model = "deepseek-v4.1-flash"
+
+	// Current, valid code review with a blocking finding F-002.
+	current := `{"reviewer_model":"` + model + `","checkpoint_sha":"` + sha + `","summary":"s","findings":[
+		{"id":"F-002","severity":"HIGH","location":{"file":"a.go","line":3},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`
+	if err := os.WriteFile(filepath.Join(taskDir, "current.json"), []byte(current), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A rejected historical attempt whose JSON has a type mismatch ("findings" is a string).
+	if err := os.WriteFile(filepath.Join(taskDir, "bad.json"), []byte(`{"reviewer_model":"`+model+`","checkpoint_sha":"`+sha+`","summary":"s","findings":"none"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := state.TaskState{
+		TaskID:        "T-SELECT",
+		CheckpointSHA: sha,
+		Evidence: state.EvidenceState{CodeReview: &state.ReviewEvidence{
+			AttemptID:          "attempt-cur",
+			ReportPath:         "current.json",
+			TargetHash:         sha,
+			ReviewerModel:      model,
+			Valid:              true,
+			BlockingFindingIDs: []string{"F-002"},
+		}},
+		StageHistory: []state.StageRecord{
+			{Stage: state.StageReview, AttemptID: "attempt-bad", ReportPath: "bad.json", Result: state.StageResultFailed},
+		},
+	}
+
+	review, err := selectReview(taskDir, st, "", "F-002")
+	if err != nil {
+		t.Fatalf("rejected type-mismatch history should be skipped, got: %v", err)
+	}
+	if review.AttemptID != "attempt-cur" {
+		t.Fatalf("selected attempt = %q, want attempt-cur", review.AttemptID)
+	}
+}
+
+func TestSelectReviewSkipsRejectedInvalidParagraphHistory(t *testing.T) {
+	taskDir := t.TempDir()
+	const sha = "deadbeef"
+	const model = "deepseek-v4.1-flash"
+
+	current := `{"reviewer_model":"` + model + `","checkpoint_sha":"` + sha + `","summary":"s","findings":[
+		{"id":"F-002","severity":"HIGH","location":{"file":"a.go","line":3},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`
+	if err := os.WriteFile(filepath.Join(taskDir, "current.json"), []byte(current), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A rejected historical design report with an invalid paragraph (0), which
+	// unmarshals into validator.ErrInvalidLocationParagraph rather than a JSON syntax/type error.
+	if err := os.WriteFile(filepath.Join(taskDir, "bad-para.json"),
+		[]byte(`{"reviewer_model":"`+model+`","design_hash":"h","summary":"s","findings":[
+			{"id":"D-001","severity":"HIGH","location":{"file":"design.md","paragraph":0},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := state.TaskState{
+		TaskID:        "T-SELECT-PARA",
+		CheckpointSHA: sha,
+		Evidence: state.EvidenceState{CodeReview: &state.ReviewEvidence{
+			AttemptID:          "attempt-cur",
+			ReportPath:         "current.json",
+			TargetHash:         sha,
+			ReviewerModel:      model,
+			Valid:              true,
+			BlockingFindingIDs: []string{"F-002"},
+		}},
+		StageHistory: []state.StageRecord{
+			{Stage: state.StageDesignReview, AttemptID: "attempt-bad-para", ReportPath: "bad-para.json", Result: state.StageResultFailed},
+		},
+	}
+
+	review, err := selectReview(taskDir, st, "", "F-002")
+	if err != nil {
+		t.Fatalf("rejected invalid-paragraph history should be skipped, got: %v", err)
+	}
+	if review.AttemptID != "attempt-cur" {
+		t.Fatalf("selected attempt = %q, want attempt-cur", review.AttemptID)
+	}
+}

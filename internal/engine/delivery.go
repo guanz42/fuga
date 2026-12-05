@@ -146,9 +146,15 @@ func selectReview(taskDir string, st state.TaskState, attemptID, findingID strin
 		seen[attempt.AttemptID] = true
 		raw, err := report.ReadReview(taskDir, attempt.ReportPath)
 		if err != nil {
-			// A malformed rejected output contains no usable Finding IDs.
+			// A malformed rejected output contains no usable Finding IDs. Syntax
+			// errors, type mismatches (e.g. "findings": "none"), and invalid
+			// location.paragraph values can all result from rejected model output,
+			// so skip any of them for a failed attempt.
 			var syntax *json.SyntaxError
-			if attempt.Result == state.StageResultFailed && errors.As(err, &syntax) {
+			var typeErr *json.UnmarshalTypeError
+			recoverable := errors.As(err, &syntax) || errors.As(err, &typeErr) ||
+				errors.Is(err, validator.ErrInvalidLocationParagraph)
+			if attempt.Result == state.StageResultFailed && recoverable {
 				continue
 			}
 			return report.Review{}, newSafetyErr(CodeValidationFailed, "cannot check report history; specify --report", err)
@@ -197,6 +203,13 @@ func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 	quality.PatchVerified = true
 	if !force && !canDeliver(state.ComputeQualityStatus(quality)) {
 		return result, newBlockedErr(CodeStageBlocked, "current review or verification did not pass; use export --force", nil)
+	}
+	// Non-force export must only refresh evidence for a fully completed delivery;
+	// otherwise delivery.md could report quality_status = PASSED while the task is
+	// still WAITING_USER (which cannot be represented by a passing exit code).
+	if !force && st.TaskStatus != state.TaskCompleted {
+		return result, newSafetyErr(CodeResumeRequired,
+			"task has not completed delivery; run fuga resume to finish, or use export --force to export evidence", nil)
 	}
 	if _, err := state.ReconcileEvents(taskDir, st); err != nil {
 		return result, err

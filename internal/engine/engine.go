@@ -119,6 +119,9 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	if template == "bug" && req.EnableDesignStage {
 		return state.TaskState{}, newUsageErr(CodeInvalidInput, "bug template does not support EnableDesignStage=true", nil)
 	}
+	if req.PauseAfterDesign && !req.EnableDesignStage {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "--pause-after-design requires EnableDesignStage=true", nil)
+	}
 	if strings.TrimSpace(req.Goal) == "" {
 		return state.TaskState{}, newUsageErr(CodeInvalidInput, "goal is required", nil)
 	}
@@ -157,17 +160,16 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 		}
 		return state.TaskState{}, fmt.Errorf("create task dir %s: %w", taskDir, err)
 	}
-	bootID, _ := e.opts.BootID()
-	lock, err := AcquireTaskLock(taskDir, "init", bootID, e.opts.Now())
-	if err != nil {
-		return state.TaskState{}, err
-	}
-	defer lock.Release()
-
 	cleanupOnErr := func(err error) (state.TaskState, error) {
 		_ = os.RemoveAll(taskDir)
 		return state.TaskState{}, err
 	}
+	bootID, _ := e.opts.BootID()
+	lock, err := AcquireTaskLock(taskDir, "init", bootID, e.opts.Now())
+	if err != nil {
+		return cleanupOnErr(err)
+	}
+	defer lock.Release()
 
 	repoDir := filepath.Join(taskDir, "repo")
 	if err := gitops.CloneIsolatedRepo(absOrigRepo, resolvedBase, repoDir); err != nil {

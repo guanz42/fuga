@@ -35,7 +35,7 @@ Usage:
   fuga <command> [options]
 
 Commands:
-  init <repo> --base <sha> --template <bug|feature> --goal <text> [--design] [--pause-after-design]
+  init <repo> --base <sha> --template <bug|feature> --goal <text> [--design] [--pause-after-design] [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
   run <task-id>
   resume <task-id> [--from <stage>]
   ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
@@ -135,10 +135,6 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	var err error
 	if command == "init" {
 		initReq.OrigRepo = operand
-		if initReq.PauseAfterDesign && !initReq.EnableDesignStage {
-			fmt.Fprintln(stderr, "fuga init: --pause-after-design requires --design")
-			return exitUsageOrBl
-		}
 		cfg, err = config.Load(operand)
 	} else {
 		cfg, err = loadTaskConfig()

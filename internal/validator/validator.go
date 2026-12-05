@@ -34,12 +34,44 @@ const (
 	StatusIgnored  = "IGNORED"
 )
 
+// ErrInvalidLocationParagraph marks a 'location.paragraph' value that is neither a
+// non-empty string nor a positive integer. Callers that scan rejected historical
+// reports can use errors.Is to distinguish this recoverable decode failure from
+// other, genuinely blocking report errors.
+var ErrInvalidLocationParagraph = errors.New("invalid location.paragraph")
+
 // Location identifies where a finding occurs in code or design artifacts.
 type Location struct {
 	File      string `json:"file"`
 	Line      int    `json:"line,omitempty"`
 	Section   string `json:"section,omitempty"`
 	Paragraph string `json:"paragraph,omitempty"`
+}
+
+// UnmarshalJSON decodes a Location, accepting 'paragraph' as either a non-empty
+// string or a positive integer (normalized to its decimal string form). This
+// matches what ValidateReviewReport accepts so archived reports remain readable
+// by the plain json.Unmarshal callers in report and engine.
+func (l *Location) UnmarshalJSON(data []byte) error {
+	type locationAlias Location
+	var raw struct {
+		locationAlias
+		Paragraph json.RawMessage `json:"paragraph"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*l = Location(raw.locationAlias)
+	if len(raw.Paragraph) == 0 || strings.TrimSpace(string(raw.Paragraph)) == "null" {
+		l.Paragraph = ""
+		return nil
+	}
+	paragraph, ok := decodeParagraph(raw.Paragraph)
+	if !ok {
+		return fmt.Errorf("%w: must be a non-empty string or integer >= 1", ErrInvalidLocationParagraph)
+	}
+	l.Paragraph = paragraph
+	return nil
 }
 
 // Finding represents a single structured review finding.
