@@ -66,6 +66,93 @@ func RevParse(repo, rev string) (string, error) {
 	return runGitChecked(repo, "rev-parse", "--verify", rev)
 }
 
+// DiffRange returns the git diff between baseSHA and targetSHA inside repo.
+func DiffRange(repo, baseSHA, targetSHA string) (string, error) {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(baseSHA) == "" || strings.TrimSpace(targetSHA) == "" {
+		return "", errors.New("repo, baseSHA, and targetSHA must not be empty")
+	}
+	out, stderr, err := runGit(repo, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff", "--no-ext-diff", baseSHA+".."+targetSHA)
+	if err != nil {
+		return "", fmt.Errorf("git diff %s..%s: %w (stderr: %s)", baseSHA, targetSHA, err, strings.TrimSpace(string(stderr)))
+	}
+	return string(out), nil
+}
+
+// DiffWorkingTree captures current HEAD, porcelain status, unstaged diff, and staged diff for diagnostics/isolation.
+func DiffWorkingTree(repo string) (string, error) {
+	if strings.TrimSpace(repo) == "" {
+		return "", errors.New("repo must not be empty")
+	}
+	var sb strings.Builder
+	if head, err := runGitChecked(repo, "rev-parse", "HEAD"); err == nil {
+		fmt.Fprintf(&sb, "HEAD: %s\n", head)
+	}
+	if status, _, err := runGit(repo, "-c", "core.fileMode=true", "status", "--porcelain=v1", "--untracked-files=all"); err == nil && len(status) > 0 {
+		sb.WriteString("--- status ---\n")
+		sb.Write(status)
+	}
+	if unstaged, _, err := runGit(repo, "-c", "core.fileMode=true", "diff"); err == nil && len(unstaged) > 0 {
+		sb.WriteString("--- unstaged diff ---\n")
+		sb.Write(unstaged)
+	}
+	if staged, _, err := runGit(repo, "-c", "core.fileMode=true", "diff", "--cached"); err == nil && len(staged) > 0 {
+		sb.WriteString("--- staged diff ---\n")
+		sb.Write(staged)
+	}
+	return sb.String(), nil
+}
+
+// WorkspaceSnapshot returns a deterministic fingerprint of HEAD, tracked/staged diffs, and untracked files
+// (excluding whitelisted untracked build globs) so read-only design review can detect any new repo mutation
+// without clobbering pre-existing uncommitted manual edits.
+func WorkspaceSnapshot(repo string, ignoreGlobs []string) (string, error) {
+	if strings.TrimSpace(repo) == "" {
+		return "", errors.New("repo must not be empty")
+	}
+	head, err := runGitChecked(repo, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("read HEAD: %w", err)
+	}
+	rawStatus, stderr, statusErr := runGit(repo, "-c", "core.fileMode=true", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if statusErr != nil {
+		return "", fmt.Errorf("git status: %w (stderr: %s)", statusErr, strings.TrimSpace(string(stderr)))
+	}
+	var sb strings.Builder
+	sb.WriteString("HEAD=")
+	sb.WriteString(head)
+	sb.WriteByte('\n')
+
+	tokens := bytes.Split(rawStatus, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 || tok[2] != ' ' {
+			continue
+		}
+		xy := string(tok[:2])
+		relPath := string(tok[3:])
+		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
+			if i+1 < len(tokens) {
+				i++
+			}
+		}
+		if xy == "??" && matchesAnyIgnoreGlob(relPath, ignoreGlobs) {
+			continue
+		}
+		sb.WriteString(xy)
+		sb.WriteByte(' ')
+		sb.WriteString(relPath)
+		if info, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(relPath))); err == nil && info.Mode().IsRegular() {
+			if data, rerr := os.ReadFile(filepath.Join(repo, filepath.FromSlash(relPath))); rerr == nil {
+				fmt.Fprintf(&sb, " mode=%o len=%d", info.Mode().Perm(), len(data))
+				sb.WriteByte(' ')
+				sb.Write(data)
+			}
+		}
+		sb.WriteByte('\n')
+	}
+	return sb.String(), nil
+}
+
 // CloneIsolatedRepo clones origRepo into targetRepo without hardlinks, checks out baseSHA,
 // removes the origin remote, and verifies Nlink == 1 on all object files and zero remotes.
 func CloneIsolatedRepo(origRepo, baseSHA, targetRepo string) error {

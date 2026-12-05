@@ -193,6 +193,8 @@ type TaskState struct {
 	BaseSHA           string `json:"base_sha"`
 	Template          string `json:"template"`
 	EnableDesignStage bool   `json:"enable_design_stage"`
+	PauseAfterDesign  bool   `json:"pause_after_design,omitempty"`
+	ActiveDesignPath  string `json:"active_design_path,omitempty"`
 
 	TaskStatus    string `json:"task_status"`
 	QualityStatus string `json:"quality_status"`
@@ -775,8 +777,12 @@ func (st *TaskState) InvalidateFromStage(stage string) {
 			st.Evidence.Test = nil
 		}
 	}
-	// Any re-execution from any stage invalidates the current patch verification.
-	st.Evidence.Patch = nil
+	// Re-executing upstream stages (before test) invalidates the current patch verification.
+	// Re-running only StageTest preserves existing patch evidence bound to the unchanged checkpoint
+	// (per task-state-recovery rule idle-test-cmd).
+	if stage != StageTest {
+		st.Evidence.Patch = nil
+	}
 }
 
 // FirstUnfinishedStage returns the earliest required stage not yet validly completed,

@@ -862,3 +862,46 @@ func TestTaskStateTestEvidenceExitCodeAndZeroVsUnknownCount(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidateFromStagePreservesPatchOnTestOnly(t *testing.T) {
+	st := TaskState{
+		EnableDesignStage: true,
+		ActiveDesignPath:  "v2/design.md",
+		CheckpointSHA:     "sha-v2",
+		CheckpointTree:    "tree-v2",
+		CompletedStages: map[string]bool{
+			StageDesign:       true,
+			StageDesignReview: true,
+			StageDev:          true,
+			StageReview:       true,
+			StageTest:         true,
+		},
+		Evidence: EvidenceState{
+			DesignReview: &ReviewEvidence{AttemptID: "dr-1", TargetHash: "dh-1", Valid: true},
+			CodeReview:   &ReviewEvidence{AttemptID: "cr-1", TargetHash: "sha-v2", Valid: true},
+			Test:         &TestEvidence{AttemptID: "t-1", CheckpointSHA: "sha-v2", Passed: true},
+			Patch:        &PatchEvidence{CheckpointSHA: "sha-v2", CheckpointTree: "tree-v2", Attempted: true, Verified: true},
+		},
+	}
+
+	// Re-running StageTest clears only Test evidence and keeps Review + Patch evidence.
+	st.InvalidateFromStage(StageTest)
+	if st.CompletedStages[StageTest] {
+		t.Errorf("StageTest should be cleared")
+	}
+	if !st.CompletedStages[StageReview] || st.Evidence.CodeReview == nil {
+		t.Errorf("StageReview completion and CodeReview evidence must be preserved")
+	}
+	if st.Evidence.Test != nil {
+		t.Errorf("Test evidence must be cleared on StageTest invalidation")
+	}
+	if st.Evidence.Patch == nil || !st.Evidence.Patch.Verified {
+		t.Errorf("Patch evidence bound to unchanged checkpoint must be preserved on StageTest invalidation")
+	}
+
+	// Re-running StageReview invalidates CodeReview, Test, and Patch.
+	st.InvalidateFromStage(StageReview)
+	if st.Evidence.CodeReview != nil || st.Evidence.Patch != nil {
+		t.Errorf("StageReview invalidation must clear CodeReview and Patch evidence")
+	}
+}

@@ -1,0 +1,689 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"fuga/internal/config"
+	"fuga/internal/gitops"
+	"fuga/internal/provider"
+	"fuga/internal/state"
+)
+
+// Options customizes deterministic hooks on Engine (useful for testing without real clocks or OS reboots).
+type Options struct {
+	Now            func() time.Time
+	BootID         func() (string, error)
+	ProbeGroup     func(pgid int) (provider.GroupState, error)
+	TerminateGroup func(pgid int, grace, verifyWait time.Duration) (provider.GroupState, error)
+	RunProcess     func(ctx context.Context, spec provider.ProcessSpec, onStart func(pid, pgid int) error) (provider.ProcessResult, error)
+	// SkipConfigReload prevents Run/Resume from reloading ~/.fuga/config.json over the injected Config.
+	// Useful in deterministic unit tests with custom Config values.
+	SkipConfigReload bool
+}
+
+// Engine orchestrates Fuga's sequential multi-agent workflow without any terminal I/O coupling.
+// It never reads os.Stdin and never calls os.Exit.
+type Engine struct {
+	cfg        config.Config
+	devProv    provider.Provider
+	revProv    provider.Provider
+	opts       Options
+	attemptSeq uint64
+}
+
+// New constructs an Engine with injected Config and role Providers.
+func New(cfg config.Config, devProv, revProv provider.Provider, optFns ...func(*Options)) *Engine {
+	opts := Options{
+		Now:            time.Now,
+		BootID:         provider.CurrentBootID,
+		ProbeGroup:     provider.ProbeProcessGroup,
+		TerminateGroup: provider.TerminateProcessGroup,
+		RunProcess:     provider.RunProcessGroup,
+	}
+	for _, fn := range optFns {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.BootID == nil {
+		opts.BootID = provider.CurrentBootID
+	}
+	if opts.ProbeGroup == nil {
+		opts.ProbeGroup = provider.ProbeProcessGroup
+	}
+	if opts.TerminateGroup == nil {
+		opts.TerminateGroup = provider.TerminateProcessGroup
+	}
+	if opts.RunProcess == nil {
+		opts.RunProcess = provider.RunProcessGroup
+	}
+	return &Engine{
+		cfg:     cfg,
+		devProv: devProv,
+		revProv: revProv,
+		opts:    opts,
+	}
+}
+
+// InitRequest holds parameters for initializing an isolated Fuga task workspace.
+type InitRequest struct {
+	TaskID             string
+	OrigRepo           string
+	BaseSHA            string
+	Template           string // "bug" or "feature"
+	EnableDesignStage  bool
+	PauseAfterDesign   bool
+	Goal               string
+	NonGoals           []string
+	AcceptanceCriteria []string
+	TestCmd            string
+}
+
+var safeTaskIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// TaskDir returns the directory path for taskID under RunsRoot.
+func (e *Engine) TaskDir(taskID string) string {
+	return filepath.Join(e.cfg.RunsRoot, taskID)
+}
+
+// Init creates an isolated task workspace under RunsRoot, clones the repository without hardlinks,
+// writes task.md, freezes revision/call budgets, and persists initial state.json and events.jsonl.
+func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if !safeTaskIDRe.MatchString(taskID) {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("invalid task_id %q: must match %s", req.TaskID, safeTaskIDRe.String()), nil)
+	}
+	origRepo := strings.TrimSpace(req.OrigRepo)
+	if origRepo == "" {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "orig_repo is required", nil)
+	}
+	baseRef := strings.TrimSpace(req.BaseSHA)
+	if baseRef == "" {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "base_sha is required", nil)
+	}
+	template := strings.ToLower(strings.TrimSpace(req.Template))
+	if template != "bug" && template != "feature" {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("invalid template %q: must be \"bug\" or \"feature\"", req.Template), nil)
+	}
+	if template == "bug" && req.EnableDesignStage {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "bug template does not support EnableDesignStage=true", nil)
+	}
+	if strings.TrimSpace(req.Goal) == "" {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "goal is required", nil)
+	}
+
+	// Validate config bounds and RunsRoot safety BEFORE writing anything to disk.
+	if err := e.cfg.Validate(); err != nil {
+		return state.TaskState{}, newUsageErr(CodeUnsafeConfig, "invalid configuration", err)
+	}
+	resolvedRunsRoot, err := config.ValidateRunsRoot(e.cfg.RunsRoot, origRepo)
+	if err != nil {
+		return state.TaskState{}, newSafetyErr(CodeUnsafeConfig, "unsafe runs_root rejected", err)
+	}
+	e.cfg.RunsRoot = resolvedRunsRoot
+
+	// Validate provider role admission before creating workspace (AC-02: reject read-only dev before start).
+	if err := e.validateRoleProviders(); err != nil {
+		return state.TaskState{}, err
+	}
+
+	absOrigRepo, err := filepath.Abs(origRepo)
+	if err != nil {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "resolve orig_repo path failed", err)
+	}
+	resolvedBase, err := gitops.RevParse(absOrigRepo, baseRef+"^{commit}")
+	if err != nil {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("invalid base_sha %q in %s", baseRef, absOrigRepo), err)
+	}
+
+	taskDir := filepath.Join(resolvedRunsRoot, taskID)
+	if _, err := os.Stat(taskDir); err == nil {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("task %q already exists at %s", taskID, taskDir), nil)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return state.TaskState{}, fmt.Errorf("stat task dir %s: %w", taskDir, err)
+	}
+
+	cleanupOnErr := func(err error) (state.TaskState, error) {
+		_ = os.RemoveAll(taskDir)
+		return state.TaskState{}, err
+	}
+
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		return state.TaskState{}, fmt.Errorf("create task dir %s: %w", taskDir, err)
+	}
+
+	repoDir := filepath.Join(taskDir, "repo")
+	if err := gitops.CloneIsolatedRepo(absOrigRepo, resolvedBase, repoDir); err != nil {
+		return cleanupOnErr(fmt.Errorf("clone isolated repo: %w", err))
+	}
+
+	testCmd := strings.TrimSpace(req.TestCmd)
+	if testCmd == "" {
+		testCmd = strings.TrimSpace(e.cfg.DefaultTestCmd)
+	}
+	taskMDPath := filepath.Join(taskDir, "task.md")
+	taskMDContent := renderInitialTaskMD(taskID, req.Goal, req.NonGoals, req.AcceptanceCriteria, testCmd)
+	if err := os.WriteFile(taskMDPath, []byte(taskMDContent), 0o644); err != nil {
+		return cleanupOnErr(fmt.Errorf("write task.md: %w", err))
+	}
+
+	taskSpecHash, err := state.HashTaskSpec(taskMDPath)
+	if err != nil {
+		return cleanupOnErr(err)
+	}
+	extractedCmd, err := state.ExtractTestCmd(taskMDPath)
+	if err != nil {
+		return cleanupOnErr(err)
+	}
+
+	nowStr := e.opts.Now().Format(time.RFC3339)
+	firstStage := state.StageDev
+	if req.EnableDesignStage {
+		firstStage = state.StageDesign
+	}
+
+	st := state.TaskState{
+		TaskID:            taskID,
+		OrigRepo:          absOrigRepo,
+		BaseSHA:           resolvedBase,
+		Template:          template,
+		EnableDesignStage: req.EnableDesignStage,
+		PauseAfterDesign:  req.PauseAfterDesign,
+		TaskStatus:        state.TaskWaitingUser,
+		QualityStatus:     state.QualityPending,
+		CurrentStage:      firstStage,
+		Version:           1,
+		TransitionSeq:     0,
+		CreatedAt:         nowStr,
+		UpdatedAt:         nowStr,
+		ProcessState:      state.ProcessIdle,
+		MaxRevisions:      e.cfg.MaxRevisions,
+		MaxAgentCalls:     e.cfg.MaxAgentCalls,
+		Hashes: state.Hashes{
+			TaskSpec:   taskSpecHash,
+			TestCmd:    state.SHA256String(extractedCmd),
+			TestRule:   state.SHA256String(e.cfg.TestEvidenceRegex),
+			DecisionMD: "",
+			DesignMD:   "",
+		},
+		CompletedStages: make(map[string]bool),
+		IgnoredFindings: []state.IgnoredFinding{},
+		StageHistory:    []state.StageRecord{},
+	}
+
+	if err := e.commitState(taskDir, &st, "task_initialized", firstStage, fmt.Sprintf("initialized %s task (design=%t)", template, req.EnableDesignStage)); err != nil {
+		return cleanupOnErr(err)
+	}
+	return st, nil
+}
+
+// Run executes the configured sequential workflow for taskID until COMPLETED or WAITING_USER.
+func (e *Engine) Run(ctx context.Context, taskID string) (state.TaskState, error) {
+	taskDir, err := e.resolveTaskDir(taskID)
+	if err != nil {
+		return state.TaskState{}, err
+	}
+
+	bootID, _ := e.opts.BootID()
+	lock, err := AcquireTaskLock(taskDir, "run", bootID, e.opts.Now())
+	if err != nil {
+		return state.TaskState{}, err
+	}
+	defer func() { _ = lock.Release() }()
+
+	st, err := state.Load(taskDir)
+	if err != nil {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("load task %q state", taskID), err)
+	}
+
+	// Never bypass process group guard via Run.
+	if st.ProcessState != state.ProcessIdle {
+		return st, newSafetyErr(CodeProcessGuard, fmt.Sprintf("task %q has active/unverified process_state=%s; use resume after verifying process exit", taskID, st.ProcessState), nil)
+	}
+
+	if _, err := state.ReconcileEvents(taskDir, st); err != nil {
+		return st, fmt.Errorf("reconcile events: %w", err)
+	}
+
+	effCfg, err := e.effectiveConfig(st)
+	if err != nil {
+		return st, err
+	}
+
+	if err := e.validateRoleProviders(); err != nil {
+		return st, err
+	}
+
+	// If external files or workspace changed after initialization, require explicit Resume.
+	curHashes, repoDirty, err := e.collectCurrentInputs(taskDir, st, effCfg)
+	if err != nil {
+		return st, err
+	}
+	if st.TransitionSeq > 1 && (curHashes != st.Hashes || repoDirty) {
+		return st, newSafetyErr(CodeResumeRequired, "task inputs or workspace changed since last run; use `fuga resume` for safe recovery", nil)
+	}
+
+	if err := e.ensureModelsAdmitted(ctx, taskDir, &st, effCfg); err != nil {
+		return st, err
+	}
+
+	startStage := state.FirstUnfinishedStage(st)
+	if startStage == "" {
+		return e.ensurePatchAndFinalize(taskDir, &st)
+	}
+
+	return e.executeFromStage(ctx, taskDir, &st, effCfg, startStage)
+}
+
+func (e *Engine) resolveTaskDir(taskID string) (string, error) {
+	id := strings.TrimSpace(taskID)
+	if !safeTaskIDRe.MatchString(id) {
+		return "", newUsageErr(CodeInvalidInput, fmt.Sprintf("invalid task_id %q", taskID), nil)
+	}
+	if strings.TrimSpace(e.cfg.RunsRoot) == "" {
+		return "", newUsageErr(CodeUnsafeConfig, "runs_root is empty", nil)
+	}
+	return filepath.Join(e.cfg.RunsRoot, id), nil
+}
+
+func (e *Engine) effectiveConfig(st state.TaskState) (config.Config, error) {
+	cfg := e.cfg
+	if !e.opts.SkipConfigReload && st.OrigRepo != "" {
+		if loaded, err := config.Load(st.OrigRepo); err == nil {
+			cfg = loaded
+		}
+	}
+	// Preserve task-frozen revision and budget bounds.
+	cfg.MaxRevisions = st.MaxRevisions
+	cfg.MaxAgentCalls = st.MaxAgentCalls
+	if err := cfg.Validate(); err != nil {
+		return config.Config{}, newUsageErr(CodeUnsafeConfig, "invalid effective config", err)
+	}
+	return cfg, nil
+}
+
+func (e *Engine) validateRoleProviders() error {
+	if err := provider.ValidateRoleAdmission(e.devProv, provider.RoleDev); err != nil {
+		return newSafetyErr(CodeRoleNotAdmitted, "dev provider failed role admission", err)
+	}
+	if err := provider.ValidateRoleAdmission(e.revProv, provider.RoleReview); err != nil {
+		return newSafetyErr(CodeRoleNotAdmitted, "review provider failed role admission", err)
+	}
+	return nil
+}
+
+func (e *Engine) nextAttemptID(stage string) string {
+	seq := atomic.AddUint64(&e.attemptSeq, 1)
+	ts := e.opts.Now().UTC().Format("20060102T150405Z")
+	return fmt.Sprintf("%s-%s-%03d", stage, ts, seq)
+}
+
+// commitState atomically persists state.json first, then appends an event with the exact same TransitionSeq.
+func (e *Engine) commitState(taskDir string, st *state.TaskState, eventName, stage, summary string) error {
+	st.TransitionSeq++
+	st.UpdatedAt = e.opts.Now().Format(time.RFC3339)
+	st.QualityStatus = state.ComputeQualityStatus(st.QualityEvidence())
+
+	if err := state.SaveAtomic(taskDir, *st); err != nil {
+		return fmt.Errorf("persist state.json: %w", err)
+	}
+	ev := state.Event{
+		TS:            st.UpdatedAt,
+		TaskID:        st.TaskID,
+		TransitionSeq: st.TransitionSeq,
+		Version:       st.Version,
+		Stage:         stage,
+		Event:         eventName,
+		Summary:       summary,
+		QualityStatus: st.QualityStatus,
+	}
+	if err := state.AppendEvent(taskDir, ev); err != nil {
+		return fmt.Errorf("append events.jsonl: %w", err)
+	}
+	return nil
+}
+
+// persistProcessState saves state.json without bumping TransitionSeq for intra-attempt process tracking,
+// OR bumps TransitionSeq when recording a lifecycle boundary. To keep TransitionSeq strictly monotonic
+// across crash recovery, we persist state.json atomically and sync events.jsonl on lifecycle transitions.
+func (e *Engine) saveStateOnly(taskDir string, st *state.TaskState) error {
+	st.UpdatedAt = e.opts.Now().Format(time.RFC3339)
+	st.QualityStatus = state.ComputeQualityStatus(st.QualityEvidence())
+	return state.SaveAtomic(taskDir, *st)
+}
+
+// collectCurrentInputs hashes task.md (spec + test cmd), test rule, decision.md, active design.md,
+// and checks whether the isolated repo is dirty relative to the active checkpoint (or base_sha).
+func (e *Engine) collectCurrentInputs(taskDir string, st state.TaskState, cfg config.Config) (state.Hashes, bool, error) {
+	taskMDPath := filepath.Join(taskDir, "task.md")
+	specHash, err := state.HashTaskSpec(taskMDPath)
+	if err != nil {
+		return state.Hashes{}, false, err
+	}
+	testCmd, err := state.ExtractTestCmd(taskMDPath)
+	if err != nil {
+		return state.Hashes{}, false, err
+	}
+	decisionHash, err := state.HashOptionalFile(filepath.Join(taskDir, "decision.md"))
+	if err != nil {
+		return state.Hashes{}, false, err
+	}
+
+	designHash := ""
+	if st.EnableDesignStage && st.ActiveDesignPath != "" {
+		designHash, err = state.HashOptionalFile(filepath.Join(taskDir, st.ActiveDesignPath))
+		if err != nil {
+			return state.Hashes{}, false, err
+		}
+	}
+
+	cur := state.Hashes{
+		TaskSpec:   specHash,
+		TestCmd:    state.SHA256String(testCmd),
+		TestRule:   state.SHA256String(cfg.TestEvidenceRegex),
+		DecisionMD: decisionHash,
+		DesignMD:   designHash,
+	}
+
+	repoDir := filepath.Join(taskDir, "repo")
+	expectedSHA := st.CheckpointSHA
+	if expectedSHA == "" {
+		expectedSHA = st.BaseSHA
+	}
+	clean, _, err := gitops.CheckWorkspaceConsistency(repoDir, expectedSHA, cfg.IgnoreBuildGlobs)
+	if err != nil {
+		return state.Hashes{}, false, err
+	}
+	return cur, !clean, nil
+}
+
+func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *state.TaskState, cfg config.Config) error {
+	// If already frozen, verify backend CLI names still match.
+	if st.Models.Dev != nil && st.Models.Review != nil {
+		if e.devProv.Name() != st.Models.Dev.CLI || e.revProv.Name() != st.Models.Review.CLI {
+			return newSafetyErr(CodeModelDrifted,
+				fmt.Sprintf("configured providers (%s/%s) differ from frozen task providers (%s/%s); start a new task to change model combination",
+					e.devProv.Name(), e.revProv.Name(), st.Models.Dev.CLI, st.Models.Review.CLI),
+				provider.ErrModelIdentityDrifted)
+		}
+		return nil
+	}
+
+	repoDir := filepath.Join(taskDir, "repo")
+
+	devID, err := e.runTrackedProbe(ctx, taskDir, st, cfg, provider.RoleDev, e.devProv, repoDir, cfg.DevProvider.Model)
+	if err != nil {
+		return err
+	}
+	revID, err := e.runTrackedProbe(ctx, taskDir, st, cfg, provider.RoleReview, e.revProv, repoDir, cfg.ReviewProvider.Model)
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(devID.MetadataSource) == "" || strings.TrimSpace(devID.ActualModel) == "" ||
+		strings.TrimSpace(revID.MetadataSource) == "" || strings.TrimSpace(revID.ActualModel) == "" {
+		st.TaskStatus = state.TaskFailed
+		_ = e.commitState(taskDir, st, "admission_rejected", "probe", "model identity unknown or missing trusted metadata")
+		return newSafetyErr(CodeModelUnknown,
+			fmt.Sprintf("model identity unknown during probe (dev=%q source=%q, review=%q source=%q)",
+				devID.ActualModel, devID.MetadataSource, revID.ActualModel, revID.MetadataSource),
+			provider.ErrUnknownModelIdentity)
+	}
+
+	if err := provider.AssertHeterogeneous(devID.ActualModel, revID.ActualModel); err != nil {
+		st.TaskStatus = state.TaskFailed
+		_ = e.commitState(taskDir, st, "admission_rejected", "probe", err.Error())
+		if errors.Is(err, provider.ErrSameModelIdentity) {
+			return newSafetyErr(CodeModelNotDistinct, "dev and review resolved to the same underlying model", err)
+		}
+		return newSafetyErr(CodeModelUnknown, "failed heterogeneous model check", err)
+	}
+
+	st.Models.Dev = &state.ModelBinding{
+		CLI:            devID.CLI,
+		Version:        devID.Version,
+		RequestedModel: devID.RequestedModel,
+		ActualModel:    devID.ActualModel,
+		MetadataSource: devID.MetadataSource,
+	}
+	st.Models.Review = &state.ModelBinding{
+		CLI:            revID.CLI,
+		Version:        revID.Version,
+		RequestedModel: revID.RequestedModel,
+		ActualModel:    revID.ActualModel,
+		MetadataSource: revID.MetadataSource,
+	}
+	return e.commitState(taskDir, st, "models_admitted", "probe",
+		fmt.Sprintf("frozen distinct models: dev=%s (%s), review=%s (%s)",
+			st.Models.Dev.ActualModel, st.Models.Dev.CLI, st.Models.Review.ActualModel, st.Models.Review.CLI))
+}
+
+type attemptPrep struct {
+	stage                string
+	consumeAgentBudget   bool
+	allocateDesignRev    bool
+	allocateCodeRev      bool
+}
+
+// beginTrackedAttempt atomically checks budget/revision caps and persists LAUNCHING + boot_id + attempt_id
+// BEFORE launching any external subprocess (AC-08, AC-09, TECH_DESIGN §3.2 & §5.2).
+func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep attemptPrep) (string, error) {
+	if prep.consumeAgentBudget {
+		if st.AgentCallsUsed >= st.MaxAgentCalls {
+			st.TaskStatus = state.TaskWaitingUser
+			msg := fmt.Sprintf("agent call budget exhausted (%d/%d)", st.AgentCallsUsed, st.MaxAgentCalls)
+			_ = e.commitState(taskDir, st, "budget_exhausted", prep.stage, msg)
+			return "", newBlockedErr(CodeBudgetExhausted, msg, nil)
+		}
+	}
+	if prep.allocateDesignRev && st.PendingDesignRevision == 0 {
+		if st.DesignRevisionCount >= st.MaxRevisions {
+			st.TaskStatus = state.TaskWaitingUser
+			msg := fmt.Sprintf("design revision cap reached (%d/%d)", st.DesignRevisionCount, st.MaxRevisions)
+			_ = e.commitState(taskDir, st, "revision_exhausted", prep.stage, msg)
+			return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
+		}
+	}
+	if prep.allocateCodeRev && st.PendingCodeRevision == 0 {
+		if st.CodeRevisionCount >= st.MaxRevisions {
+			st.TaskStatus = state.TaskWaitingUser
+			msg := fmt.Sprintf("code revision cap reached (%d/%d)", st.CodeRevisionCount, st.MaxRevisions)
+			_ = e.commitState(taskDir, st, "revision_exhausted", prep.stage, msg)
+			return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
+		}
+	}
+
+	bootID, err := e.opts.BootID()
+	if err != nil {
+		return "", newSafetyErr(CodeProcessGuard, "cannot obtain system boot_id prior to launch", err)
+	}
+	attemptID := e.nextAttemptID(prep.stage)
+
+	if prep.consumeAgentBudget {
+		st.AgentCallsUsed++
+	}
+	if prep.allocateDesignRev && st.PendingDesignRevision == 0 {
+		st.Version++
+		st.DesignRevisionCount++
+		st.PendingDesignRevision = st.DesignRevisionCount
+		delete(st.CompletedStages, state.StageDesign)
+		delete(st.CompletedStages, state.StageDesignReview)
+		st.Evidence.DesignReview = nil
+	}
+	if prep.allocateCodeRev && st.PendingCodeRevision == 0 {
+		st.Version++
+		st.CodeRevisionCount++
+		st.PendingCodeRevision = st.CodeRevisionCount
+		delete(st.CompletedStages, state.StageDev)
+		delete(st.CompletedStages, state.StageReview)
+		delete(st.CompletedStages, state.StageTest)
+		st.Evidence.CodeReview = nil
+		st.Evidence.Test = nil
+		st.Evidence.Patch = nil
+	}
+
+	st.TaskStatus = state.TaskRunning
+	st.CurrentStage = prep.stage
+	st.ProcessState = state.ProcessLaunching
+	st.ActivePID = 0
+	st.ActivePGID = 0
+	st.ActiveAttemptID = attemptID
+	st.ActiveBootID = bootID
+	st.ActiveStage = prep.stage
+
+	if err := e.saveStateOnly(taskDir, st); err != nil {
+		return "", fmt.Errorf("persist LAUNCHING state: %w", err)
+	}
+	return attemptID, nil
+}
+
+func (e *Engine) makeOnStart(taskDir string, st *state.TaskState) func(pid, pgid int) error {
+	return func(pid, pgid int) error {
+		st.ProcessState = state.ProcessRunning
+		st.ActivePID = pid
+		st.ActivePGID = pgid
+		return e.saveStateOnly(taskDir, st)
+	}
+}
+
+func (e *Engine) finishTrackedAttempt(taskDir string, st *state.TaskState, runErr error) error {
+	// Determine whether process group exit was confirmed.
+	var onStartErr *provider.OnStartError
+	if errors.As(runErr, &onStartErr) {
+		if !onStartErr.GroupCleared {
+			st.ProcessState = state.ProcessUnknown
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "process_unknown", st.ActiveStage, onStartErr.Error())
+			return newSafetyErr(CodeProcessGuard, "subprocess cleanup failed after registration error", runErr)
+		}
+		clearActiveProcess(st)
+		_ = e.saveStateOnly(taskDir, st)
+		return runErr
+	}
+
+	if errors.Is(runErr, provider.ErrProcessGroupUnclear) {
+		st.ProcessState = state.ProcessUnknown
+		st.TaskStatus = state.TaskWaitingUser
+		_ = e.commitState(taskDir, st, "process_unknown", st.ActiveStage, runErr.Error())
+		return newSafetyErr(CodeProcessGuard, "subprocess group exit could not be confirmed", runErr)
+	}
+
+	// Normal exit, StartError, or confirmed timeout cleanup: clear active process registration.
+	clearActiveProcess(st)
+	if err := e.saveStateOnly(taskDir, st); err != nil {
+		return fmt.Errorf("clear active process state: %w", err)
+	}
+	return nil
+}
+
+func clearActiveProcess(st *state.TaskState) {
+	st.ProcessState = state.ProcessIdle
+	st.ActivePID = 0
+	st.ActivePGID = 0
+	st.ActiveAttemptID = ""
+	st.ActiveBootID = ""
+	st.ActiveStage = ""
+}
+
+func (e *Engine) runTrackedProbe(
+	ctx context.Context,
+	taskDir string,
+	st *state.TaskState,
+	cfg config.Config,
+	role provider.Role,
+	prov provider.Provider,
+	repoDir string,
+	requestedModel string,
+) (provider.ModelIdentity, error) {
+	stageLabel := "probe-" + string(role)
+	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
+		stage:              stageLabel,
+		consumeAgentBudget: true,
+	})
+	if err != nil {
+		return provider.ModelIdentity{}, err
+	}
+
+	attemptDir := filepath.Join(taskDir, "probes", attemptID)
+	pctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StageTimeoutSec)*time.Second)
+	defer cancel()
+
+	startedAt := e.opts.Now()
+	id, runErr := prov.Probe(pctx, provider.ProbeRequest{
+		WorkDir:        repoDir,
+		AttemptDir:     attemptDir,
+		AttemptID:      attemptID,
+		RequestedModel: requestedModel,
+		OnStart:        e.makeOnStart(taskDir, st),
+	})
+	durationMS := e.opts.Now().Sub(startedAt).Milliseconds()
+	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
+		return provider.ModelIdentity{}, finishErr
+	}
+
+	rec := state.StageRecord{
+		TransitionSeq: st.TransitionSeq + 1,
+		AttemptID:     attemptID,
+		Version:       st.Version,
+		Stage:         stageLabel,
+		Result:        state.StageResultPassed,
+		StartedAt:     startedAt.Format(time.RFC3339),
+		FinishedAt:    e.opts.Now().Format(time.RFC3339),
+		DurationMS:    durationMS,
+		Provider:      prov.Name(),
+		Model:         id.ActualModel,
+		TokensUsed:    nil,
+		CostUSD:       nil,
+	}
+	if runErr != nil {
+		rec.Result = state.StageResultFailed
+		rec.Summary = runErr.Error()
+		st.StageHistory = append(st.StageHistory, rec)
+		st.TaskStatus = state.TaskWaitingUser
+		_ = e.commitState(taskDir, st, "probe_failed", stageLabel, runErr.Error())
+		if errors.Is(runErr, provider.ErrUnsupportedVersion) || errors.Is(runErr, provider.ErrUnsafePermissions) || errors.Is(runErr, provider.ErrRoleNotSupported) {
+			return provider.ModelIdentity{}, newSafetyErr(CodeRoleNotAdmitted, "provider admission probe rejected", runErr)
+		}
+		return provider.ModelIdentity{}, newBlockedErr(CodeStageBlocked, fmt.Sprintf("probe %s failed", prov.Name()), runErr)
+	}
+	if rec.Model == "" {
+		rec.Model = "unknown"
+	}
+	st.StageHistory = append(st.StageHistory, rec)
+	return id, nil
+}
+
+func renderInitialTaskMD(taskID, goal string, nonGoals, acs []string, testCmd string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Task: %s\n\n## Goal\n%s\n\n## Non-Goals\n", taskID, strings.TrimSpace(goal))
+	if len(nonGoals) == 0 {
+		sb.WriteString("- （选填：明确不做事项）\n")
+	} else {
+		for _, ng := range nonGoals {
+			fmt.Fprintf(&sb, "- %s\n", strings.TrimSpace(ng))
+		}
+	}
+	sb.WriteString("\n## Acceptance Criteria\n")
+	if len(acs) == 0 {
+		sb.WriteString("- [ ] （必填：具体可验证的验收条件）\n")
+	} else {
+		for _, ac := range acs {
+			fmt.Fprintf(&sb, "- [ ] %s\n", strings.TrimSpace(ac))
+		}
+	}
+	sb.WriteString("\n## Verification Command\n```bash\n")
+	sb.WriteString(strings.TrimSpace(testCmd))
+	sb.WriteString("\n```\n")
+	return sb.String()
+}
