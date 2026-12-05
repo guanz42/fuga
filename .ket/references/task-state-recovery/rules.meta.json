@@ -34,6 +34,11 @@
       "note": "v0.2 事件增量游标与 state.Event task_status 字段演进"
     },
     {
+      "type": "doc",
+      "ref": "docs/TECH_DESIGN_v0.2.md",
+      "note": "v0.2 ReadEventsSince、serve-state.json 逻辑游标与基线播种实现基线"
+    },
+    {
       "type": "question",
       "ref": "Q-001",
       "note": "已确认采用 task.lock 非阻塞 flock 独占写锁并与 state.json 子进程组守卫职责分层"

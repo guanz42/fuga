@@ -54,6 +54,11 @@
       "note": "v0.2 远程控制与飞书双向通知/遥控正式需求基线（R-FR-01..06、R-AC-01..07）"
     },
     {
+      "type": "doc",
+      "ref": "docs/TECH_DESIGN_v0.2.md",
+      "note": "v0.2 远程架构、错误码映射、异步 resume 与飞书长连接实施基线"
+    },
+    {
       "type": "question",
       "ref": "Q-006",
       "note": "已确认 v0.2 fuga serve/IM Bot 首版开放受控遥控写操作（resume/ignore/export 复用引擎守卫）与飞书 Bot 通道"
