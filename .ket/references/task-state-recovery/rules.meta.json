@@ -29,9 +29,19 @@
       "note": "原子落盘、安全恢复与状态诚实底线"
     },
     {
+      "type": "doc",
+      "ref": "docs/PRD_v0.2.md",
+      "note": "v0.2 事件增量游标与 state.Event task_status 字段演进"
+    },
+    {
       "type": "question",
       "ref": "Q-001",
       "note": "已确认采用 task.lock 非阻塞 flock 独占写锁并与 state.json 子进程组守卫职责分层"
+    },
+    {
+      "type": "question",
+      "ref": "Q-008",
+      "note": "已确认 (task_id, transition_seq) 逻辑游标落盘 ~/.fuga/serve-state.json，以及 state.Event 直接新增必填 task_status（研发阶段不做旧格式后向兼容）"
     }
   ],
   "interacting_capabilities": [

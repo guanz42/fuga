@@ -47,6 +47,26 @@
       "type": "question",
       "ref": "Q-005",
       "note": "已确认强制导出测试失败的候选后保留现有 task_status，同时保留 quality_status=FAILED 和原始失败证据"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/PRD_v0.2.md",
+      "note": "v0.2 远程控制与飞书双向通知/遥控正式需求基线（R-FR-01..06、R-AC-01..07）"
+    },
+    {
+      "type": "question",
+      "ref": "Q-006",
+      "note": "已确认 v0.2 fuga serve/IM Bot 首版开放受控遥控写操作（resume/ignore/export 复用引擎守卫）与飞书 Bot 通道"
+    },
+    {
+      "type": "question",
+      "ref": "Q-007",
+      "note": "已确认飞书自建应用采用 WebSocket 长连接双向接入，并立 ADR-002 明确核心包零依赖、边缘适配层克制引入依赖"
+    },
+    {
+      "type": "question",
+      "ref": "Q-008",
+      "note": "已确认进程内异步 resume + 优雅停机、本机防 CSRF、--token-file/FUGA_SERVE_TOKEN 鉴权、飞书白名单 Fail-Closed + event_id 去重及禁止 .fuga.json 覆盖凭据"
     }
   ],
   "interacting_capabilities": [

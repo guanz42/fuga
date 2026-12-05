@@ -161,9 +161,21 @@
       "reason": "G0 双后端预检与实测脚本"
     },
     {
+      "id": "serve-remote",
+      "repository": "main",
+      "glob": "internal/serve/**",
+      "capabilities": [
+        "workflow-orchestration",
+        "task-state-recovery",
+        "workspace-integrity"
+      ],
+      "contracts": [],
+      "reason": "fuga serve 本地控制台、SSE/逻辑游标、飞书长连接与受控遥控写入口"
+    },
+    {
       "id": "product-spec",
       "repository": "main",
-      "glob": "docs/PRD.md",
+      "glob": "docs/PRD*.md",
       "capabilities": [
         "workflow-orchestration",
         "task-state-recovery",
@@ -172,12 +184,12 @@
         "report-validation"
       ],
       "contracts": [],
-      "reason": "产品需求基线与 15 条验收标准"
+      "reason": "产品需求基线（v0.1 PRD 与 v0.2 远程形态 PRD）"
     },
     {
       "id": "technical-spec",
       "repository": "main",
-      "glob": "docs/TECH_DESIGN.md",
+      "glob": "docs/TECH_DESIGN*.md",
       "capabilities": [
         "workflow-orchestration",
         "task-state-recovery",
@@ -186,7 +198,7 @@
         "report-validation"
       ],
       "contracts": [],
-      "reason": "技术方案、状态模型、进程组与补丁验证契约"
+      "reason": "技术方案（v0.1 核心方案与 v0.2 远程架构设计）"
     },
     {
       "id": "implementation-plan",

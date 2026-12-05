@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "question_id": "Q-007",
+  "document": "Q-007.md",
+  "capability": "workflow-orchestration",
+  "status": "answered",
+  "raised_by": "antigravity",
+  "raised_on": "2026-12-05",
+  "owner": "guanz42",
+  "asked_to": "guanz42",
+  "due": "2026-12-08",
+  "impact_repositories": [
+    "main"
+  ],
+  "source_task": "011-fuga-remote-prd",
+  "answer": {
+    "summary": "零第三方依赖仅为 v0.1 前期要求，v0.2+ 必要时可克制引入第三方依赖（核心包继续保持零依赖，见 ADR-002）。飞书 Bot 采纳方案 2：自建应用 WebSocket 长连接实现双向通知与飞书内受控遥控，免公网回调。",
+    "answered_by": "guanz42",
+    "answered_on": "2026-12-05",
+    "channel": "chat",
+    "recorded_by": "antigravity",
+    "trace_ref": "chat:2026-12-05-guanz42-q007-feishu-ws-and-deps"
+  },
+  "written_back_to": [
+    {
+      "path": "decisions/ADR-002.md"
+    },
+    {
+      "path": "references/workflow-orchestration/rules.md",
+      "anchor": "边界与异常"
+    }
+  ]
+}

@@ -27,6 +27,16 @@
       "type": "doc",
       "ref": "AGENTS.md",
       "note": "禁止 /tmp、独立副本规范、原子落盘与补丁重建底线"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/PRD_v0.2.md",
+      "note": "v0.2 远程配置凭据隔离与任务目录只读枚举安全边界"
+    },
+    {
+      "type": "question",
+      "ref": "Q-008",
+      "note": "已确认飞书与远程敏感配置仅限全局 ~/.fuga/ 或环境变量加载，严禁项目级 .fuga.json 覆盖"
     }
   ],
   "interacting_capabilities": [

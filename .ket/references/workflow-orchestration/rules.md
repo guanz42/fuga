@@ -28,6 +28,7 @@
 - **退出码优先级：** 参数、配置或安全拦截返回 `2`，优先于质量失败或阻塞暂停的 `1`。
 - **设计评审通过后的流转边界：** 启用设计阶段且有效 `design-review.json` 无 OPEN 阻塞项时，`fuga run` 默认自动继续进入 `dev`；仅当显式启用 `--pause-after-design` 时暂停 `WAITING_USER` 等待人工确认（见 [Q-002](../../questions/Q-002.md)）。
 - **内置 `go test` 非零用例判定边界：** `go test -json` 与 `go test -v` 按具名通过记录累计精确非零数；普通 `go test ./...`（无 `-v`/`-json`）在排除 `[no test files]`、`[no tests to run]` 与 `testing: warning: no tests to run` 后出现至少一个通过包行时，记 `ExecutedConfirmed=true`、`ExecutedCount=null`；若需严格识别全 `t.Skip`，应使用 `-v`/`-json` 或配置 `test_evidence_regex`（见 [Q-003](../../questions/Q-003.md)）。
+- **远程控制形态边界（v0.2）：** `fuga serve` 提供本机只读控制台 + 飞书通知，并经 Web HTTP 与飞书自建应用 WebSocket 长连接开放受控遥控写操作（仅限 `resume` / `ignore` / `export`）。所有远程写操作必须复用 `internal/engine` 对应方法及其 `task.lock` 非阻塞 `flock` 与 `process_state` 守卫（锁冲突映射 HTTP `409` 且 Fail-Closed），严禁绕过状态机、修订上限、调用预算与异构准入；远程 `resume` 须按任务 `st.OrigRepo` 动态构造 `Engine` 并在进程内异步执行（HTTP 返回 `202 Accepted`），`fuga serve` 退出时须取消并等待子进程组确认退出；远程 `ignore` 须支持 `finding_id`、`--reason` 与消歧用 `--report <attempt-id>`。默认仅监听 `127.0.0.1`（本机免 Token 但写接口强制 `Host` + `Origin`/`Sec-Fetch-Site` 或 CSRF 校验）；非回环监听强制通过 `--token-file`（默认 `~/.fuga/serve.token`，权限 `0600`）或 `FUGA_SERVE_TOKEN` 鉴权，不提供命令行明文 `--token`，缺失则拒绝启动（退出码 `2`）。飞书入站写指令强制校验 `allowed_open_ids` 白名单（未配置则 Fail-Closed 降级为仅通知）与 `event_id` 持久化去重；飞书凭据与远程配置仅限全局 `~/.fuga/` 或环境变量，严禁项目级 `.fuga.json` 覆盖。核心包维持 Go 标准库零第三方依赖，仅边缘适配层可按 [ADR-002](../../decisions/ADR-002.md) 克制引入必要依赖；`internal/engine` 不得反向依赖 `internal/serve`，serve 层同样不读 `os.Stdin`、不 `os.Exit`（见 [Q-006](../../questions/Q-006.md)、[Q-007](../../questions/Q-007.md)、[Q-008](../../questions/Q-008.md)）。
 
 ## 跨能力约束
 
@@ -38,5 +39,5 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/PRD.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)、[Q-002](../../questions/Q-002.md)、[Q-003](../../questions/Q-003.md)、[Q-005](../../questions/Q-005.md)（均已确认并回写）。
+- **权威来源（`written`）：** `docs/PRD.md`、`docs/PRD_v0.2.md`、`docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`AGENTS.md`、[ADR-002](../../decisions/ADR-002.md)、[Q-001](../../questions/Q-001.md)、[Q-002](../../questions/Q-002.md)、[Q-003](../../questions/Q-003.md)、[Q-005](../../questions/Q-005.md)、[Q-006](../../questions/Q-006.md)、[Q-007](../../questions/Q-007.md)、[Q-008](../../questions/Q-008.md)（均已确认并回写）。
 - **待确认项：** 无。

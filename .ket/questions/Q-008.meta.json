@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "question_id": "Q-008",
+  "document": "Q-008.md",
+  "capability": "workflow-orchestration",
+  "status": "answered",
+  "raised_by": "antigravity",
+  "raised_on": "2026-12-05",
+  "owner": "guanz42",
+  "asked_to": "guanz42",
+  "due": "2026-12-08",
+  "impact_repositories": [
+    "main"
+  ],
+  "source_task": "011-fuga-remote-prd",
+  "answer": {
+    "summary": "远程 resume 采用进程内异步 goroutine + 按 orig_repo 动态构造 Engine + 优雅停机等待子进程组清理；采纳本机写接口防 CSRF、--token-file/FUGA_SERVE_TOKEN 替代明文 --token、飞书 allowed_open_ids 白名单 Fail-Closed + event_id 去重、禁止 .fuga.json 覆盖凭据；采用 (task_id, transition_seq) 逻辑游标并直接为 state.Event 新增 task_status（研发阶段不做旧格式后向兼容）；新建独立 docs/TECH_DESIGN_v0.2.md。",
+    "answered_by": "guanz42",
+    "answered_on": "2026-12-05",
+    "channel": "chat",
+    "recorded_by": "antigravity",
+    "trace_ref": "chat:2026-12-05-guanz42-q008-remote-exec-security-cursor"
+  },
+  "written_back_to": [
+    {
+      "path": "references/workflow-orchestration/rules.md",
+      "anchor": "边界与异常"
+    },
+    {
+      "path": "references/task-state-recovery/rules.md",
+      "anchor": "边界与异常"
+    },
+    {
+      "path": "references/workspace-integrity/rules.md",
+      "anchor": "边界与异常"
+    }
+  ]
+}
