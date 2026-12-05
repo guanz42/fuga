@@ -287,6 +287,11 @@ func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
 	if err != nil || len(events) == 0 {
 		t.Fatalf("expected non-empty events.jsonl, err=%v len=%d", err, len(events))
 	}
+	for i, ev := range events {
+		if ev.TaskStatus == "" {
+			t.Errorf("events[%d] (%s seq=%d) missing required task_status", i, ev.Event, ev.TransitionSeq)
+		}
+	}
 }
 
 func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {

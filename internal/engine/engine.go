@@ -379,6 +379,7 @@ func (e *Engine) commitState(taskDir string, st *state.TaskState, eventName, sta
 		Stage:         stage,
 		Event:         eventName,
 		Summary:       summary,
+		TaskStatus:    st.TaskStatus,
 		QualityStatus: st.QualityStatus,
 	}
 	if err := state.AppendEvent(taskDir, ev); err != nil {

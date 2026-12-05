@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fuga Console</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 1.5rem; line-height: 1.5; }
+    h1 { font-size: 1.35rem; margin: 0 0 1rem; }
+    a { color: inherit; }
+    table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+    th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid rgba(128,128,128,.3); }
+    th { font-weight: 600; opacity: .7; }
+    .badge { display: inline-block; padding: .05rem .5rem; border-radius: .6rem; font-size: .78rem; font-weight: 600; border: 1px solid currentColor; }
+    .st-RUNNING { color: #1a73e8; }
+    .st-WAITING_USER { color: #b26a00; }
+    .st-COMPLETED { color: #1e8e3e; }
+    .st-FAILED { color: #d93025; }
+    .q-PASSED { color: #1e8e3e; }
+    .q-PENDING { color: #80868b; }
+    .q-ACCEPTED_WITH_RISKS { color: #b26a00; }
+    .q-FAILED { color: #d93025; }
+    .muted { opacity: .6; }
+    .corrupt { color: #d93025; }
+    .card { border: 1px solid rgba(128,128,128,.3); border-radius: .6rem; padding: 1rem 1.2rem; margin-bottom: 1rem; }
+    .kv { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; font-size: .92rem; }
+    .kv dt { opacity: .6; }
+    .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+    pre { background: rgba(128,128,128,.12); padding: .8rem; border-radius: .4rem; overflow: auto; font-size: .85rem; }
+    #timeline { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82rem; max-height: 22rem; overflow: auto; }
+    #timeline .ev { padding: .15rem 0; border-bottom: 1px dashed rgba(128,128,128,.2); }
+    .sev-CRITICAL, .sev-HIGH { color: #d93025; font-weight: 600; }
+    .sev-MEDIUM, .sev-LOW { opacity: .85; }
+  </style>
+</head>
+<body>
+  <h1><a href="/">Fuga Console</a></h1>
+  {{if .IsIndex}}
+    {{template "index" .}}
+  {{else}}
+    {{template "detail" .}}
+  {{end}}
+</body>
+</html>

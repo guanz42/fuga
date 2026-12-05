@@ -1,0 +1,98 @@
+{{define "detail"}}
+<p class="muted"><a href="/">← back to tasks</a></p>
+
+<div class="card">
+  <dl class="kv">
+    <dt>task_id</dt><dd>{{.Detail.TaskID}}</dd>
+    <dt>task_status</dt><dd><span class="badge st-{{.Detail.State.TaskStatus}}">{{.Detail.State.TaskStatus}}</span></dd>
+    <dt>quality_status</dt><dd><span class="badge q-{{.Detail.State.QualityStatus}}">{{.Detail.State.QualityStatus}}</span></dd>
+    <dt>current_stage</dt><dd>{{.Detail.State.CurrentStage}}</dd>
+    <dt>process_state</dt><dd>{{.Detail.State.ProcessState}}</dd>
+    <dt>active_job</dt><dd>{{if .ActiveJob}}resume running (in-process){{else}}none{{end}}</dd>
+    <dt>revisions</dt><dd>design {{.Detail.State.DesignRevisionCount}}/{{.Detail.State.MaxRevisions}} · code {{.Detail.State.CodeRevisionCount}}/{{.Detail.State.MaxRevisions}}</dd>
+    <dt>agent_calls</dt><dd>{{.Detail.State.AgentCallsUsed}}/{{.Detail.State.MaxAgentCalls}}</dd>
+    <dt>transition_seq</dt><dd>{{.Detail.State.TransitionSeq}}</dd>
+    <dt>updated_at</dt><dd>{{.Detail.State.UpdatedAt}}</dd>
+  </dl>
+</div>
+
+{{range .Detail.ActiveReviews}}
+<div class="card">
+  <h3 style="margin-top:0">{{.Stage}} review <span class="muted">attempt {{.AttemptID}}</span></h3>
+  {{if .Error}}<p class="corrupt">Report unavailable: {{.Error}}</p>{{end}}
+  {{if .Findings}}
+    <table>
+      <thead><tr><th>ID</th><th>Severity</th><th>Disposition</th><th>Claim</th></tr></thead>
+      <tbody>
+      {{range .Findings}}
+        <tr>
+          <td>{{.ID}}</td>
+          <td><span class="sev-{{.Severity}}">{{.Severity}}</span></td>
+          <td>{{.Disposition}}</td>
+          <td>{{.Claim}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <p class="muted">No findings recorded.</p>
+  {{end}}
+</div>
+{{end}}
+
+{{if .Detail.State.IgnoredFindings}}
+<div class="card">
+  <h3 style="margin-top:0">Ignored findings</h3>
+  <table>
+    <thead><tr><th>Stage</th><th>ID</th><th>Report</th><th>Reason</th><th>Decided</th></tr></thead>
+    <tbody>
+    {{range .Detail.State.IgnoredFindings}}
+      <tr>
+        <td>{{.Stage}}</td>
+        <td>{{.FindingID}}</td>
+        <td class="muted">{{.ReportAttemptID}}</td>
+        <td>{{.Reason}}</td>
+        <td class="muted">{{.DecidedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+
+<div class="card">
+  <h3 style="margin-top:0">Verification &amp; patch evidence</h3>
+  <dl class="kv">
+    {{with .Detail.State.Evidence.Test}}
+      <dt>test</dt>
+      <dd>exit {{.ExitCode}} · executed {{execCount .ExecutedCount}} · passed {{.Passed}} · consistent {{.Consistent}}</dd>
+      <dt>test checkpoint</dt><dd class="muted">{{.CheckpointSHA}}</dd>
+      <dt>test attempt</dt><dd class="muted">{{.AttemptID}}</dd>
+    {{else}}
+      <dt>test</dt><dd class="muted">no test evidence bound to current snapshot</dd>
+    {{end}}
+    {{with .Detail.State.Evidence.Patch}}
+      <dt>patch</dt>
+      <dd>{{if .Verified}}verified{{else}}unverified{{end}} · attempted {{.Attempted}}</dd>
+      <dt>patch tree</dt><dd class="muted">{{.CheckpointTree}}</dd>
+      <dt>patch path</dt><dd class="muted">{{.PatchPath}}</dd>
+    {{else}}
+      <dt>patch</dt><dd class="muted">no patch evidence bound to current snapshot</dd>
+    {{end}}
+  </dl>
+</div>
+
+<div class="card">
+  <h3 style="margin-top:0">Live event timeline</h3>
+  <div id="timeline" data-task="{{.Detail.TaskID}}"></div>
+</div>
+
+{{if .Detail.DeliveryMarkdown}}
+<div class="card">
+  <h3 style="margin-top:0">delivery.md</h3>
+  <pre>{{.Detail.DeliveryMarkdown}}</pre>
+</div>
+{{end}}
+
+<script src="/static/console.js"></script>
+{{end}}

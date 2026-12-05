@@ -82,6 +82,7 @@ func TestEventsAppendAndReconcileIdempotent(t *testing.T) {
 		Stage:         StageDev,
 		Event:         "stage_started",
 		Summary:       "dev started",
+		TaskStatus:    TaskRunning,
 		QualityStatus: QualityPending,
 	}
 	if err := AppendEvent(taskDir, ev1); err != nil {
@@ -124,6 +125,12 @@ func TestEventsAppendAndReconcileIdempotent(t *testing.T) {
 	}
 	if events[1].Event != "state_reconciled" || events[1].TransitionSeq != 2 {
 		t.Errorf("unexpected reconciled event: %+v", events[1])
+	}
+	if events[0].TaskStatus != TaskRunning {
+		t.Errorf("event[0].TaskStatus = %q, want %q", events[0].TaskStatus, TaskRunning)
+	}
+	if events[1].TaskStatus != TaskWaitingUser {
+		t.Errorf("event[1].TaskStatus = %q, want %q (reconciled event must carry task_status)", events[1].TaskStatus, TaskWaitingUser)
 	}
 
 	// Verify single-line JSONL format.
@@ -904,4 +911,118 @@ func TestInvalidateFromStagePreservesPatchOnTestOnly(t *testing.T) {
 	if st.Evidence.CodeReview != nil || st.Evidence.Patch != nil {
 		t.Errorf("StageReview invalidation must clear CodeReview and Patch evidence")
 	}
+}
+
+func TestReadEventsSince(t *testing.T) {
+	write := func(t *testing.T, taskDir string, events ...Event) {
+		t.Helper()
+		for _, ev := range events {
+			if err := AppendEvent(taskDir, ev); err != nil {
+				t.Fatalf("AppendEvent: %v", err)
+			}
+		}
+	}
+	mk := func(seq int64, status string) Event {
+		return Event{
+			TS:            "2026-12-04T15:00:00+08:00",
+			TaskID:        "T-RS",
+			TransitionSeq: seq,
+			Version:       1,
+			Stage:         StageDev,
+			Event:         "stage_started",
+			Summary:       "started",
+			TaskStatus:    status,
+			QualityStatus: QualityPending,
+		}
+	}
+
+	t.Run("missing file returns nil", func(t *testing.T) {
+		got, err := ReadEventsSince(t.TempDir(), 0)
+		if err != nil {
+			t.Fatalf("ReadEventsSince: %v", err)
+		}
+		if got != nil {
+			t.Fatalf("expected nil events, got %+v", got)
+		}
+	})
+
+	t.Run("filters by after_seq", func(t *testing.T) {
+		taskDir := t.TempDir()
+		write(t, taskDir, mk(1, TaskRunning), mk(2, TaskRunning), mk(3, TaskWaitingUser))
+
+		got, err := ReadEventsSince(taskDir, 1)
+		if err != nil {
+			t.Fatalf("ReadEventsSince: %v", err)
+		}
+		if len(got) != 2 || got[0].TransitionSeq != 2 || got[1].TransitionSeq != 3 {
+			t.Fatalf("unexpected events: %+v", got)
+		}
+		if got[0].TaskStatus != TaskRunning || got[1].TaskStatus != TaskWaitingUser {
+			t.Errorf("task_status not preserved through read: %+v", got)
+		}
+
+		all, err := ReadEventsSince(taskDir, 0)
+		if err != nil {
+			t.Fatalf("ReadEventsSince(0): %v", err)
+		}
+		if len(all) != 3 {
+			t.Fatalf("expected 3 events, got %d", len(all))
+		}
+	})
+
+	t.Run("dedupes by transition_seq and sorts ascending", func(t *testing.T) {
+		taskDir := t.TempDir()
+		// Append out of order plus a duplicate to simulate a Rewrite-then-append overlap.
+		write(t, taskDir, mk(3, TaskWaitingUser), mk(1, TaskRunning), mk(2, TaskRunning), mk(2, TaskRunning))
+
+		got, err := ReadEventsSince(taskDir, 0)
+		if err != nil {
+			t.Fatalf("ReadEventsSince: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("expected 3 deduped events, got %d: %+v", len(got), got)
+		}
+		for i, want := range []int64{1, 2, 3} {
+			if got[i].TransitionSeq != want {
+				t.Errorf("event[%d].TransitionSeq = %d, want %d", i, got[i].TransitionSeq, want)
+			}
+		}
+	})
+
+	t.Run("skips unterminated trailing half-line", func(t *testing.T) {
+		taskDir := t.TempDir()
+		write(t, taskDir, mk(1, TaskRunning))
+
+		f, err := os.OpenFile(EventsPath(taskDir), os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatalf("open events.jsonl: %v", err)
+		}
+		if _, err := f.WriteString(`{"ts":"2026-12-04T15:01:00+08:00","task_id":"T-RS","transition_seq":2`); err != nil {
+			_ = f.Close()
+			t.Fatalf("write partial: %v", err)
+		}
+		_ = f.Close()
+
+		got, err := ReadEventsSince(taskDir, 0)
+		if err != nil {
+			t.Fatalf("ReadEventsSince should tolerate half-line tail: %v", err)
+		}
+		if len(got) != 1 || got[0].TransitionSeq != 1 {
+			t.Fatalf("expected only the complete event, got %+v", got)
+		}
+	})
+
+	t.Run("corrupt middle line errors", func(t *testing.T) {
+		taskDir := t.TempDir()
+		content := `{"ts":"x","task_id":"T-RS","transition_seq":1,"task_status":"RUNNING","quality_status":"PENDING"}
+{not-json}
+{"ts":"x","task_id":"T-RS","transition_seq":3,"task_status":"RUNNING","quality_status":"PENDING"}
+`
+		if err := os.WriteFile(EventsPath(taskDir), []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := ReadEventsSince(taskDir, 0); err == nil {
+			t.Fatalf("expected parse error for corrupt middle line")
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -241,6 +242,7 @@ type Event struct {
 	Stage         string `json:"stage"`
 	Event         string `json:"event"`
 	Summary       string `json:"summary"`
+	TaskStatus    string `json:"task_status"`
 	QualityStatus string `json:"quality_status"`
 }
 
@@ -388,6 +390,52 @@ func LoadEvents(taskDir string) ([]Event, error) {
 	return events, nil
 }
 
+// ReadEventsSince returns the valid events in taskDir/events.jsonl with TransitionSeq > afterSeq.
+//   - If the file does not exist, it returns nil, nil.
+//   - If the final line has not yet been terminated by a newline and JSON decoding hits
+//     io.ErrUnexpectedEOF (a concurrent half-line write or a crash-truncated tail), that
+//     unfinished trailing line is silently skipped rather than treated as corruption.
+//   - Any corruption in a middle line returns a parse error.
+//   - Events are de-duplicated by TransitionSeq and returned in ascending TransitionSeq order.
+//
+// Filtering by afterSeq (rather than a byte offset) keeps the stream monotonic even when
+// ReconcileEvents atomically rewrites events.jsonl and replaces its inode.
+func ReadEventsSince(taskDir string, afterSeq int64) ([]Event, error) {
+	events, _, _, _, err := readEventsForReconcile(taskDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+	filtered := make([]Event, 0, len(events))
+	for _, ev := range events {
+		if ev.TransitionSeq > afterSeq {
+			filtered = append(filtered, ev)
+		}
+	}
+	return dedupeAndSortEvents(filtered), nil
+}
+
+// dedupeAndSortEvents drops duplicate TransitionSeq values (keeping the first seen) and
+// returns events in ascending TransitionSeq order.
+func dedupeAndSortEvents(events []Event) []Event {
+	if len(events) == 0 {
+		return events
+	}
+	seen := make(map[int64]struct{}, len(events))
+	out := make([]Event, 0, len(events))
+	for _, ev := range events {
+		if _, ok := seen[ev.TransitionSeq]; ok {
+			continue
+		}
+		seen[ev.TransitionSeq] = struct{}{}
+		out = append(out, ev)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].TransitionSeq < out[j].TransitionSeq })
+	return out
+}
+
 // ReconcileEvents ensures events.jsonl is clean and has caught up to st.TransitionSeq.
 // If the process crashed mid-write leaving an incomplete trailing JSON line in events.jsonl,
 // ReconcileEvents preserves all preceding valid records, drops the truncated trailing line
@@ -422,6 +470,7 @@ func ReconcileEvents(taskDir string, st TaskState) (bool, error) {
 			Stage:         st.CurrentStage,
 			Event:         "state_reconciled",
 			Summary:       fmt.Sprintf("reconciled missing event for transition_seq=%d (task_status=%s)", st.TransitionSeq, st.TaskStatus),
+			TaskStatus:    st.TaskStatus,
 			QualityStatus: st.QualityStatus,
 		}
 		if err := AppendEvent(taskDir, ev); err != nil {

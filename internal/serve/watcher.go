@@ -1,0 +1,246 @@
+package serve
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"fuga/internal/state"
+)
+
+// EventNotifier receives a task's newly observed events as the watcher advances its cursor.
+// M-B plugs a Feishu-backed implementation here; the read-only console ignores it.
+type EventNotifier interface {
+	OnEvents(ctx context.Context, taskID string, events []state.Event)
+}
+
+// TaskEventHub fans out live event notifications to SSE subscribers, keyed by task_id.
+type TaskEventHub struct {
+	mu   sync.Mutex
+	subs map[string]map[chan state.Event]struct{}
+}
+
+// NewTaskEventHub creates an empty hub.
+func NewTaskEventHub() *TaskEventHub {
+	return &TaskEventHub{subs: make(map[string]map[chan state.Event]struct{})}
+}
+
+// Subscribe registers a buffered channel for taskID and returns an unsubscribe func.
+func (h *TaskEventHub) Subscribe(taskID string) (<-chan state.Event, func()) {
+	ch := make(chan state.Event, 64)
+	h.mu.Lock()
+	if h.subs[taskID] == nil {
+		h.subs[taskID] = make(map[chan state.Event]struct{})
+	}
+	h.subs[taskID][ch] = struct{}{}
+	h.mu.Unlock()
+
+	return ch, func() {
+		h.mu.Lock()
+		if set, ok := h.subs[taskID]; ok {
+			if _, exists := set[ch]; exists {
+				delete(set, ch)
+				close(ch)
+			}
+			if len(set) == 0 {
+				delete(h.subs, taskID)
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
+// publish delivers ev to all subscribers of taskID without blocking; slow subscribers drop events
+// (they will catch up via a fresh ReadEventsSince on reconnect).
+func (h *TaskEventHub) publish(taskID string, ev state.Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs[taskID] {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+// Watcher periodically scans runsRoot, advances per-task logical cursors persisted in ServeState,
+// and (1) publishes new events to the SSE hub and (2) forwards notifiable transitions to a Notifier.
+// The first time a task is observed it seeds its cursor baseline without replaying history.
+type Watcher struct {
+	runsRoot     string
+	statePath    string
+	pollInterval time.Duration
+	now          func() time.Time
+
+	hub      *TaskEventHub
+	notifier EventNotifier
+
+	// baselineSeeded is false until the first full scan completes. Only that first scan seeds
+	// cursor baselines for pre-existing tasks; tasks that appear afterward are consumed from
+	// seq 0 so their very first events (e.g. quick admission_rejected) are still delivered.
+	baselineSeeded bool
+
+	mu    sync.Mutex
+	state ServeState
+}
+
+// NewWatcher constructs a Watcher. A nil hub is replaced with a fresh one.
+func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *TaskEventHub, notifier EventNotifier) *Watcher {
+	if pollInterval <= 0 {
+		pollInterval = 1000 * time.Millisecond
+	}
+	if hub == nil {
+		hub = NewTaskEventHub()
+	}
+	return &Watcher{
+		runsRoot:     runsRoot,
+		statePath:    statePath,
+		pollInterval: pollInterval,
+		now:          time.Now,
+		hub:          hub,
+		notifier:     notifier,
+		state:        newServeState(),
+	}
+}
+
+// Hub returns the event hub so the HTTP layer can register SSE subscribers.
+func (w *Watcher) Hub() *TaskEventHub { return w.hub }
+
+// LoadCursor loads the persisted ServeState (missing file yields an empty state).
+func (w *Watcher) LoadCursor() error {
+	st, err := LoadServeState(w.statePath)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.state = st
+	w.mu.Unlock()
+	return nil
+}
+
+// Run polls until ctx is cancelled. Each tick scans tasks and advances cursors.
+func (w *Watcher) Run(ctx context.Context) {
+	ticker := time.NewTicker(w.pollInterval)
+	defer ticker.Stop()
+	w.tick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.tick(ctx)
+		}
+	}
+}
+
+// tick performs one scan/advance pass over all tasks.
+func (w *Watcher) tick(ctx context.Context) {
+	tasks, err := ListTasks(w.runsRoot)
+	if err != nil {
+		return
+	}
+	changed := false
+	for _, t := range tasks {
+		if t.Corrupt {
+			continue
+		}
+		if w.advanceTask(ctx, t.TaskID) {
+			changed = true
+		}
+	}
+	w.baselineSeeded = true
+	if changed {
+		w.mu.Lock()
+		w.state.pruneProcessedEvents(w.now())
+		err := w.persist()
+		w.mu.Unlock()
+		_ = err
+	}
+}
+
+// persist saves the current ServeState. An empty state path is a no-op (state not persisted) rather
+// than repeatedly writing a stray .tmp in the working directory.
+func (w *Watcher) persist() error {
+	if w.statePath == "" {
+		return nil
+	}
+	return SaveServeState(w.statePath, w.state)
+}
+
+// advanceTask reads events after the persisted cursor for taskID, publishes new ones, updates the
+// cursor, and reports whether the persisted state changed.
+func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
+	taskDir := filepath.Join(w.runsRoot, taskID)
+
+	w.mu.Lock()
+	cursor, seen := w.state.TaskCursors[taskID]
+	w.mu.Unlock()
+
+	if !seen {
+		if !w.baselineSeeded {
+			// Only the first launch scan seeds baselines for pre-existing tasks (no history replay).
+			w.seedBaseline(taskDir, taskID)
+			return true
+		}
+		// Task appeared after startup: start from seq 0 so its first events are delivered normally.
+		w.mu.Lock()
+		w.state.TaskCursors[taskID] = TaskCursor{UpdatedAt: w.now().Format(time.RFC3339)}
+		w.mu.Unlock()
+		cursor = TaskCursor{}
+	}
+
+	events, err := state.ReadEventsSince(taskDir, cursor.LastTransitionSeq)
+	if err != nil || len(events) == 0 {
+		return false
+	}
+
+	for _, ev := range events {
+		w.hub.publish(taskID, ev)
+	}
+	if w.notifier != nil {
+		w.notifier.OnEvents(ctx, taskID, events)
+	}
+
+	last := events[len(events)-1]
+	w.mu.Lock()
+	w.state.TaskCursors[taskID] = TaskCursor{
+		LastTransitionSeq: last.TransitionSeq,
+		LastTaskStatus:    last.TaskStatus,
+		LastQualityStatus: last.QualityStatus,
+		UpdatedAt:         w.now().Format(time.RFC3339),
+	}
+	w.mu.Unlock()
+	return true
+}
+
+// seedBaseline records the current maximum transition_seq/task/quality status as the starting cursor
+// so pre-existing history is not re-notified on first startup (Q-008 baseline seeding).
+func (w *Watcher) seedBaseline(taskDir, taskID string) {
+	st, err := state.Load(taskDir)
+	if err != nil {
+		return
+	}
+	maxSeq := st.TransitionSeq
+	if events, eerr := state.ReadEventsSince(taskDir, 0); eerr == nil && len(events) > 0 {
+		if last := events[len(events)-1].TransitionSeq; last > maxSeq {
+			maxSeq = last
+		}
+	}
+	w.mu.Lock()
+	w.state.TaskCursors[taskID] = TaskCursor{
+		LastTransitionSeq: maxSeq,
+		LastTaskStatus:    st.TaskStatus,
+		LastQualityStatus: st.QualityStatus,
+		UpdatedAt:         w.now().Format(time.RFC3339),
+	}
+	w.mu.Unlock()
+}
+
+// CursorFor returns a copy of the current cursor for taskID.
+func (w *Watcher) CursorFor(taskID string) (TaskCursor, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	c, ok := w.state.TaskCursors[taskID]
+	return c, ok
+}

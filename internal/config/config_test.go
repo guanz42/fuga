@@ -243,3 +243,96 @@ func TestConfigValidationBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteConfigDefaultsAndGlobalMerge(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatalf("mkdir globalDir: %v", err)
+	}
+	globalJSON := `{
+  "remote": {
+    "listen_addr": "127.0.0.1:9000",
+    "poll_interval_ms": 500,
+    "feishu": {
+      "enabled": true,
+      "app_id": "cli_xxx",
+      "app_secret": "secret",
+      "notify_chat_id": "oc_chat",
+      "allowed_open_ids": ["ou_1"],
+      "allowed_chat_ids": ["oc_1"],
+      "console_base_url": "https://box.tailnet.ts.net"
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(globalJSON), 0o644); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Remote.ListenAddr != "127.0.0.1:9000" || cfg.Remote.PollInterval != 500 {
+		t.Errorf("unexpected remote: %+v", cfg.Remote)
+	}
+	f := cfg.Remote.Feishu
+	if !f.Enabled || f.AppID != "cli_xxx" || f.AppSecret != "secret" || f.NotifyChatID != "oc_chat" ||
+		len(f.AllowedOpenIDs) != 1 || f.AllowedOpenIDs[0] != "ou_1" || len(f.AllowedChatIDs) != 1 || f.ConsoleBaseURL == "" {
+		t.Errorf("unexpected feishu config: %+v", f)
+	}
+}
+
+func TestRemoteConfigEnvOverrides(t *testing.T) {
+	_, repoDir, _ := setupSafeEnv(t)
+	t.Setenv("FUGA_FEISHU_APP_ID", "env_app")
+	t.Setenv("FUGA_FEISHU_APP_SECRET", "env_secret")
+	t.Setenv("FUGA_FEISHU_NOTIFY_CHAT_ID", "env_chat")
+
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Remote.Feishu.AppID != "env_app" || cfg.Remote.Feishu.AppSecret != "env_secret" || cfg.Remote.Feishu.NotifyChatID != "env_chat" {
+		t.Errorf("env overrides not applied: %+v", cfg.Remote.Feishu)
+	}
+}
+
+func TestProjectConfigRejectsRemoteSection(t *testing.T) {
+	for _, key := range []string{"remote", "Remote", "REMOTE"} {
+		t.Run(key, func(t *testing.T) {
+			_, repoDir, _ := setupSafeEnv(t)
+			projectJSON := `{
+  "max_revisions": 1,
+  "` + key + `": {"feishu": {"enabled": true, "app_secret": "stolen"}}
+}`
+			if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(projectJSON), 0o644); err != nil {
+				t.Fatalf("write project config: %v", err)
+			}
+
+			_, err := Load(repoDir)
+			if err == nil {
+				t.Fatalf("expected Load to reject project-level %q section", key)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "remote") {
+				t.Errorf("error should mention remote: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemotePollIntervalBounds(t *testing.T) {
+	for _, bad := range []int{100, 30001} {
+		c := Default()
+		c.Remote.PollInterval = bad
+		if err := c.Validate(); err == nil {
+			t.Errorf("PollInterval %d should be rejected", bad)
+		}
+	}
+	c := Default()
+	c.Remote.PollInterval = 200
+	if err := c.Validate(); err != nil {
+		t.Errorf("PollInterval 200 should be valid: %v", err)
+	}
+}

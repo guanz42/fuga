@@ -20,6 +20,36 @@ type ProviderConfig struct {
 	DisallowedTools string `json:"disallowed_tools,omitempty"`
 }
 
+// FeishuConfig configures the Feishu (Lark) self-built app adapter for outbound notifications
+// and inbound long-connection remote commands.
+type FeishuConfig struct {
+	Enabled        bool     `json:"enabled"`
+	AppID          string   `json:"app_id,omitempty"`
+	AppSecret      string   `json:"app_secret,omitempty"`
+	NotifyChatID   string   `json:"notify_chat_id,omitempty"`
+	AllowedOpenIDs []string `json:"allowed_open_ids,omitempty"`
+	AllowedChatIDs []string `json:"allowed_chat_ids,omitempty"`
+	ConsoleBaseURL string   `json:"console_base_url,omitempty"`
+}
+
+// RemoteConfig configures the `fuga serve` remote control plane. It is loaded exclusively from
+// the global ~/.fuga/config.json and environment variables; project-level .fuga.json is forbidden
+// from declaring a "remote" section (see Q-008).
+type RemoteConfig struct {
+	ListenAddr   string       `json:"listen_addr,omitempty"`
+	PollInterval int          `json:"poll_interval_ms,omitempty"`
+	Feishu       FeishuConfig `json:"feishu,omitempty"`
+}
+
+// DefaultPollIntervalMS is the default watcher poll interval in milliseconds.
+const DefaultPollIntervalMS = 1000
+
+// MinPollIntervalMS and MaxPollIntervalMS bound RemoteConfig.PollInterval.
+const (
+	MinPollIntervalMS = 200
+	MaxPollIntervalMS = 30000
+)
+
 // Config holds merged Fuga settings from defaults, ~/.fuga/config.json, and <repo>/.fuga.json.
 type Config struct {
 	RunsRoot          string         `json:"runs_root"`
@@ -31,6 +61,7 @@ type Config struct {
 	TestEvidenceRegex string         `json:"test_evidence_regex"`
 	DevProvider       ProviderConfig `json:"dev_provider"`
 	ReviewProvider    ProviderConfig `json:"review_provider"`
+	Remote            RemoteConfig   `json:"remote,omitempty"`
 }
 
 // Default returns the built-in default configuration matching docs/IMPLEMENTATION.md §2.1.
@@ -60,6 +91,10 @@ func Default() Config {
 			Model:           "",
 			DisallowedTools: "Edit,Write,Bash",
 		},
+		Remote: RemoteConfig{
+			ListenAddr:   "127.0.0.1:7788",
+			PollInterval: DefaultPollIntervalMS,
+		},
 	}
 }
 
@@ -78,17 +113,19 @@ func loadFromPaths(homeDir, globalConfigPath, origRepo string) (Config, error) {
 	cfg := Default()
 
 	if globalConfigPath != "" {
-		if err := mergeJSONFile(&cfg, globalConfigPath); err != nil {
+		if err := mergeJSONFile(&cfg, globalConfigPath, true); err != nil {
 			return Config{}, err
 		}
 	}
 
 	if origRepo != "" {
 		projectPath := filepath.Join(origRepo, ".fuga.json")
-		if err := mergeJSONFile(&cfg, projectPath); err != nil {
+		if err := mergeJSONFile(&cfg, projectPath, false); err != nil {
 			return Config{}, err
 		}
 	}
+
+	applyRemoteEnvOverrides(&cfg.Remote)
 
 	resolvedRunsRoot, err := expandAndResolveRunsRoot(cfg.RunsRoot, homeDir, origRepo)
 	if err != nil {
@@ -103,7 +140,10 @@ func loadFromPaths(homeDir, globalConfigPath, origRepo string) (Config, error) {
 	return cfg, nil
 }
 
-func mergeJSONFile(cfg *Config, path string) error {
+// mergeJSONFile decodes path as JSON and merges it into cfg. When allowRemote is false (project-level
+// .fuga.json), any "remote" key is rejected outright so a malicious repository cannot hijack notification
+// targets, whitelists, or credentials (Q-008).
+func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -113,6 +153,71 @@ func mergeJSONFile(cfg *Config, path string) error {
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return fmt.Errorf("parse config %s: file is empty", path)
+	}
+
+	if !allowRemote {
+		// Reject any casing of the "remote" section. encoding/json field matching is
+		// case-insensitive, so a plain probe["remote"] lookup could be bypassed with
+		// {"Remote": {...}}. Scan the top-level keys case-insensitively to close the gap.
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(data, &probe); err != nil {
+			return fmt.Errorf("parse config %s: %w", path, err)
+		}
+		for k := range probe {
+			if strings.EqualFold(k, "remote") {
+				return fmt.Errorf("parse config %s: project-level .fuga.json must not declare a %q section (remote config is global-only; see Q-008)", path, k)
+			}
+		}
+		// Defense in depth: decode the project file into a view that structurally omits Remote,
+		// so even a future JSON-decoder quirk can never populate Config.Remote from a repo file.
+		var projectView struct {
+			RunsRoot          *string              `json:"runs_root"`
+			MaxRevisions      *int                 `json:"max_revisions"`
+			MaxAgentCalls     *int                 `json:"max_agent_calls"`
+			StageTimeoutSec   *int                 `json:"stage_timeout_sec"`
+			IgnoreBuildGlobs  []string             `json:"ignore_build_globs"`
+			DefaultTestCmd    *string              `json:"default_test_cmd"`
+			TestEvidenceRegex *string              `json:"test_evidence_regex"`
+			DevProvider       *partialProviderView `json:"dev_provider"`
+			ReviewProvider    *partialProviderView `json:"review_provider"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&projectView); err != nil {
+			return fmt.Errorf("parse config %s: %w", path, err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return fmt.Errorf("parse config %s: unexpected trailing content", path)
+		}
+		if projectView.RunsRoot != nil {
+			cfg.RunsRoot = *projectView.RunsRoot
+		}
+		if projectView.MaxRevisions != nil {
+			cfg.MaxRevisions = *projectView.MaxRevisions
+		}
+		if projectView.MaxAgentCalls != nil {
+			cfg.MaxAgentCalls = *projectView.MaxAgentCalls
+		}
+		if projectView.StageTimeoutSec != nil {
+			cfg.StageTimeoutSec = *projectView.StageTimeoutSec
+		}
+		if projectView.IgnoreBuildGlobs != nil {
+			cfg.IgnoreBuildGlobs = projectView.IgnoreBuildGlobs
+		}
+		if projectView.DefaultTestCmd != nil {
+			cfg.DefaultTestCmd = *projectView.DefaultTestCmd
+		}
+		if projectView.TestEvidenceRegex != nil {
+			cfg.TestEvidenceRegex = *projectView.TestEvidenceRegex
+		}
+		if projectView.DevProvider != nil {
+			projectView.DevProvider.mergeInto(&cfg.DevProvider)
+		}
+		if projectView.ReviewProvider != nil {
+			projectView.ReviewProvider.mergeInto(&cfg.ReviewProvider)
+		}
+		return nil
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -125,6 +230,46 @@ func mergeJSONFile(cfg *Config, path string) error {
 		return fmt.Errorf("parse config %s: unexpected trailing content", path)
 	}
 	return nil
+}
+
+// partialProviderView captures only the provider fields actually present in a project file, so
+// unset fields keep the merged (default/global) values instead of being zeroed.
+type partialProviderView struct {
+	CLI             *string `json:"cli"`
+	Model           *string `json:"model"`
+	Sandbox         *string `json:"sandbox"`
+	DisallowedTools *string `json:"disallowed_tools"`
+}
+
+func (p partialProviderView) mergeInto(dst *ProviderConfig) {
+	if p.CLI != nil {
+		dst.CLI = *p.CLI
+	}
+	if p.Model != nil {
+		dst.Model = *p.Model
+	}
+	if p.Sandbox != nil {
+		dst.Sandbox = *p.Sandbox
+	}
+	if p.DisallowedTools != nil {
+		dst.DisallowedTools = *p.DisallowedTools
+	}
+}
+
+// applyRemoteEnvOverrides applies FUGA_FEISHU_APP_ID/APP_SECRET/NOTIFY_CHAT_ID environment variables
+// over the merged global config. These overrides only affect the global RemoteConfig; project-level
+// .fuga.json cannot declare remote settings at all. (FUGA_SERVE_TOKEN is consumed by the serve auth
+// layer, not here.)
+func applyRemoteEnvOverrides(rc *RemoteConfig) {
+	if v := strings.TrimSpace(os.Getenv("FUGA_FEISHU_APP_ID")); v != "" {
+		rc.Feishu.AppID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FUGA_FEISHU_APP_SECRET")); v != "" {
+		rc.Feishu.AppSecret = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FUGA_FEISHU_NOTIFY_CHAT_ID")); v != "" {
+		rc.Feishu.NotifyChatID = v
+	}
 }
 
 // Validate checks bounds and invariants on a Config.
@@ -148,6 +293,9 @@ func (c Config) Validate() error {
 		if _, err := regexp.Compile(c.TestEvidenceRegex); err != nil {
 			return fmt.Errorf("invalid test_evidence_regex %q: %w", c.TestEvidenceRegex, err)
 		}
+	}
+	if c.Remote.PollInterval != 0 && (c.Remote.PollInterval < MinPollIntervalMS || c.Remote.PollInterval > MaxPollIntervalMS) {
+		return fmt.Errorf("invalid remote.poll_interval_ms %d: must be within [%d, %d]", c.Remote.PollInterval, MinPollIntervalMS, MaxPollIntervalMS)
 	}
 	return nil
 }

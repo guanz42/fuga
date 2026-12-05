@@ -11,3 +11,10 @@ coverage.out
 .DS_Store
 *.swp
 *.tmp
+
+# Local Go build cache (workspace-local GOCACHE)
+.gocache/
+
+# Local Go module cache (workspace-local GOMODCACHE/GOPATH)
+.gomodcache/
+.gopath/
