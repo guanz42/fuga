@@ -108,10 +108,11 @@ func TestRunProcessGroupTimeoutEscalatesToSIGKILL(t *testing.T) {
 	defer cancel()
 
 	// Process traps SIGTERM so TerminateProcessGroup must escalate to SIGKILL.
+	logPath := filepath.Join(tmp, "stdout.log")
 	res, err := RunProcessGroup(ctx, ProcessSpec{
 		Name:        "/bin/sh",
-		Args:        []string{"-c", "trap '' TERM; while true; do sleep 1; done"},
-		StdoutPath:  filepath.Join(tmp, "stdout.log"),
+		Args:        []string{"-c", "trap '' TERM; echo before-timeout; while true; do sleep 1; done"},
+		StdoutPath:  logPath,
 		StderrPath:  filepath.Join(tmp, "stderr.log"),
 		GracePeriod: 150 * time.Millisecond,
 		VerifyWait:  1 * time.Second,
@@ -124,6 +125,10 @@ func TestRunProcessGroupTimeoutEscalatesToSIGKILL(t *testing.T) {
 	}
 	if st, _ := ProbeProcessGroup(res.PGID); st != GroupExited {
 		t.Fatalf("pgid %d still alive after SIGKILL escalation: %s", res.PGID, st)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil || !strings.Contains(string(raw), "before-timeout") {
+		t.Fatalf("timeout lost subprocess output: %q, %v", raw, err)
 	}
 }
 

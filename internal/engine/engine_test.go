@@ -449,6 +449,80 @@ func TestBoundedRevisionsZeroAndTwoAndBudgetExhaustion(t *testing.T) {
 	}
 }
 
+func TestBudgetRetainedAfterProbeAndRetryExhaustion(t *testing.T) {
+	origRepo, baseSHA, cfg := setupEngineEnv(t)
+	for _, budget := range []int{1, 5} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			cfg.MaxAgentCalls = budget
+			dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
+				if call == 2 {
+					return "", errors.New("failed first fix attempt")
+				}
+				return "candidate", os.WriteFile(filepath.Join(req.WorkDir, "new.txt"), []byte("candidate\n"), 0o644)
+			})
+			rev := standardRevProvider(func(req provider.RunRequest, call int) (string, error) {
+				return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), true), nil
+			})
+			e := newTestEngine(cfg, dev, rev)
+			id := fmt.Sprintf("T-BUDGET-RESTART-%d", budget)
+			_, err := e.Init(InitRequest{
+				TaskID: id, OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "Exercise shared budget",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := e.Run(context.Background(), id)
+			if err == nil || before.AgentCallsUsed != budget {
+				t.Fatalf("task did not pause at the persisted budget limit: calls=%d, err=%v", before.AgentCallsUsed, err)
+			}
+			devCalls, reviewCalls := dev.runCalls, rev.runCalls
+			resumed, err := newTestEngine(cfg, dev, rev).Resume(context.Background(), id, "")
+			assertEngineCode(t, err, CodeBudgetExhausted)
+			if resumed.AgentCallsUsed != budget || resumed.PendingCodeRevision != before.PendingCodeRevision ||
+				dev.runCalls != devCalls || rev.runCalls != reviewCalls {
+				t.Fatal("resume consumed an exhausted call budget or restarted a revision")
+			}
+		})
+	}
+}
+
+func TestDesignRevisionLimitNeverStartsImplementation(t *testing.T) {
+	origRepo, baseSHA, cfg := setupEngineEnv(t)
+	for _, limit := range []int{0, 1, 2} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			cfg.MaxRevisions = limit
+			dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
+				return fmt.Sprintf("# Design %d\n## 接口契约\nDraft\n", call), nil
+			})
+			rev := standardRevProvider(func(req provider.RunRequest, call int) (string, error) {
+				hash := extractDesignHashFromPrompt(t, req.Prompt)
+				path := fmt.Sprintf("v%d/design.md", call)
+				return makeDesignReviewJSON("deepseek-v4.1-flash", hash, path, true), nil
+			})
+			eng := newTestEngine(cfg, dev, rev)
+			id := fmt.Sprintf("T-CAP-DESIGN-%d", limit)
+			_, err := eng.Init(InitRequest{
+				TaskID: id, OrigRepo: origRepo, BaseSHA: baseSHA,
+				Template: "feature", EnableDesignStage: true, Goal: "Exercise design revision limit",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := eng.Run(context.Background(), id)
+			assertEngineCode(t, err, CodeRevisionExhausted)
+			if st.TaskStatus != state.TaskWaitingUser || st.DesignRevisionCount != limit ||
+				st.CompletedStages[state.StageDev] || st.CheckpointSHA != "" {
+				t.Fatalf("design limit was not enforced: task=%s revisions=%d checkpoint=%s",
+					st.TaskStatus, st.DesignRevisionCount, st.CheckpointSHA)
+			}
+			if dev.runCalls != 1+limit || rev.runCalls != 1+limit || st.AgentCallsUsed != 4+2*limit {
+				t.Fatalf("unexpected attempts after design bound: dev=%d review=%d budget=%d",
+					dev.runCalls, rev.runCalls, st.AgentCallsUsed)
+			}
+		})
+	}
+}
+
 func TestBidirectionalTamperDetectionAndRestore(t *testing.T) {
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
@@ -532,6 +606,22 @@ func TestModelAdmissionAndRuntimeDriftIsolation(t *testing.T) {
 	}
 	if st, err := engSame.Run(context.Background(), "T-SAME"); ExitCode(st, err) != 2 {
 		t.Fatalf("expected exit 2 on same model admission, got err=%v exit=%d", err, ExitCode(st, err))
+	}
+
+	// Without trusted runtime metadata no business-stage call may start.
+	unknownDev := standardDevProvider(nil)
+	unknownDev.probeFn = func(context.Context, provider.ProbeRequest) (provider.ModelIdentity, error) {
+		return provider.ModelIdentity{CLI: "codex", Version: "0.174.0"}, nil
+	}
+	unknownReview := standardRevProvider(nil)
+	engUnknown := newTestEngine(cfg, unknownDev, unknownReview)
+	if _, err := engUnknown.Init(InitRequest{TaskID: "T-UNKNOWN", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "unknown"}); err != nil {
+		t.Fatal(err)
+	}
+	unknown, err := engUnknown.Run(context.Background(), "T-UNKNOWN")
+	assertEngineCode(t, err, CodeModelUnknown)
+	if unknown.Models.Dev != nil || unknownDev.runCalls != 0 || unknownReview.runCalls != 0 {
+		t.Fatal("a provider with unknown actual identity reached a business stage")
 	}
 
 	// 3. Runtime drift during writable Dev call: mutations isolated and restored, no checkpoint recorded.

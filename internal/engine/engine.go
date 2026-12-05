@@ -148,19 +148,25 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	}
 
 	taskDir := filepath.Join(resolvedRunsRoot, taskID)
-	if _, err := os.Stat(taskDir); err == nil {
-		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("task %q already exists at %s", taskID, taskDir), nil)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return state.TaskState{}, fmt.Errorf("stat task dir %s: %w", taskDir, err)
+	if err := os.MkdirAll(resolvedRunsRoot, 0o755); err != nil {
+		return state.TaskState{}, fmt.Errorf("create runs root: %w", err)
 	}
+	if err := os.Mkdir(taskDir, 0o755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("task %q already exists at %s", taskID, taskDir), err)
+		}
+		return state.TaskState{}, fmt.Errorf("create task dir %s: %w", taskDir, err)
+	}
+	bootID, _ := e.opts.BootID()
+	lock, err := AcquireTaskLock(taskDir, "init", bootID, e.opts.Now())
+	if err != nil {
+		return state.TaskState{}, err
+	}
+	defer lock.Release()
 
 	cleanupOnErr := func(err error) (state.TaskState, error) {
 		_ = os.RemoveAll(taskDir)
 		return state.TaskState{}, err
-	}
-
-	if err := os.MkdirAll(taskDir, 0o755); err != nil {
-		return state.TaskState{}, fmt.Errorf("create task dir %s: %w", taskDir, err)
 	}
 
 	repoDir := filepath.Join(taskDir, "repo")
@@ -242,9 +248,9 @@ func (e *Engine) Run(ctx context.Context, taskID string) (state.TaskState, error
 	}
 	defer func() { _ = lock.Release() }()
 
-	st, err := state.Load(taskDir)
+	st, err := loadTaskState(taskDir)
 	if err != nil {
-		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("load task %q state", taskID), err)
+		return st, err
 	}
 
 	// Never bypass process group guard via Run.
@@ -270,8 +276,13 @@ func (e *Engine) Run(ctx context.Context, taskID string) (state.TaskState, error
 	if err != nil {
 		return st, err
 	}
-	if st.TransitionSeq > 1 && (curHashes != st.Hashes || repoDirty) {
+	if repoDirty || (st.TransitionSeq > 1 && curHashes != st.Hashes) {
 		return st, newSafetyErr(CodeResumeRequired, "task inputs or workspace changed since last run; use `fuga resume` for safe recovery", nil)
+	}
+
+	// The task worksheet is editable until the first workflow invocation.
+	if st.TransitionSeq == 1 {
+		st.Hashes = curHashes
 	}
 
 	if err := e.ensureModelsAdmitted(ctx, taskDir, &st, effCfg); err != nil {
@@ -294,15 +305,35 @@ func (e *Engine) resolveTaskDir(taskID string) (string, error) {
 	if strings.TrimSpace(e.cfg.RunsRoot) == "" {
 		return "", newUsageErr(CodeUnsafeConfig, "runs_root is empty", nil)
 	}
-	return filepath.Join(e.cfg.RunsRoot, id), nil
+	taskDir := e.TaskDir(id)
+	if info, err := os.Lstat(taskDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", newSafetyErr(CodeUnsafeConfig, "task directory must not be a symlink", nil)
+	}
+	return taskDir, nil
+}
+
+func loadTaskState(taskDir string) (state.TaskState, error) {
+	st, err := state.Load(taskDir)
+	if err != nil {
+		return st, newUsageErr(CodeInvalidInput, fmt.Sprintf("load task state from %q", taskDir), err)
+	}
+	if st.TaskID != filepath.Base(taskDir) {
+		return st, newUsageErr(CodeInvalidInput, "task ID does not match its state directory", nil)
+	}
+	if _, err := config.ValidateRunsRoot(filepath.Dir(taskDir), st.OrigRepo); err != nil {
+		return st, newSafetyErr(CodeUnsafeConfig, "unsafe task workspace location", err)
+	}
+	return st, nil
 }
 
 func (e *Engine) effectiveConfig(st state.TaskState) (config.Config, error) {
 	cfg := e.cfg
 	if !e.opts.SkipConfigReload && st.OrigRepo != "" {
-		if loaded, err := config.Load(st.OrigRepo); err == nil {
-			cfg = loaded
+		loaded, err := config.Load(st.OrigRepo)
+		if err != nil {
+			return config.Config{}, newUsageErr(CodeUnsafeConfig, "cannot load effective config", err)
 		}
+		cfg = loaded
 	}
 	// Preserve task-frozen revision and budget bounds.
 	cfg.MaxRevisions = st.MaxRevisions
@@ -325,8 +356,8 @@ func (e *Engine) validateRoleProviders() error {
 
 func (e *Engine) nextAttemptID(stage string) string {
 	seq := atomic.AddUint64(&e.attemptSeq, 1)
-	ts := e.opts.Now().UTC().Format("20060102T150405Z")
-	return fmt.Sprintf("%s-%s-%03d", stage, ts, seq)
+	ts := e.opts.Now().UTC().Format("20060102T150405.000000000Z")
+	return fmt.Sprintf("%s-%s-%d-%03d", stage, ts, os.Getpid(), seq)
 }
 
 // commitState atomically persists state.json first, then appends an event with the exact same TransitionSeq.
@@ -470,10 +501,10 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 }
 
 type attemptPrep struct {
-	stage                string
-	consumeAgentBudget   bool
-	allocateDesignRev    bool
-	allocateCodeRev      bool
+	stage              string
+	consumeAgentBudget bool
+	allocateDesignRev  bool
+	allocateCodeRev    bool
 }
 
 // beginTrackedAttempt atomically checks budget/revision caps and persists LAUNCHING + boot_id + attempt_id

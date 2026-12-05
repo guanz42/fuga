@@ -1,9 +1,23 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"fuga/internal/config"
+	"fuga/internal/engine"
+	"fuga/internal/provider"
+	"fuga/internal/report"
+	"fuga/internal/state"
 )
 
 const version = "0.1.0-dev"
@@ -21,13 +35,15 @@ Usage:
   fuga <command> [options]
 
 Commands:
-  init      Initialize an isolated task workspace under ~/.fuga/runs/<task-id>
-  run       Run the configured sequential workflow for a task
-  resume    Resume a paused task after verifying process exit and input hashes
-  ignore    Mark a blocking finding as IGNORED with a recorded reason
-  status    Show task_status, quality_status, findings, and usage summary
-  export    Export delivery.md and Tree-SHA-verified candidate.patch
-  version   Print fuga version
+  init <repo> --base <sha> --template <bug|feature> --goal <text> [--design] [--pause-after-design]
+  run <task-id>
+  resume <task-id> [--from <stage>]
+  ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
+  status <task-id>
+  export <task-id> [--force]
+  version
+
+Run task commands from the source repository when it sets a project-specific runs_root.
 
 Flags:
   -h, --help     Show this help message
@@ -48,13 +64,192 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "fuga %s\n", version)
 		return exitOK
 	case "init", "run", "resume", "ignore", "status", "export":
-		fmt.Fprintf(stderr, "fuga %s: not implemented yet (see docs/IMPLEMENTATION.md)\n", args[0])
-		return exitUsageOrBl
+		return runCommand(args, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "fuga: unknown command %q\n\n", args[0])
 		usage(stderr)
 		return exitUsageOrBl
 	}
+}
+
+func runCommand(args []string, stdout, stderr io.Writer) int {
+	command := args[0]
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+
+	var initReq engine.InitRequest
+	var from, reason, reportID string
+	var force bool
+	switch command {
+	case "init":
+		flags.StringVar(&initReq.BaseSHA, "base", "", "base Git commit or ref")
+		flags.StringVar(&initReq.Template, "template", "", "bug or feature")
+		flags.StringVar(&initReq.Goal, "goal", "", "task goal")
+		flags.BoolVar(&initReq.EnableDesignStage, "design", false, "enable design and design review")
+		flags.BoolVar(&initReq.PauseAfterDesign, "pause-after-design", false, "pause after design review")
+		flags.StringVar(&initReq.TestCmd, "test-cmd", "", "engineering verification command")
+		flags.Func("accept", "acceptance criterion (repeatable)", func(value string) error {
+			initReq.AcceptanceCriteria = append(initReq.AcceptanceCriteria, value)
+			return nil
+		})
+		flags.Func("non-goal", "out-of-scope item (repeatable)", func(value string) error {
+			initReq.NonGoals = append(initReq.NonGoals, value)
+			return nil
+		})
+	case "resume":
+		flags.StringVar(&from, "from", "", "resume stage")
+	case "ignore":
+		flags.StringVar(&reason, "reason", "", "reason for accepting the finding")
+		flags.StringVar(&reportID, "report", "", "current review attempt ID")
+	case "export":
+		flags.BoolVar(&force, "force", false, "export a verified patch even when candidate quality has not passed")
+	}
+
+	if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+		flags.SetOutput(stdout)
+		usage(stdout)
+		flags.PrintDefaults()
+		return exitOK
+	}
+	requiredArgs := 1
+	if command == "ignore" {
+		requiredArgs++
+	}
+	if len(args) <= requiredArgs {
+		fmt.Fprintf(stderr, "fuga %s: missing required argument\n", command)
+		return exitUsageOrBl
+	}
+	if err := flags.Parse(args[1+requiredArgs:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsageOrBl
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintf(stderr, "fuga %s: unexpected argument %q\n", command, flags.Arg(0))
+		return exitUsageOrBl
+	}
+
+	operand := args[1]
+	var cfg config.Config
+	var err error
+	if command == "init" {
+		initReq.OrigRepo = operand
+		if initReq.PauseAfterDesign && !initReq.EnableDesignStage {
+			fmt.Fprintln(stderr, "fuga init: --pause-after-design requires --design")
+			return exitUsageOrBl
+		}
+		cfg, err = config.Load(operand)
+	} else {
+		cfg, err = loadTaskConfig()
+	}
+	if err != nil {
+		return cliError(stderr, command, err, exitUsageOrBl)
+	}
+
+	e := engine.New(cfg, nil, nil)
+	if command == "run" || command == "resume" {
+		st, err := e.Status(operand)
+		if err != nil {
+			return cliError(stderr, command, err, engine.ExitCode(st, err))
+		}
+		taskConfig, err := config.Load(st.OrigRepo)
+		if err != nil {
+			return cliError(stderr, command, err, exitUsageOrBl)
+		}
+		taskConfig.RunsRoot = cfg.RunsRoot
+		cfg = taskConfig
+	}
+	if command == "init" || command == "run" || command == "resume" {
+		var err error
+		e, err = workflowEngine(cfg)
+		if err != nil {
+			return cliError(stderr, command, err, exitUsageOrBl)
+		}
+	}
+
+	var st state.TaskState
+	switch command {
+	case "init":
+		var id [6]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return cliError(stderr, command, err, exitFailed)
+		}
+		initReq.TaskID = "task-" + hex.EncodeToString(id[:])
+		st, err = e.Init(initReq)
+		if err == nil {
+			fmt.Fprintf(stdout, "task_id = %s\ntask_dir = %s\n", st.TaskID, e.TaskDir(st.TaskID))
+			return exitOK
+		}
+	case "run", "resume":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if command == "run" {
+			st, err = e.Run(ctx, operand)
+		} else {
+			st, err = e.Resume(ctx, operand, from)
+		}
+		if st.TaskID != "" {
+			fmt.Fprintf(stdout, "task_status = %s\nquality_status = %s\n", st.TaskStatus, st.QualityStatus)
+		}
+	case "ignore":
+		findingID := args[2]
+		st, err = e.Ignore(operand, reportID, findingID, reason)
+		if err == nil {
+			fmt.Fprintf(stdout, "%s = IGNORED\n", findingID)
+			return exitOK
+		}
+	case "status":
+		st, err = e.Status(operand)
+		if err == nil {
+			if err := report.Status(stdout, e.TaskDir(st.TaskID), st); err != nil {
+				return cliError(stderr, command, err, exitFailed)
+			}
+			return exitOK
+		}
+	case "export":
+		var result engine.ExportResult
+		result, err = e.Export(operand, force)
+		st = result.State
+		if err == nil {
+			fmt.Fprintf(stdout, "candidate.patch = %s\ndelivery.md = %s\ntask_status = %s\nquality_status = %s\n",
+				result.PatchPath, result.DeliveryPath, st.TaskStatus, st.QualityStatus)
+		}
+	}
+
+	return cliError(stderr, command, err, engine.ExitCode(st, err))
+}
+
+func loadTaskConfig() (config.Config, error) {
+	// A project-specific runs_root is discoverable from its originating repository.
+	if _, err := os.Stat(filepath.Join(".", ".fuga.json")); err == nil {
+		return config.Load(".")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return config.Config{}, err
+	}
+	return config.Load("")
+}
+
+func workflowEngine(cfg config.Config) (*engine.Engine, error) {
+	dev, err := provider.NewFromConfig(provider.RoleDev, cfg.DevProvider)
+	if err != nil {
+		return nil, err
+	}
+	reviewer, err := provider.NewFromConfig(provider.RoleReview, cfg.ReviewProvider)
+	if err != nil {
+		return nil, err
+	}
+	// The CLI has already resolved the original repository's configuration for this invocation.
+	return engine.New(cfg, dev, reviewer, func(opts *engine.Options) {
+		opts.SkipConfigReload = true
+	}), nil
+}
+
+func cliError(stderr io.Writer, command string, err error, code int) int {
+	if err != nil {
+		fmt.Fprintf(stderr, "fuga %s: %v\n", command, err)
+	}
+	return code
 }
 
 func main() {

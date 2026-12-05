@@ -30,9 +30,9 @@ func (e *Engine) Resume(ctx context.Context, taskID, fromStage string) (state.Ta
 	}
 	defer func() { _ = lock.Release() }()
 
-	st, err := state.Load(taskDir)
+	st, err := loadTaskState(taskDir)
 	if err != nil {
-		return state.TaskState{}, newUsageErr(CodeInvalidInput, fmt.Sprintf("load task %q state", taskID), err)
+		return st, err
 	}
 
 	// Step 1: Process group safety guard MUST run BEFORE any workflow state change or budget use (AC-09).

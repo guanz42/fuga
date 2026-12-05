@@ -142,6 +142,7 @@ type PatchEvidence struct {
 	CheckpointSHA  string `json:"checkpoint_sha"`
 	CheckpointTree string `json:"checkpoint_tree"`
 	PatchPath      string `json:"patch_path"`
+	SHA256         string `json:"sha256,omitempty"`
 	Attempted      bool   `json:"attempted"`
 	Verified       bool   `json:"verified"`
 	Detail         string `json:"detail,omitempty"`

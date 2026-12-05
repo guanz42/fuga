@@ -1,0 +1,259 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"fuga/internal/gitops"
+	"fuga/internal/report"
+	"fuga/internal/state"
+	"fuga/internal/validator"
+)
+
+type ExportResult struct {
+	State        state.TaskState
+	PatchPath    string
+	DeliveryPath string
+}
+
+// Status reads the last atomic state snapshot even while a writer holds task.lock.
+func (e *Engine) Status(taskID string) (state.TaskState, error) {
+	taskDir, err := e.resolveTaskDir(taskID)
+	if err != nil {
+		return state.TaskState{}, err
+	}
+	return loadTaskState(taskDir)
+}
+
+// Ignore records a human disposition without changing the archived review.
+func (e *Engine) Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error) {
+	findingID = strings.TrimSpace(findingID)
+	reason = strings.TrimSpace(reason)
+	if findingID == "" || reason == "" {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "finding ID and a non-empty --reason are required", nil)
+	}
+	taskDir, st, lock, err := e.openDeliveryTask(taskID, "ignore")
+	if err != nil {
+		return st, err
+	}
+	defer lock.Release()
+
+	review, err := selectReview(taskDir, st, strings.TrimSpace(reportAttemptID), findingID)
+	if err != nil {
+		return st, err
+	}
+	cfg, err := e.effectiveConfig(st)
+	if err != nil {
+		return st, err
+	}
+	cur, dirty, err := e.collectCurrentInputs(taskDir, st, cfg)
+	if err != nil {
+		return st, err
+	}
+	upstreamChanged := cur.TaskSpec != st.Hashes.TaskSpec ||
+		cur.DecisionMD != st.Hashes.DecisionMD ||
+		cur.DesignMD != st.Hashes.DesignMD
+	if upstreamChanged || (dirty && review.Stage == state.StageReview) {
+		return st, newSafetyErr(CodeResumeRequired, "review inputs changed; resume before issuing a disposition", nil)
+	}
+	if _, err := state.ReconcileEvents(taskDir, st); err != nil {
+		return st, err
+	}
+
+	for _, prev := range st.IgnoredFindings {
+		if prev.Stage != review.Stage || prev.TargetHash != review.TargetHash ||
+			prev.ReportAttemptID != review.AttemptID || prev.FindingID != findingID {
+			continue
+		}
+		if prev.Reason == reason {
+			return st, nil
+		}
+		return st, newUsageErr(CodeInvalidInput, fmt.Sprintf("%s already has a recorded disposition for %s",
+			findingID, review.AttemptID), nil)
+	}
+
+	st.IgnoredFindings = append(st.IgnoredFindings, state.IgnoredFinding{
+		Stage:           review.Stage,
+		TargetHash:      review.TargetHash,
+		ReportAttemptID: review.AttemptID,
+		FindingID:       findingID,
+		Status:          validator.StatusIgnored,
+		Reason:          reason,
+		DecidedAt:       e.opts.Now().Format(time.RFC3339),
+	})
+	if len(remainingOpenBlocking(&st, review.Stage, review.ReviewEvidence)) == 0 {
+		if st.CompletedStages == nil {
+			st.CompletedStages = map[string]bool{}
+		}
+		st.CompletedStages[review.Stage] = true
+	}
+	summary := fmt.Sprintf("%s ignored for report %s (target %s): %s", findingID, review.AttemptID, review.TargetHash, reason)
+	err = e.commitState(taskDir, &st, "finding_ignored", review.Stage, summary)
+	return st, err
+}
+
+func selectReview(taskDir string, st state.TaskState, attemptID, findingID string) (report.Review, error) {
+	matches := []report.Review{}
+	for _, review := range report.CurrentReviews(st) {
+		if attemptID != "" && review.AttemptID != attemptID {
+			continue
+		}
+		if slices.Contains(review.BlockingFindingIDs, findingID) {
+			matches = append(matches, review)
+		}
+	}
+	if len(matches) > 1 {
+		return report.Review{}, ambiguousFinding(findingID)
+	}
+	if len(matches) == 0 {
+		return report.Review{}, newUsageErr(CodeInvalidInput, fmt.Sprintf(
+			"%s is not blocking in the selected current report; use fuga status for active reports", findingID), nil)
+	}
+	review := matches[0]
+	raw, err := review.Read(taskDir)
+	if err != nil || !slices.Equal(raw.BlockingFindingIDs(), review.BlockingFindingIDs) {
+		return report.Review{}, newSafetyErr(CodeValidationFailed, "selected review archive could not be verified", err)
+	}
+	if attemptID != "" {
+		return review, nil
+	}
+
+	// A shorthand reference must be unique across design and code, including superseded attempts.
+	seen := map[string]bool{review.AttemptID: true}
+	for _, active := range report.CurrentReviews(st) {
+		if seen[active.AttemptID] {
+			continue
+		}
+		seen[active.AttemptID] = true
+		raw, err := active.Read(taskDir)
+		if err != nil {
+			return report.Review{}, newSafetyErr(CodeValidationFailed, "cannot check active reports; specify --report", err)
+		}
+		if containsFinding(raw, findingID) {
+			return report.Review{}, ambiguousFinding(findingID)
+		}
+	}
+	for _, attempt := range st.StageHistory {
+		isReview := attempt.Stage == state.StageDesignReview || attempt.Stage == state.StageReview
+		if !isReview || attempt.ReportPath == "" || seen[attempt.AttemptID] {
+			continue
+		}
+		seen[attempt.AttemptID] = true
+		raw, err := report.ReadReview(taskDir, attempt.ReportPath)
+		if err != nil {
+			// A malformed rejected output contains no usable Finding IDs.
+			var syntax *json.SyntaxError
+			if attempt.Result == state.StageResultFailed && errors.As(err, &syntax) {
+				continue
+			}
+			return report.Review{}, newSafetyErr(CodeValidationFailed, "cannot check report history; specify --report", err)
+		}
+		if containsFinding(raw, findingID) {
+			return report.Review{}, ambiguousFinding(findingID)
+		}
+	}
+	return review, nil
+}
+
+func containsFinding(raw validator.ReviewReport, findingID string) bool {
+	return slices.ContainsFunc(raw.Findings, func(f validator.Finding) bool { return f.ID == findingID })
+}
+
+func ambiguousFinding(id string) error {
+	return newUsageErr(CodeInvalidInput,
+		fmt.Sprintf("%s occurs in multiple reports; use fuga status and specify --report <attempt-id>", id), nil)
+}
+
+// Export rebuilds the patch from the checkpoint and refreshes the offline delivery report.
+func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
+	taskDir, st, lock, err := e.openDeliveryTask(taskID, "export")
+	result := ExportResult{State: st}
+	if err != nil {
+		return result, err
+	}
+	defer lock.Release()
+
+	if st.CheckpointSHA == "" || st.CheckpointTree == "" {
+		return result, newBlockedErr(CodePatchVerifyFailed, "no checkpoint available for patch export", nil)
+	}
+	cfg, err := e.effectiveConfig(st)
+	if err != nil {
+		return result, err
+	}
+	cur, dirty, err := e.collectCurrentInputs(taskDir, st, cfg)
+	if err != nil {
+		return result, err
+	}
+	if cur != st.Hashes || (dirty && !force) {
+		return result, newSafetyErr(CodeResumeRequired, "candidate inputs changed; resume before exporting", nil)
+	}
+	quality := st.QualityEvidence()
+	quality.PatchAttempted = true
+	quality.PatchVerified = true
+	if !force && !canDeliver(state.ComputeQualityStatus(quality)) {
+		return result, newBlockedErr(CodeStageBlocked, "current review or verification did not pass; use export --force", nil)
+	}
+	if _, err := state.ReconcileEvents(taskDir, st); err != nil {
+		return result, err
+	}
+	if err := rebuildPatch(taskDir, &st); err != nil {
+		if saveErr := e.commitState(taskDir, &st, "patch_verify_failed", "patch", err.Error()); saveErr != nil {
+			err = saveErr
+		}
+		result.State = st
+		return result, err
+	}
+
+	// Q-005: exporting evidence leaves the task lifecycle unchanged.
+	st.QualityStatus = state.ComputeQualityStatus(st.QualityEvidence())
+	if err := writeDelivery(taskDir, st); err != nil {
+		return result, err
+	}
+	if err := e.commitState(taskDir, &st, "candidate_exported", "delivery", "rebuilt and verified candidate.patch; refreshed delivery.md"); err != nil {
+		result.State = st
+		return result, err
+	}
+
+	result.State = st
+	result.PatchPath = filepath.Join(taskDir, st.Evidence.Patch.PatchPath)
+	result.DeliveryPath = filepath.Join(taskDir, "delivery.md")
+	return result, nil
+}
+
+func (e *Engine) openDeliveryTask(taskID, command string) (string, state.TaskState, *TaskLock, error) {
+	taskDir, err := e.resolveTaskDir(taskID)
+	if err != nil {
+		return "", state.TaskState{}, nil, err
+	}
+	bootID, _ := e.opts.BootID()
+	lock, err := AcquireTaskLock(taskDir, command, bootID, e.opts.Now())
+	if err != nil {
+		return "", state.TaskState{}, nil, err
+	}
+	st, err := loadTaskState(taskDir)
+	if err == nil && st.ProcessState != state.ProcessIdle {
+		err = newSafetyErr(CodeProcessGuard, "task has an active or unverified process group; use fuga resume", nil)
+	}
+	if err != nil {
+		_ = lock.Release()
+		return "", st, nil, err
+	}
+	return taskDir, st, lock, nil
+}
+
+func canDeliver(quality string) bool {
+	return quality == state.QualityPassed || quality == state.QualityAcceptedWithRisks
+}
+
+func writeDelivery(taskDir string, st state.TaskState) error {
+	changes, err := gitops.ChangeSummary(filepath.Join(taskDir, "repo"), st.BaseSHA, st.CheckpointSHA)
+	if err != nil {
+		return err
+	}
+	return report.WriteDelivery(taskDir, st, changes)
+}

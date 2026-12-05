@@ -193,7 +193,7 @@ type Provider interface {
 3. **双向防篡改**：Fake 代码 Reviewer 写 `repo/` 文件、Fake 设计 Reviewer 改 `design.md`，断言两轮评审均判失效且自动还原干净版本。
 4. **测试副作用与零用例检测**：① 测试命令执行期间修改已跟踪源码（含位于 `dist/*` 下的已跟踪文件）但返回退出码 0，断言一致性检查捕获异常并判失效；② 测试命令退出码 0 但输出无匹配用例（如 `no tests to run`），断言 `TestsExecutedConfirmed == false` 且 `quality_status == "FAILED"`。
 5. **多变更与未完成阶段安全恢复**：① 设计评审中断后手改代码，断言恢复起点仍为 `design-review`（绝不跳过未完成设计评审）；② 评审完成后仅修改 `task.md` 中的验证命令，断言仅重跑 `test`；③ 同时改 `decision.md` 与源码并执行 `fuga resume --from test`，断言退出码 `2` 被拒绝，提示最早阶段为 `design`（启用设计）或 `dev`（未启用设计）。
-6. **状态与证据诚实性**：① 缺少评审报告或仅存旧快照评审时，断言 `quality_status == "PENDING"`（绝不误判为 `PASSED`）；② 其余必要证据齐全且补丁重建通过，`fuga ignore <task-id> F-001 --reason "..."` 后，测试通过时 `quality_status == "ACCEPTED_WITH_RISKS"`；测试失败时 `fuga export --force`，`task_status == "COMPLETED"` 且 `quality_status == "FAILED"`。
+6. **状态与证据诚实性**：① 缺少评审报告或仅存旧快照评审时，断言 `quality_status == "PENDING"`（绝不误判为 `PASSED`）；② 其余必要证据齐全且补丁重建通过，`fuga ignore <task-id> F-001 --reason "..."` 后，测试通过时 `quality_status == "ACCEPTED_WITH_RISKS"`；测试失败时执行 `fuga export --force`，断言补丁通过 Tree SHA 校验，保留导出前的 `task_status`、`quality_status == "FAILED"` 与原始失败日志（[Q-005](../.ket/questions/Q-005.md)）。
 
 7. **后端替换与身份**。用仅支持只读评审的测试适配器返回明确模型身份与未知费用。分配评审可完成并记录 null；分配开发在启动前拒绝。覆盖配置模型为空、双方路由同一实际模型、仅有正文自述和预检后执行路由漂移。漂移的产物不能成为有效阶段证据。
 8. **预算恢复**。对 0、1、2 轮和非法值分支验收。分别在预检、修订和失败重试耗尽总调用额度，重启后剩余额度一致；同一未完成修订的重试只消耗一次新的调用额度。

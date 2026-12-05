@@ -537,6 +537,19 @@ func RestoreCheckpointClean(repo, checkpointSHA string) error {
 	return nil
 }
 
+// ChangeSummary returns an offline summary of changed files and modes between two commits.
+func ChangeSummary(repo, baseSHA, checkpointSHA string) (string, error) {
+	return runGitChecked(
+		repo,
+		"diff",
+		"--no-ext-diff",
+		"--stat",
+		"--summary",
+		baseSHA+".."+checkpointSHA,
+		"--",
+	)
+}
+
 // ExportAndVerifyPatch generates candidate.patch (git diff --binary baseSHA..checkpointSHA)
 // inside taskDir and verifies complete reconstruction in an isolated verify-tmp/ checkout
 // by applying with `git apply --index` and comparing `git write-tree` to checkpointSHA^{tree}.
@@ -568,13 +581,22 @@ func ExportAndVerifyPatch(repo, baseSHA, checkpointSHA, taskDir string) (verifie
 		return false, "", "", fmt.Errorf("export patch diff: %w (stderr: %s)", diffErr, strings.TrimSpace(string(stderr)))
 	}
 
-	patchPath = filepath.Join(taskDir, "candidate.patch")
-	if err := writeFileAtomic(patchPath, patchBytes, 0o644); err != nil {
-		return false, "", "", fmt.Errorf("write candidate.patch: %w", err)
+	// Publish only after the independently reconstructed tree matches.
+	pendingPath := filepath.Join(taskDir, "candidate.patch.pending")
+	defer os.Remove(pendingPath)
+	if err := writeFileAtomic(pendingPath, patchBytes, 0o644); err != nil {
+		return false, "", "", fmt.Errorf("write pending patch: %w", err)
 	}
 
-	verified, detail, err = VerifyPatch(repo, resolvedBase, resolvedCheckpoint, patchPath, taskDir)
-	return verified, patchPath, detail, err
+	verified, detail, err = VerifyPatch(repo, resolvedBase, resolvedCheckpoint, pendingPath, taskDir)
+	if err != nil || !verified {
+		return false, "", detail, err
+	}
+	patchPath = filepath.Join(taskDir, "candidate.patch")
+	if err := os.Rename(pendingPath, patchPath); err != nil {
+		return false, "", "", fmt.Errorf("publish verified patch: %w", err)
+	}
+	return true, patchPath, detail, nil
 }
 
 // VerifyPatch applies patchPath onto a fresh clean checkout of baseSHA inside <taskDir>/verify-tmp/
@@ -611,11 +633,8 @@ func VerifyPatch(repo, baseSHA, checkpointSHA, patchPath, taskDir string) (verif
 		_ = os.RemoveAll(verifyDir)
 	}()
 
-	if _, err := runGitChecked("", "clone", "--local", "--no-hardlinks", "--", repo, verifyDir); err != nil {
-		return false, "", fmt.Errorf("clone verify-tmp: %w", err)
-	}
-	if _, err := runGitChecked(verifyDir, "checkout", "--detach", resolvedBase); err != nil {
-		return false, "", fmt.Errorf("checkout base in verify-tmp: %w", err)
+	if err := CloneIsolatedRepo(repo, resolvedBase, verifyDir); err != nil {
+		return false, "", fmt.Errorf("prepare verify-tmp: %w", err)
 	}
 
 	if len(patchBytes) > 0 {

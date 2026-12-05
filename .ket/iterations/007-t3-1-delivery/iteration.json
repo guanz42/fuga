@@ -1,0 +1,34 @@
+{
+  "schema_version": 2,
+  "task_slug": "007-t3-1-delivery",
+  "title": "T3.1 忽略项与交付导出",
+  "source_type": "product",
+  "source": "docs/IMPLEMENTATION.md#T3.1",
+  "owner": "guanz42",
+  "status": "closed",
+  "stages": [],
+  "knowledge_base_sha": "bc1f74c7fe8bcde487f060a47014d985206e27b4",
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "workflow-orchestration",
+    "task-state-recovery",
+    "workspace-integrity",
+    "report-validation"
+  ],
+  "related_questions": [
+    "Q-005"
+  ],
+  "closure": {
+    "disposition": "updated",
+    "summary": "已接通 CLI、实现按报告处置和 Tree SHA 校验后交付。Q-005 的生命周期决定已回写工作流规则。",
+    "knowledge_refs": [
+      {
+        "path": "references/workflow-orchestration/rules.md"
+      }
+    ]
+  }
+}

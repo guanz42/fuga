@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "question_id": "Q-005",
+  "document": "Q-005.md",
+  "capability": "workflow-orchestration",
+  "status": "answered",
+  "raised_by": "codex",
+  "raised_on": "2026-12-05",
+  "owner": "guanz42",
+  "impact_repositories": [
+    "main"
+  ],
+  "source_task": "007-t3-1-delivery",
+  "asked_to": "guanz42",
+  "answer": {
+    "summary": "强制导出测试失败的候选后保留原有 task_status，同时保留 quality_status=FAILED 和原始失败证据。",
+    "answered_by": "guanz42",
+    "answered_on": "2026-12-05",
+    "channel": "chat",
+    "recorded_by": "codex",
+    "trace_ref": "chat:2026-12-05-m3-q005-force-export-decision"
+  },
+  "written_back_to": [
+    {
+      "path": "references/workflow-orchestration/rules.md",
+      "anchor": "边界与异常"
+    }
+  ]
+}

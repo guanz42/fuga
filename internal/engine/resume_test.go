@@ -242,6 +242,22 @@ func TestResumeMultiChangeEarliestStageAndManualCodeCheckpoint(t *testing.T) {
 		t.Fatalf("expected test-only rerun with verbose parser and PASSED, got quality=%s test=%+v", stTestOnly.QualityStatus, stTestOnly.Evidence.Test)
 	}
 
+	// Changing only the test evidence rule must also keep review and reconstructed patch evidence.
+	ruleCfg := cfg
+	ruleCfg.TestEvidenceRegex = `--- PASS: TestDiv`
+	ruleRun := newTestEngine(ruleCfg, devA, revA)
+	ruleOnly, err := ruleRun.Resume(context.Background(), "T-MULTICHG-A", "")
+	if err != nil || ruleOnly.AgentCallsUsed != callsBeforeTestEdit || ruleOnly.QualityStatus != state.QualityPassed {
+		t.Fatalf("test-rule-only resume did not preserve other evidence: calls=%d quality=%s err=%v",
+			ruleOnly.AgentCallsUsed, ruleOnly.QualityStatus, err)
+	}
+	if ruleOnly.Evidence.Test.AttemptID == stTestOnly.Evidence.Test.AttemptID ||
+		*ruleOnly.Evidence.Patch != *stTestOnly.Evidence.Patch ||
+		ruleOnly.Evidence.CodeReview.AttemptID != stTestOnly.Evidence.CodeReview.AttemptID {
+		t.Fatal("test-rule change re-ran review or patch reconstruction, or reused stale verification")
+	}
+	engA = ruleRun
+
 	// Scenario C: Manual code edit after completion -> --from test rejected (exit 2); default Resume cuts new checkpoint and runs review+test.
 	prevCheckpoint := stTestOnly.CheckpointSHA
 	prevVersion := stTestOnly.Version

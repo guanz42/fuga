@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "task_slug": "008-t3-2-acceptance",
+  "title": "T3.2 全量 15 条 AC 自动化回归",
+  "source_type": "product",
+  "source": "docs/IMPLEMENTATION.md#T3.2",
+  "owner": "guanz42",
+  "status": "closed",
+  "stages": [],
+  "knowledge_base_sha": "bc1f74c7fe8bcde487f060a47014d985206e27b4",
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "workflow-orchestration",
+    "task-state-recovery",
+    "workspace-integrity",
+    "report-validation",
+    "provider-governance"
+  ],
+  "related_questions": [
+    "Q-005"
+  ],
+  "closure": {
+    "disposition": "no_update_needed",
+    "summary": "AC-01 至 AC-15 已映射到自动化证据并通过全仓竞态回归。Q-005 已由 T3.1 回写。"
+  }
+}

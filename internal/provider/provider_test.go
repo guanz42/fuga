@@ -5,11 +5,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"fuga/internal/config"
 )
+
+func TestReviewAdaptersStartFreshSessions(t *testing.T) {
+	codex := buildCodexExecArgs("read-only", "", "findings.json")
+	claude := buildClaudeArgs("Edit,Write,Bash", "")
+	if !slices.Contains(codex, "--ephemeral") || !slices.Contains(claude, "--no-session-persistence") ||
+		slices.Contains(codex, "resume") || slices.Contains(claude, "--resume") || slices.Contains(claude, "--continue") {
+		t.Fatalf("review must start fresh: codex=%v claude=%v", codex, claude)
+	}
+}
 
 func TestRoleAdmissionAndPermissions(t *testing.T) {
 	// Claude is read-only: assigning to RoleDev must fail before execution.

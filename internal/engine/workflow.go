@@ -1063,68 +1063,79 @@ func (e *Engine) runTestStage(
 }
 
 func (e *Engine) ensurePatchAndFinalize(taskDir string, st *state.TaskState) (state.TaskState, error) {
-	if st.CheckpointSHA == "" || st.CheckpointTree == "" {
-		return *st, newBlockedErr(CodePatchVerifyFailed, "no checkpoint available for patch export", nil)
+	patch := st.Evidence.Patch
+	cacheValid := st.QualityEvidence().PatchVerified && patch.SHA256 != ""
+	if cacheValid {
+		digest, err := state.SHA256File(filepath.Join(taskDir, "candidate.patch"))
+		cacheValid = err == nil && digest == patch.SHA256
 	}
-
-	// Reuse existing verified patch evidence bound to the exact same checkpoint + tree (e.g., after test-only rerun).
-	needPatch := true
-	if st.Evidence.Patch != nil &&
-		st.Evidence.Patch.CheckpointSHA == st.CheckpointSHA &&
-		st.Evidence.Patch.CheckpointTree == st.CheckpointTree &&
-		st.Evidence.Patch.Attempted &&
-		st.Evidence.Patch.Verified {
-		if _, statErr := os.Stat(filepath.Join(taskDir, "candidate.patch")); statErr == nil {
-			needPatch = false
-		}
-	}
-
-	if needPatch {
-		repoDir := filepath.Join(taskDir, "repo")
-		verified, patchPath, detail, err := gitops.ExportAndVerifyPatch(repoDir, st.BaseSHA, st.CheckpointSHA, taskDir)
-		if err != nil {
-			st.Evidence.Patch = &state.PatchEvidence{
-				CheckpointSHA:  st.CheckpointSHA,
-				CheckpointTree: st.CheckpointTree,
-				Attempted:      true,
-				Verified:       false,
-				Detail:         err.Error(),
+	if !cacheValid {
+		if err := rebuildPatch(taskDir, st); err != nil {
+			st.TaskStatus = state.TaskWaitingUser
+			if saveErr := e.commitState(taskDir, st, "patch_verify_failed", "patch", err.Error()); saveErr != nil {
+				return *st, saveErr
 			}
-			st.TaskStatus = state.TaskWaitingUser
-			_ = e.commitState(taskDir, st, "patch_verify_failed", "patch", err.Error())
-			return *st, newBlockedErr(CodePatchVerifyFailed, "patch export/verify error", err)
-		}
-		patchRel, _ := filepath.Rel(taskDir, patchPath)
-		st.Evidence.Patch = &state.PatchEvidence{
-			CheckpointSHA:  st.CheckpointSHA,
-			CheckpointTree: st.CheckpointTree,
-			PatchPath:      patchRel,
-			Attempted:      true,
-			Verified:       verified,
-			Detail:         detail,
-		}
-		if !verified {
-			st.TaskStatus = state.TaskWaitingUser
-			_ = e.commitState(taskDir, st, "patch_verify_failed", "patch", detail)
-			return *st, newBlockedErr(CodePatchVerifyFailed, detail, nil)
+			return *st, err
 		}
 	}
 
 	q := state.ComputeQualityStatus(st.QualityEvidence())
 	st.QualityStatus = q
-	if q == state.QualityPassed || q == state.QualityAcceptedWithRisks {
+	if canDeliver(q) {
+		alreadyDelivered := st.TaskStatus == state.TaskCompleted && cacheValid
 		st.TaskStatus = state.TaskCompleted
-		if err := e.commitState(taskDir, st, "task_completed", "delivery", fmt.Sprintf("task completed with quality_status=%s", q)); err != nil {
+		if _, err := os.Stat(filepath.Join(taskDir, "delivery.md")); alreadyDelivered && err == nil {
+			return *st, nil
+		}
+		if err := writeDelivery(taskDir, *st); err != nil {
 			return *st, err
 		}
-		return *st, nil
+		err := e.commitState(taskDir, st, "task_completed", "delivery", "task completed with quality_status="+q)
+		return *st, err
 	}
 
 	st.TaskStatus = state.TaskWaitingUser
-	if err := e.commitState(taskDir, st, "task_waiting", "delivery", fmt.Sprintf("patch verified but quality_status=%s", q)); err != nil {
-		return *st, err
+	err := e.commitState(taskDir, st, "task_waiting", "delivery", "patch verified but quality_status="+q)
+	return *st, err
+}
+
+func rebuildPatch(taskDir string, st *state.TaskState) error {
+	if st.CheckpointSHA == "" || st.CheckpointTree == "" {
+		return newBlockedErr(CodePatchVerifyFailed, "no checkpoint available for patch export", nil)
 	}
-	return *st, nil
+	repoDir := filepath.Join(taskDir, "repo")
+	patch := &state.PatchEvidence{
+		CheckpointSHA:  st.CheckpointSHA,
+		CheckpointTree: st.CheckpointTree,
+		Attempted:      true,
+	}
+	st.Evidence.Patch = patch
+
+	tree, err := gitops.RevParse(repoDir, st.CheckpointSHA+"^{tree}")
+	if err == nil && tree != st.CheckpointTree {
+		err = fmt.Errorf("checkpoint tree changed: recorded %s, actual %s", st.CheckpointTree, tree)
+	}
+	if err == nil {
+		var patchPath string
+		patch.Verified, patchPath, patch.Detail, err = gitops.ExportAndVerifyPatch(
+			repoDir,
+			st.BaseSHA,
+			st.CheckpointSHA,
+			taskDir,
+		)
+		if patch.Verified {
+			patch.PatchPath = filepath.Base(patchPath)
+			patch.SHA256, err = state.SHA256File(patchPath)
+			patch.Verified = err == nil
+		}
+	}
+	if patch.Verified {
+		return nil
+	}
+	if err != nil {
+		patch.Detail = err.Error()
+	}
+	return newBlockedErr(CodePatchVerifyFailed, patch.Detail, err)
 }
 
 func (e *Engine) isolateAndRestoreRepo(repoDir string, st *state.TaskState, attemptDir, diffFilename string) {

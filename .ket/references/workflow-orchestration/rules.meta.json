@@ -42,6 +42,11 @@
       "type": "question",
       "ref": "Q-003",
       "note": "已确认内置 go test 解析器三档分级规则：-json/-v 精确非零计数，普通 go test ./... 过滤无测试/零匹配后有通过包行记 ExecutedConfirmed=true、ExecutedCount=null"
+    },
+    {
+      "type": "question",
+      "ref": "Q-005",
+      "note": "已确认强制导出测试失败的候选后保留现有 task_status，同时保留 quality_status=FAILED 和原始失败证据"
     }
   ],
   "interacting_capabilities": [

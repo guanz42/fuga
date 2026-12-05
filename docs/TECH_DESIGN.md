@@ -212,7 +212,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | `fuga resume <task-id> [--from <stage>]` | 确认原进程组退出 → 多变更哈希校验最早阶段 → 继续运行 |
 | `fuga ignore <task-id> <F-ID> [--report <attempt-id>] --reason "..."` | 将指定阻塞 Finding 标为 `IGNORED` 并记录原因（不篡改原始证据） |
 | `fuga status <task-id>` | 打印 `task_status`、`quality_status`、修订轮次、最新 Finding 与耗时/费用 |
-| `fuga export <task-id> [--force]` | 刷新 `delivery.md` 与 `candidate.patch`（`--force` 允许导出失败候选，状态保持 `FAILED`） |
+| `fuga export <task-id> [--force]` | 刷新 `delivery.md` 与经过 Tree SHA 校验的 `candidate.patch`（`--force` 可导出失败候选，保留现有 `task_status`、`quality_status=FAILED` 与原始失败证据，退出码为 `1`） |
 
 ## 7. 实施拆解（5–8 人日）
 
