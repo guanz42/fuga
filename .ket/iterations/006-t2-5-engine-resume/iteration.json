@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "task_slug": "006-t2-5-engine-resume",
+  "title": "T2.5 进程检查与安全恢复（internal/engine）",
+  "source_type": "product",
+  "source": "docs/IMPLEMENTATION.md#T2.5",
+  "owner": "guanz42",
+  "status": "closed",
+  "stages": [],
+  "knowledge_base_sha": "07e7b5cfa0647dca9459c46cee58abb4bb5d3d33",
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "task-state-recovery",
+    "workflow-orchestration",
+    "provider-governance",
+    "workspace-integrity"
+  ],
+  "related_questions": [
+    "Q-001"
+  ],
+  "closure": {
+    "disposition": "no_update_needed",
+    "summary": "已完成 T2.5 进程组退出/重启守卫与多变更安全恢复实现及单测（覆盖 AC-09/AC-10），全仓 go vet 与 go test -race 全通过，无新增规则缺口。"
+  }
+}
