@@ -11,7 +11,9 @@ description: 使用 KET 任务上下文、快速 Q-ID 缺口登记、先行假�
 
 ## 启动任务与加载上下文
 
-1. 从明确的用户需求或授权 Issue 启动。运行 `ket doctor` 检查环境与知识就绪度，按需执行 `ket task init <slug> [--capability ID] [--contract ID] [--question Q-NNN] [--repo ID] [--stages design,review]` 创建隔离的任务工作区（单仓自动填充 `repositories`，优先复用知识根目录 `templates/task/` 模板）。
+1. 从明确的用户需求或授权 Issue 启动。运行 `ket doctor` 检查环境与知识就绪度，优先复用同一需求的已有迭代。需要新建时，在实施前执行 `ket task init <slug> [--capability ID] [--contract ID] [--question Q-NNN] [--repo ID] [--stages design,review]` 创建任务工作区（单仓自动填充 `repositories`，优先复用知识根目录 `templates/task/` 模板）。
+   - 迭代统一使用 `NNN-<主题>`，如 `010-iteration-directory-order`。序号从 `001` 到 `999`，表示登记顺序。在配置的任务目录中检查已提交和工作树中的 `iteration.json`，取已用最大序号加一。空仓从 `001` 开始。并行工作树之间先协调编号再创建。
+   - 将完整 slug 传给 `ket task init` 并用于后续命令和引用。已有无编号迭代须同时迁移目录、`task_slug` 和相关引用（如 `source_task`）。
 2. 如后续有新增关联，继续在 `<task_directory>/<slug>/iteration.json`（默认 `.ket/iterations/<slug>/iteration.json`）中维护 `related_capabilities`、`related_contracts`、`related_questions` 与 `knowledge_refs`，并用 `ket task status <slug>` 随时核对实时汇总。
 3. 运行 `ket context --task <slug> --format markdown`，阅读权威的 `recorded` 规则（`written` 与 `oral_recorded`）、已采纳 ADR、已声明数据契约、关联的未决/待回写问题及当前任务本地笔记：
    - 任务草案严格隔离在各自任务目录内，不跨任务互引。
@@ -45,4 +47,4 @@ description: 使用 KET 任务上下文、快速 Q-ID 缺口登记、先行假�
 
 ## 最小示例与交接
 
-以 `billing-v2` 任务为例：在 `related_capabilities` 中加入 `"billing"`，运行 `ket context --task billing-v2 --format markdown`，针对短月续费起算日新建 `Q-001` 并登记 `interim_assumption` 且在 PR 中引用 `Q-001`；收到 `meeting` 渠道确认答复后及时记录并核对代码实现；交接时列出改动文件、测试结果、`Q-ID`/回写状态及剩余待评审项。
+以 `001-billing-v2` 任务为例：在 `related_capabilities` 中加入 `"billing"`，运行 `ket context --task 001-billing-v2 --format markdown`，针对短月续费起算日新建 `Q-001` 并登记 `interim_assumption` 且在 PR 中引用 `Q-001`；收到 `meeting` 渠道确认答复后及时记录并核对代码实现；交接时列出改动文件、测试结果、`Q-ID`/回写状态及剩余待评审项。

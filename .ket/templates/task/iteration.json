@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "task_slug": "example-task",
+  "task_slug": "001-example-task",
   "title": "示例任务",
   "source_type": "unspecified",
   "source": null,
