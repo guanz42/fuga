@@ -147,9 +147,18 @@ func NewAuthPolicy(loopback bool, token string) (*AuthPolicy, error) {
 func (a *AuthPolicy) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		usedCookieAuth := false
-		if !a.Loopback {
+		if !a.Loopback && r.URL.Path != "/login" {
 			ok, viaCookie := a.checkToken(r)
 			if !ok {
+				if shouldRedirectToLogin(r) {
+					nextURL := safeNextPath(r.URL.RequestURI())
+					target := "/login"
+					if nextURL != "/" {
+						target = "/login?next=" + url.QueryEscape(nextURL)
+					}
+					http.Redirect(w, r, target, http.StatusSeeOther)
+					return
+				}
 				w.Header().Set("WWW-Authenticate", `Bearer realm="fuga"`)
 				writeAuthError(w, r, http.StatusUnauthorized, "unauthorized")
 				return
@@ -166,6 +175,37 @@ func (a *AuthPolicy) Wrap(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// shouldRedirectToLogin returns true for interactive browser HTML page navigations (e.g. tapping
+// a Feishu card link on mobile) while keeping API/CLI callers on 401 Unauthorized.
+func shouldRedirectToLogin(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/static/") {
+		return false
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+// safeNextPath ensures post-login redirects only target local paths and cannot open-redirect.
+func safeNextPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "/"
+	}
+	if strings.ContainsAny(p, "\\\r\n") {
+		return "/"
+	}
+	return p
+}
+
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 // checkToken verifies Authorization: Bearer <token> or the same-origin session cookie in constant time.
@@ -234,7 +274,7 @@ func (a *AuthPolicy) hasValidCSRFToken(r *http.Request) bool {
 }
 
 // setCSRFCookie attaches the HttpOnly/SameSite=Strict CSRF cookie on HTML page responses.
-func (a *AuthPolicy) setCSRFCookie(w http.ResponseWriter) {
+func (a *AuthPolicy) setCSRFCookie(w http.ResponseWriter, r *http.Request) {
 	if a == nil || a.CSRFToken == "" {
 		return
 	}
@@ -243,6 +283,36 @@ func (a *AuthPolicy) setCSRFCookie(w http.ResponseWriter) {
 		Value:    a.CSRFToken,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// setSessionCookie stores the verified serve token in an HttpOnly/SameSite=Strict session cookie
+// for mobile/browser access over non-loopback transports (e.g. Tailscale).
+func (a *AuthPolicy) setSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if a == nil || a.Token == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    a.Token,
+		Path:     "/",
+		MaxAge:   7 * 24 * 3600,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (a *AuthPolicy) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 }

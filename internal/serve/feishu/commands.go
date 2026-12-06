@@ -84,16 +84,24 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg InboundMessage) 
 	}
 
 	// Fail-Closed whitelist: empty AllowedOpenIDs disables ALL remote commands (including list/status).
+	// Log sender/chat IDs to local stderr so the owner can easily copy them into ~/.fuga/config.json
+	// on initial setup without leaking them back into the Feishu chat.
+	openID := strings.TrimSpace(msg.OpenID)
+	chatID := strings.TrimSpace(msg.ChatID)
 	if len(h.allowedOpenIDs) == 0 {
+		slog.Info("feishu: inbound message rejected (allowed_open_ids is empty; add open_id to ~/.fuga/config.json to enable)",
+			"open_id", openID, "chat_id", chatID, "event_id", eventID)
 		return h.sendReply(ctx, msg, "远程遥控未启用：请在全局配置设置 remote.feishu.allowed_open_ids")
 	}
-	openID := strings.TrimSpace(msg.OpenID)
 	if _, ok := h.allowedOpenIDs[openID]; !ok {
+		slog.Warn("feishu: inbound message rejected (sender not in allowed_open_ids)",
+			"open_id", openID, "chat_id", chatID, "event_id", eventID)
 		return h.sendReply(ctx, msg, "无权限：当前发送者不在 remote.feishu.allowed_open_ids 白名单内")
 	}
 	if len(h.allowedChatIDs) > 0 {
-		chatID := strings.TrimSpace(msg.ChatID)
 		if _, ok := h.allowedChatIDs[chatID]; !ok {
+			slog.Warn("feishu: inbound message rejected (chat not in allowed_chat_ids)",
+				"open_id", openID, "chat_id", chatID, "event_id", eventID)
 			return h.sendReply(ctx, msg, "无权限：当前会话不在 remote.feishu.allowed_chat_ids 白名单内")
 		}
 	}

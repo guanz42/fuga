@@ -97,6 +97,8 @@ func (s *Server) Watcher() *Watcher { return s.watcher }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleRoot)
+	mux.HandleFunc("/login", s.handleLogin)
+	mux.HandleFunc("/logout", s.handleLogout)
 	mux.HandleFunc("/tasks/", s.handleTaskPage)
 	mux.HandleFunc("/api/tasks", s.handleAPITasks)
 	mux.HandleFunc("/api/tasks/", s.handleAPITaskSubtree)
@@ -106,6 +108,55 @@ func (s *Server) Handler() http.Handler {
 		h = s.auth.Wrap(h)
 	}
 	return s.withAuth(h)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil || s.auth.Loopback {
+		http.Redirect(w, r, safeNextPath(r.URL.Query().Get("next")), http.StatusSeeOther)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		nextPath := safeNextPath(r.URL.Query().Get("next"))
+		if ok, _ := s.auth.checkToken(r); ok {
+			http.Redirect(w, r, nextPath, http.StatusSeeOther)
+			return
+		}
+		s.auth.setCSRFCookie(w, r)
+		s.tmpl.renderLogin(w, http.StatusOK, nextPath, s.auth.CSRFToken, "")
+	case http.MethodPost:
+		if err := r.ParseForm(); err != nil {
+			s.tmpl.renderLogin(w, http.StatusBadRequest, "/", s.auth.CSRFToken, "invalid form submission")
+			return
+		}
+		nextPath := safeNextPath(r.PostFormValue("next"))
+		cand := strings.TrimSpace(r.PostFormValue("token"))
+		if !subtleEqual(cand, s.auth.Token) {
+			s.auth.setCSRFCookie(w, r)
+			s.tmpl.renderLogin(w, http.StatusUnauthorized, nextPath, s.auth.CSRFToken, "Invalid token")
+			return
+		}
+		s.auth.setSessionCookie(w, r)
+		s.auth.setCSRFCookie(w, r)
+		http.Redirect(w, r, nextPath, http.StatusSeeOther)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.auth != nil && !s.auth.Loopback {
+		s.auth.clearSessionCookie(w, r)
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // withAuth applies the authorize gate to every request when one is configured.
@@ -134,8 +185,9 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.auth.setCSRFCookie(w)
-	s.tmpl.renderIndex(w, tasks)
+	s.auth.setCSRFCookie(w, r)
+	csrf, showLogout := s.pageAuthView()
+	s.tmpl.renderIndex(w, tasks, csrf, showLogout)
 }
 
 func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
@@ -158,12 +210,16 @@ func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.auth.setCSRFCookie(w)
-	csrf := ""
-	if s.auth != nil {
-		csrf = s.auth.CSRFToken
+	s.auth.setCSRFCookie(w, r)
+	csrf, showLogout := s.pageAuthView()
+	s.tmpl.renderDetail(w, detail, csrf, s.actions != nil, showLogout)
+}
+
+func (s *Server) pageAuthView() (csrf string, showLogout bool) {
+	if s.auth == nil {
+		return "", false
 	}
-	s.tmpl.renderDetail(w, detail, csrf, s.actions != nil)
+	return s.auth.CSRFToken, !s.auth.Loopback
 }
 
 func (s *Server) handleAPITasks(w http.ResponseWriter, r *http.Request) {

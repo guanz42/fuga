@@ -35,9 +35,19 @@
   </style>
 </head>
 <body>
-  <h1><a href="/">Fuga Console</a></h1>
-  {{if .IsIndex}}
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">
+    <h1 style="margin:0"><a href="/">Fuga Console</a></h1>
+    {{if .ShowLogout}}
+      <form method="post" action="/logout" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <button type="submit">Sign out</button>
+      </form>
+    {{end}}
+  </div>
+  {{if eq .Page "index"}}
     {{template "index" .}}
+  {{else if eq .Page "login"}}
+    {{template "login" .}}
   {{else}}
     {{template "detail" .}}
   {{end}}

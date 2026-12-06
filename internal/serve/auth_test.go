@@ -261,3 +261,161 @@ func TestAuthPolicyNonLoopbackBearerAndCookie(t *testing.T) {
 		t.Fatalf("cookie-authenticated POST without CSRF status = %d, want 403", rec.Code)
 	}
 }
+
+func TestSafeNextPath(t *testing.T) {
+	cases := map[string]string{
+		"":                         "/",
+		"/":                        "/",
+		"/tasks/task-1":            "/tasks/task-1",
+		"/tasks/task-1?tab=events": "/tasks/task-1?tab=events",
+		"https://evil.example.com": "/",
+		"//evil.example.com/phish": "/",
+		"/\\evil.example.com":      "/",
+		"relative/path":            "/",
+		"/ok\r\nSet-Cookie: bad":   "/",
+	}
+	for in, want := range cases {
+		if got := safeNextPath(in); got != want {
+			t.Errorf("safeNextPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNonLoopbackBrowserLoginAndLogoutFlow(t *testing.T) {
+	const secret = "0123456789abcdef-mobile"
+	srv, runsRoot := newTestServer(t)
+	writeTask(t, runsRoot, mkState("task-mob", "2026-12-06T18:00:00Z"))
+	policy, err := NewAuthPolicy(false, secret)
+	if err != nil {
+		t.Fatalf("NewAuthPolicy: %v", err)
+	}
+	srv.SetAuthPolicy(policy)
+	h := srv.Handler()
+
+	// 1. Unauthenticated browser HTML navigation to /tasks/task-mob redirects 303 to /login?next=...
+	req := httptest.NewRequest(http.MethodGet, "/tasks/task-mob", nil)
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("unauthenticated HTML GET status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/login?next=%2Ftasks%2Ftask-mob" {
+		t.Fatalf("redirect Location = %q", loc)
+	}
+
+	// 2. Unauthenticated API call still returns 401 (never redirects).
+	req = httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("Accept", "text/html,application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated API GET status = %d, want 401", rec.Code)
+	}
+
+	// 3. GET /login renders token form and sets CSRF cookie.
+	req = httptest.NewRequest(http.MethodGet, "/login?next=%2Ftasks%2Ftask-mob", nil)
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign in to Fuga Console") {
+		t.Fatalf("GET /login status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	var csrfCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrfCookie = c
+		}
+	}
+	if csrfCookie == nil || !csrfCookie.HttpOnly || !csrfCookie.Secure {
+		t.Fatalf("expected HttpOnly+Secure CSRF cookie on HTTPS /login, got %+v", csrfCookie)
+	}
+
+	// 4. POST /login without CSRF rejected 403.
+	req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("token="+secret+"&next=/tasks/task-mob"))
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://box.tailnet.ts.net")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /login without CSRF status = %d, want 403", rec.Code)
+	}
+
+	// 5. POST /login with wrong token -> 401 and no session cookie.
+	req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("csrf_token="+policy.CSRFToken+"&token=wrong-token-123456&next=/tasks/task-mob"))
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://box.tailnet.ts.net")
+	req.AddCookie(csrfCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /login wrong token status = %d, want 401", rec.Code)
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			t.Fatalf("wrong token must not set session cookie")
+		}
+	}
+
+	// 6. POST /login with valid token and external next -> sets HttpOnly+Secure session cookie and clamps open redirect to "/".
+	req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("csrf_token="+policy.CSRFToken+"&token="+secret+"&next=https://evil.com"))
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://box.tailnet.ts.net")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.AddCookie(csrfCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login valid token status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Fatalf("open redirect was not clamped: Location=%q", loc)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly+Secure+SameSiteStrict session cookie, got %+v", sessCookie)
+	}
+
+	// 7. Using session cookie unlocks /tasks/task-mob (with Sign out button) and /api/tasks.
+	req = httptest.NewRequest(http.MethodGet, "/tasks/task-mob", nil)
+	req.Host = "box.tailnet.ts.net"
+	req.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign out") {
+		t.Fatalf("authenticated detail page status=%d missing Sign out", rec.Code)
+	}
+
+	// 8. POST /logout with CSRF clears session cookie and redirects to /login.
+	req = httptest.NewRequest(http.MethodPost, "/logout", strings.NewReader("csrf_token="+policy.CSRFToken))
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://box.tailnet.ts.net")
+	req.AddCookie(sessCookie)
+	req.AddCookie(csrfCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("POST /logout status=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	cleared := false
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("POST /logout did not expire session cookie")
+	}
+}

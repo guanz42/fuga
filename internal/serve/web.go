@@ -19,17 +19,29 @@ type consoleTemplates struct {
 
 // indexView is the data model rendered by the index page.
 type indexView struct {
-	IsIndex bool
-	Tasks   []TaskSummary
+	Page       string
+	Tasks      []TaskSummary
+	ShowLogout bool
+	CSRFToken  string
 }
 
 // detailView is the data model rendered by the task detail page.
 type detailView struct {
-	IsIndex        bool
+	Page           string
 	Detail         TaskDetail
 	ActiveJob      bool
 	CSRFToken      string
 	ActionsEnabled bool
+	ShowLogout     bool
+}
+
+// loginView is the data model rendered by the non-loopback token login page.
+type loginView struct {
+	Page       string
+	Next       string
+	CSRFToken  string
+	Error      string
+	ShowLogout bool
 }
 
 func newConsoleTemplates() (*consoleTemplates, error) {
@@ -42,16 +54,22 @@ func newConsoleTemplates() (*consoleTemplates, error) {
 			return itoa(int64(*n))
 		},
 	}
-	tpl, err := template.New("layout.html").Funcs(funcs).ParseFS(webFS, "web/layout.html", "web/index.html", "web/detail.html")
+	tpl, err := template.New("layout.html").Funcs(funcs).ParseFS(webFS, "web/layout.html", "web/index.html", "web/detail.html", "web/login.html")
 	if err != nil {
 		return nil, err
 	}
 	return &consoleTemplates{tpl: tpl}, nil
 }
 
-func (c *consoleTemplates) renderIndex(w http.ResponseWriter, tasks []TaskSummary) {
+func (c *consoleTemplates) renderIndex(w http.ResponseWriter, tasks []TaskSummary, csrfToken string, showLogout bool) {
 	var buf bytes.Buffer
-	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", indexView{IsIndex: true, Tasks: tasks}); err != nil {
+	view := indexView{
+		Page:       "index",
+		Tasks:      tasks,
+		CSRFToken:  csrfToken,
+		ShowLogout: showLogout,
+	}
+	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
 		http.Error(w, "render error", http.StatusInternalServerError)
 		return
 	}
@@ -59,20 +77,39 @@ func (c *consoleTemplates) renderIndex(w http.ResponseWriter, tasks []TaskSummar
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail, csrfToken string, actionsEnabled bool) {
+func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail, csrfToken string, actionsEnabled, showLogout bool) {
 	var buf bytes.Buffer
 	view := detailView{
-		IsIndex:        false,
+		Page:           "detail",
 		Detail:         detail,
 		ActiveJob:      detail.ActiveJob,
 		CSRFToken:      csrfToken,
 		ActionsEnabled: actionsEnabled,
+		ShowLogout:     showLogout,
 	}
 	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
 		http.Error(w, "render error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (c *consoleTemplates) renderLogin(w http.ResponseWriter, status int, nextPath, csrfToken, errMsg string) {
+	var buf bytes.Buffer
+	view := loginView{
+		Page:      "login",
+		Next:      nextPath,
+		CSRFToken: csrfToken,
+		Error:     errMsg,
+	}
+	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	_, _ = w.Write(buf.Bytes())
 }
 

@@ -57,7 +57,7 @@ fuga serve --listen 127.0.0.1:7788 --runs-root ~/.fuga/runs --token-file ~/.fuga
 fuga serve --no-feishu
 ```
 
-> 飞书凭据（AppID / AppSecret / 通知群 / 白名单）仅从全局 `~/.fuga/config.json` 或 `FUGA_FEISHU_*` 环境变量注入，项目级 `.fuga.json` 严禁覆盖远程配置；非回环监听缺失或不安全 Token 时以退出码 `2` 拒绝启动。详见 [docs/PRD_v0.2.md](docs/PRD_v0.2.md)、[docs/TECH_DESIGN_v0.2.md](docs/TECH_DESIGN_v0.2.md)，macOS 常驻托管见 [docs/LAUNCHD_EXAMPLE.md](docs/LAUNCHD_EXAMPLE.md)。
+> 飞书凭据（AppID / AppSecret / 通知群 / 白名单）仅从全局 `~/.fuga/config.json` 或 `FUGA_FEISHU_*` 环境变量注入，项目级 `.fuga.json` 严禁覆盖远程配置；非回环监听缺失或不安全 Token 时以退出码 `2` 拒绝启动，手机/浏览器访问非回环控制台会自动跳转 `/login` 通过 Token 换取 `HttpOnly; SameSite=Strict` 会话 Cookie。首次配白名单时，飞书未命中白名单的消息会在 `fuga serve` 本地终端打印 `open_id` 与 `chat_id` 便于填入配置。详见 [docs/PRD_v0.2.md](docs/PRD_v0.2.md)、[docs/TECH_DESIGN_v0.2.md](docs/TECH_DESIGN_v0.2.md)，macOS 常驻托管见 [docs/LAUNCHD_EXAMPLE.md](docs/LAUNCHD_EXAMPLE.md)。
 
 ## 目录结构
 

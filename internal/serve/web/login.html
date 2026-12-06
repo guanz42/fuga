@@ -1,0 +1,15 @@
+{{define "login"}}
+<div class="card" style="max-width:26rem">
+  <h3 style="margin-top:0">Sign in to Fuga Console</h3>
+  <p class="muted">Enter the serve token from <code>~/.fuga/serve.token</code> or <code>FUGA_SERVE_TOKEN</code>.</p>
+  {{if .Error}}<p class="corrupt">{{.Error}}</p>{{end}}
+  <form method="post" action="/login">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="next" value="{{.Next}}">
+    <div style="margin-bottom:.75rem">
+      <input type="password" name="token" placeholder="Serve token" autocomplete="current-password" required autofocus style="width:100%;box-sizing:border-box;padding:.45rem .6rem">
+    </div>
+    <button type="submit">Sign in</button>
+  </form>
+</div>
+{{end}}
