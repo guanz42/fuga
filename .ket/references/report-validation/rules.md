@@ -23,7 +23,7 @@
 ## 边界与异常
 
 - **结构与枚举：** 必填字段缺失、严重度或状态枚举非法、`REJECTED`/`IGNORED` 缺少原因均为确定性校验失败，报告不可入账；`reviewer_model` 须与 Prompt 注入的冻结归一化 `ActualModel` 精确匹配。
-- **位置核对：** 代码评审的 `location` 必须指向当前候选中的真实文件，行号不得越界；设计评审不得引用代码文件位置。
+- **位置核对：** 代码评审的 `location.file` 须为相对仓库根的真实常规文件，拒绝绝对路径、`..` 越界、`.git` 引用与符号链接逃逸，`location.line` 须为 `>= 1` 且不超出文件实际行数；设计评审的 `location.file` 只能指向本次任务的 `design.md`（含 `v<N>/design.md`），且至少给出 `section`、`paragraph`、`line` 之一。`location.paragraph` 接受非空字符串或正整数（正整数归一化为十进制字符串），使归档报告可被 `report`/`engine` 的普通 `json.Unmarshal` 读取（见 `internal/validator` 的 `Location.UnmarshalJSON` 与 `ErrInvalidLocationParagraph`）。
 - **处置键：** 处置键为（评审阶段、`design_hash` 或 `checkpoint_sha`、`attempt_id`、Finding ID）。同轮重试另存 `v<N>/attempts/<attempt_id>/`，保留旧报告。
 - **不可自关：** 开发 Agent 不得自行把 Finding 标为 `FIXED`；只有独立复审或验证证据能确认修复，重复相同人工决定幂等。
 

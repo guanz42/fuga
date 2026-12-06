@@ -20,7 +20,7 @@ import (
 	"fuga/internal/state"
 )
 
-const version = "0.1.0-dev"
+const version = "0.2.0"
 
 const (
 	exitOK        = 0

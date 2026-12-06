@@ -32,6 +32,11 @@
       "type": "doc",
       "ref": "AGENTS.md",
       "note": "双向防篡改、补丁重建与状态证据诚实底线"
+    },
+    {
+      "type": "code",
+      "ref": "internal/validator/validator.go",
+      "note": "ValidateReviewReportBytes 的位置/行号校验，以及 Location.UnmarshalJSON 对 paragraph 字符串或正整数的归一化与 ErrInvalidLocationParagraph"
     }
   ],
   "interacting_capabilities": [
@@ -44,7 +49,7 @@
   "verified_against": [
     {
       "repository_id": "main",
-      "verified_on": "2026-12-05"
+      "verified_on": "2026-12-06"
     }
   ],
   "coverage_check": true,
