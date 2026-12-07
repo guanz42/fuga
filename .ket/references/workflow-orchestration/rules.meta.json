@@ -72,6 +72,21 @@
       "type": "question",
       "ref": "Q-008",
       "note": "已确认进程内异步 resume + 优雅停机、本机防 CSRF、--token-file/FUGA_SERVE_TOKEN 鉴权、飞书白名单 Fail-Closed + event_id 去重及禁止 .fuga.json 覆盖凭据"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/PRD_v0.3.md",
+      "note": "v0.3 飞书交互卡片按钮遥控正式需求基线（C-FR-01..05、C-AC-01..06）"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/TECH_DESIGN_v0.3.md",
+      "note": "v0.3 飞书卡片交互载荷、3s 超时兜底与 SDK v3.14.0 升级技术方案"
+    },
+    {
+      "type": "question",
+      "ref": "Q-009",
+      "note": "已确认卡片按钮范围（Resume + Export/--force 二次弹窗，Ignore 留文本/控制台）、旧卡片 transition_seq 过期拒绝、SDK 升级 v3.14.0 及 Toast+原卡片回刷/异步导出策略"
     }
   ],
   "interacting_capabilities": [
