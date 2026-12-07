@@ -17,6 +17,8 @@ v0.1 首版按角色接入 Codex 和 Claude Code；其他 Coding Agent 可通过
 - v0.1 实施指南（M1–M3 共 12 个开发任务）：[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)
 - v0.2 需求基线（Fuga Remote 远程控制与通知形态）：[docs/PRD_v0.2.md](docs/PRD_v0.2.md)
 - v0.2 技术方案（`fuga serve` + 飞书长连接架构）：[docs/TECH_DESIGN_v0.2.md](docs/TECH_DESIGN_v0.2.md)
+- v0.3 需求基线（飞书交互卡片按钮遥控）：[docs/PRD_v0.3.md](docs/PRD_v0.3.md)
+- v0.3 技术方案（卡片交互回调与 3s 异步兜底）：[docs/TECH_DESIGN_v0.3.md](docs/TECH_DESIGN_v0.3.md)
 - v0.2 macOS `launchd` 前台托管示例：[docs/LAUNCHD_EXAMPLE.md](docs/LAUNCHD_EXAMPLE.md)
 - 验证方案与底线参考（SA-01～07）：[docs/MVP0_PLAN.md](docs/MVP0_PLAN.md)
 - G0 实测环境与边界归档：[docs/G0_PREFLIGHT_RECORD.md](docs/G0_PREFLIGHT_RECORD.md)
