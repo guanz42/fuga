@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -16,12 +17,17 @@ import (
 	"fuga/internal/serve"
 )
 
+const (
+	receiveIDTypeOpenID = "open_id"
+	receiveIDTypeChatID = "chat_id"
+)
+
 // CardNotifier delivers Fuga transition notifications to a Feishu chat as interactive message
 // cards. It implements serve.Notifier.
 type CardNotifier struct {
 	client      *lark.Client
 	receiveID   string // notify_chat_id (group) or open_id
-	receiveType string // larkim.ReceiveIdTypeChatId / ReceiveIdTypeOpenId
+	receiveType string // receiveIDTypeChatID / receiveIDTypeOpenID
 }
 
 // NewCardNotifier builds a CardNotifier from app credentials and a target chat id. The target is
@@ -36,9 +42,9 @@ func NewCardNotifier(appID, appSecret, notifyChatID string) (*CardNotifier, erro
 	if notifyChatID == "" {
 		return nil, fmt.Errorf("feishu: notify_chat_id is required")
 	}
-	receiveType := larkim.ReceiveIdTypeOpenId
+	receiveType := receiveIDTypeOpenID
 	if strings.HasPrefix(notifyChatID, "oc_") {
-		receiveType = larkim.ReceiveIdTypeChatId
+		receiveType = receiveIDTypeChatID
 	}
 	return &CardNotifier{
 		client:      lark.NewClient(appID, appSecret, lark.WithReqTimeout(sdkReqTimeout)),
@@ -74,9 +80,30 @@ func (c *CardNotifier) Notify(ctx context.Context, n serve.Notification) error {
 	return nil
 }
 
-// BuildCardContent returns the JSON-encoded interactive card content for a notification. Exported
-// for unit testing without network access.
+// BuildCardContent returns the JSON-encoded interactive card content (with state-aware action
+// buttons per TECH_DESIGN_v0.3.md §2.2). Exported for unit testing without network access.
 func BuildCardContent(n serve.Notification) (string, error) {
+	return marshalCard(BuildCardObject(n, ""))
+}
+
+// BuildResolvedCardContent returns a JSON-encoded card with action buttons removed and an outcome
+// or expiration note appended (used when updating cards after button execution or expiration).
+func BuildResolvedCardContent(n serve.Notification, actionNote string) (string, error) {
+	return marshalCard(BuildCardObject(n, actionNote))
+}
+
+func marshalCard(card map[string]any) (string, error) {
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return "", fmt.Errorf("feishu: marshal card: %w", err)
+	}
+	return string(raw), nil
+}
+
+// BuildCardObject builds the Card JSON 1.0 object map. When actionNote is empty, state-aware
+// interactive action buttons (Resume / Export / Export --force with confirm modal) are attached;
+// when actionNote is non-empty, action buttons are omitted and a status note is rendered instead.
+func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 	var b strings.Builder
 	title := fmt.Sprintf("%s · %s", n.TaskID, firstNonEmpty(n.TaskStatus, "UPDATE"))
 	b.WriteString("**" + escapeMarkdown(title) + "**\n")
@@ -107,16 +134,94 @@ func BuildCardContent(n serve.Notification) (string, error) {
 		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": b.String()}},
 	}
 
-	card := map[string]any{
+	if note := strings.TrimSpace(actionNote); note != "" {
+		elements = append(elements, map[string]any{
+			"tag": "note",
+			"elements": []map[string]any{
+				{"tag": "plain_text", "content": note},
+			},
+		})
+	} else {
+		if actions := buildCardActions(n); len(actions) > 0 {
+			elements = append(elements, map[string]any{
+				"tag":     "action",
+				"actions": actions,
+			})
+		}
+		if len(n.Blocking) > 0 {
+			elements = append(elements, map[string]any{
+				"tag": "note",
+				"elements": []map[string]any{
+					{"tag": "plain_text", "content": "如需忽略阻塞项，请回复：ignore " + n.TaskID + " <finding-id> --reason \"原因\" --report <attempt-id>"},
+				},
+			})
+		}
+	}
+
+	return map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true},
 		"header":   map[string]any{"template": headerColor(n), "title": map[string]any{"tag": "plain_text", "content": title}},
 		"elements": elements,
 	}
-	raw, err := json.Marshal(card)
-	if err != nil {
-		return "", fmt.Errorf("feishu: marshal card: %w", err)
+}
+
+// buildCardActions builds interactive buttons matching TECH_DESIGN_v0.3.md §2.2 and Q-009.
+func buildCardActions(n serve.Notification) []map[string]any {
+	if n.TaskID == "" || n.TaskStatus == "RUNNING" {
+		return nil
 	}
-	return string(raw), nil
+	seqStr := strconv.FormatInt(n.TransitionSeq, 10)
+	var actions []map[string]any
+
+	if n.TaskStatus == "WAITING_USER" || n.TaskStatus == "FAILED" {
+		actions = append(actions, map[string]any{
+			"tag":  "button",
+			"type": "primary",
+			"text": map[string]any{"tag": "plain_text", "content": "恢复任务 (Resume)"},
+			"value": map[string]string{
+				"fuga_action":    "resume",
+				"task_id":        n.TaskID,
+				"transition_seq": seqStr,
+				"force":          "false",
+			},
+		})
+	}
+
+	if n.CandidateAvailable {
+		cleanPass := n.TaskStatus == "COMPLETED" &&
+			(n.QualityStatus == "PASSED" || n.QualityStatus == "ACCEPTED_WITH_RISKS")
+		if cleanPass {
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "导出补丁 (Export)"},
+				"value": map[string]string{
+					"fuga_action":    "export",
+					"task_id":        n.TaskID,
+					"transition_seq": seqStr,
+					"force":          "false",
+				},
+			})
+		} else {
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"type": "danger",
+				"text": map[string]any{"tag": "plain_text", "content": "强制导出 (--force)"},
+				"value": map[string]string{
+					"fuga_action":    "export",
+					"task_id":        n.TaskID,
+					"transition_seq": seqStr,
+					"force":          "true",
+				},
+				"confirm": map[string]any{
+					"title": map[string]any{"tag": "plain_text", "content": "确认强制导出未通过候选？"},
+					"text":  map[string]any{"tag": "plain_text", "content": "当前候选尚未通过全部质量门禁。强制导出将重建并校验 candidate.patch，按 Q-005 保留原任务状态与质量失败记录。"},
+				},
+			})
+		}
+	}
+
+	return actions
 }
 
 // headerColor picks a card header color reflecting task status severity.

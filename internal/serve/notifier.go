@@ -23,17 +23,18 @@ type BlockingItem struct {
 }
 
 // Notification is the structured payload handed to a Notifier when a task undergoes a real
-// state transition worth telling a human about (TECH_DESIGN_v0.2.md §6.1).
+// state transition worth telling a human about (TECH_DESIGN_v0.2.md §6.1 / v0.3 §2.1).
 type Notification struct {
-	TaskID        string
-	TransitionSeq int64
-	Stage         string
-	Event         string
-	TaskStatus    string
-	QualityStatus string
-	Summary       string
-	Blocking      []BlockingItem
-	ConsoleURL    string
+	TaskID             string
+	TransitionSeq      int64
+	Stage              string
+	Event              string
+	TaskStatus         string
+	QualityStatus      string
+	Summary            string
+	Blocking           []BlockingItem
+	ConsoleURL         string
+	CandidateAvailable bool
 }
 
 // Notifier is a pluggable outbound notification sink (Feishu in production, FakeNotifier in tests).
@@ -76,16 +77,18 @@ func (w *Watcher) notificationForEvent(taskDir string, ev state.Event, prev Task
 	if !isNotifiableTransition(ev, prev) {
 		return Notification{}, false
 	}
+	candidateAvailable, blocking := loadTaskNotificationFacts(taskDir)
 	n := Notification{
-		TaskID:        ev.TaskID,
-		TransitionSeq: ev.TransitionSeq,
-		Stage:         ev.Stage,
-		Event:         ev.Event,
-		TaskStatus:    ev.TaskStatus,
-		QualityStatus: ev.QualityStatus,
-		Summary:       ev.Summary,
-		Blocking:      collectBlocking(taskDir),
-		ConsoleURL:    w.consoleURL(ev.TaskID),
+		TaskID:             ev.TaskID,
+		TransitionSeq:      ev.TransitionSeq,
+		Stage:              ev.Stage,
+		Event:              ev.Event,
+		TaskStatus:         ev.TaskStatus,
+		QualityStatus:      ev.QualityStatus,
+		Summary:            ev.Summary,
+		Blocking:           blocking,
+		ConsoleURL:         w.consoleURL(ev.TaskID),
+		CandidateAvailable: candidateAvailable,
 	}
 	return n, true
 }
@@ -107,13 +110,14 @@ func isNotifiableTransition(ev state.Event, prev TaskCursor) bool {
 	return false
 }
 
-// collectBlocking gathers the current OPEN blocking findings (with attempt_id) for a task by
-// re-reading its active review reports. Best-effort: read errors are ignored.
-func collectBlocking(taskDir string) []BlockingItem {
+// loadTaskNotificationFacts reads state.json once to gather CandidateAvailable and currently OPEN
+// blocking findings (with attempt_id) for outbound notifications. Best-effort: read errors yield zero values.
+func loadTaskNotificationFacts(taskDir string) (bool, []BlockingItem) {
 	st, err := state.Load(taskDir)
 	if err != nil {
-		return nil
+		return false, nil
 	}
+	candidateAvailable := st.CandidateAvailable && st.CheckpointSHA != ""
 	var items []BlockingItem
 	for _, rev := range report.CurrentReviews(st) {
 		raw, rerr := rev.Read(taskDir)
@@ -135,7 +139,7 @@ func collectBlocking(taskDir string) []BlockingItem {
 			items = append(items, item)
 		}
 	}
-	return items
+	return candidateAvailable, items
 }
 
 // consoleURL returns the deep link for a task. It requires a configured console base URL: external

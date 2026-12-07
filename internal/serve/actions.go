@@ -46,18 +46,64 @@ type activeJob struct {
 	done   chan struct{}
 }
 
-// JobManager tracks in-process asynchronous resume goroutines and supports graceful shutdown
-// waiting for child process groups to exit cleanly (R-AC-05 / TECH_DESIGN_v0.2.md §5.2).
+// AsyncTracker runs short background tasks (such as slow card-triggered exports) under the
+// server's graceful-shutdown WaitGroup so SIGTERM waits for them to finish cleanly.
+type AsyncTracker interface {
+	Go(fn func(ctx context.Context)) bool
+}
+
+// JobManager tracks in-process asynchronous resume goroutines (and short background remote
+// operations) and supports graceful shutdown waiting for child process groups to exit cleanly
+// (R-AC-05 / TECH_DESIGN_v0.2.md §5.2).
 type JobManager struct {
 	mu           sync.Mutex
 	active       map[string]*activeJob
+	bgCancels    map[uint64]context.CancelFunc
+	nextBGID     uint64
 	shuttingDown bool
 	wg           sync.WaitGroup
 }
 
 // NewJobManager constructs an empty JobManager.
 func NewJobManager() *JobManager {
-	return &JobManager{active: make(map[string]*activeJob)}
+	return &JobManager{
+		active:    make(map[string]*activeJob),
+		bgCancels: make(map[uint64]context.CancelFunc),
+	}
+}
+
+// Go runs fn in a tracked goroutine that receives a context cancelled on shutdown and is awaited
+// by CancelAllAndWait. Returns false if shutdown has already started.
+func (jm *JobManager) Go(fn func(ctx context.Context)) bool {
+	if jm == nil || fn == nil {
+		return false
+	}
+	jm.mu.Lock()
+	if jm.shuttingDown {
+		jm.mu.Unlock()
+		return false
+	}
+	jm.nextBGID++
+	id := jm.nextBGID
+	ctx, cancel := context.WithCancel(context.Background())
+	if jm.bgCancels == nil {
+		jm.bgCancels = make(map[uint64]context.CancelFunc)
+	}
+	jm.bgCancels[id] = cancel
+	jm.wg.Add(1)
+	jm.mu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			jm.mu.Lock()
+			delete(jm.bgCancels, id)
+			jm.mu.Unlock()
+			jm.wg.Done()
+		}()
+		fn(ctx)
+	}()
+	return true
 }
 
 // IsActive reports whether taskID currently has a running in-process resume job.
@@ -81,6 +127,9 @@ func (jm *JobManager) CancelAllAndWait(timeout time.Duration) error {
 	jm.shuttingDown = true
 	for _, job := range jm.active {
 		job.cancel()
+	}
+	for _, cancel := range jm.bgCancels {
+		cancel()
 	}
 	jm.mu.Unlock()
 

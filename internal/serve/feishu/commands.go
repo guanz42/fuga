@@ -9,6 +9,7 @@ import (
 
 	"github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"fuga/internal/serve"
@@ -410,10 +411,11 @@ func splitShellTokens(s string) ([]string, error) {
 	return tokens, nil
 }
 
-// BuildEventDispatcher builds a Feishu SDK EventDispatcher wired to h for im.message.receive_v1.
-func BuildEventDispatcher(h *CommandHandler) *dispatcher.EventDispatcher {
-	return dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(func(ctx context.Context, ev *larkim.P2MessageReceiveV1) error {
-		if ev == nil || ev.Event == nil || ev.Event.Message == nil {
+// BuildEventDispatcher builds a Feishu SDK EventDispatcher wired to h for im.message.receive_v1
+// and optionally to cardHandler for card.action.trigger interactive card button callbacks.
+func BuildEventDispatcher(h *CommandHandler, cardHandlers ...*CardActionHandler) *dispatcher.EventDispatcher {
+	disp := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(func(ctx context.Context, ev *larkim.P2MessageReceiveV1) error {
+		if h == nil || ev == nil || ev.Event == nil || ev.Event.Message == nil {
 			return nil
 		}
 		msg := ev.Event.Message
@@ -447,6 +449,51 @@ func BuildEventDispatcher(h *CommandHandler) *dispatcher.EventDispatcher {
 		}
 		return nil
 	})
+	if len(cardHandlers) > 0 && cardHandlers[0] != nil {
+		ch := cardHandlers[0]
+		disp.OnP2CardActionTrigger(func(ctx context.Context, ev *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+			return handleSDKCardAction(ctx, ch, ev), nil
+		})
+	}
+	return disp
+}
+
+func handleSDKCardAction(ctx context.Context, ch *CardActionHandler, ev *callback.CardActionTriggerEvent) *callback.CardActionTriggerResponse {
+	in := InboundCardAction{Value: map[string]string{}}
+	if ev != nil {
+		if ev.EventV2Base != nil && ev.EventV2Base.Header != nil {
+			in.EventID = ev.EventV2Base.Header.EventID
+		}
+		if ev.Event != nil {
+			if ev.Event.Operator != nil {
+				in.OperatorOpenID = ev.Event.Operator.OpenID
+			}
+			if ev.Event.Context != nil {
+				in.OpenMessageID = ev.Event.Context.OpenMessageID
+				in.OpenChatID = ev.Event.Context.OpenChatID
+			}
+			if ev.Event.Action != nil {
+				for k, v := range ev.Event.Action.Value {
+					in.Value[k] = fmt.Sprint(v)
+				}
+			}
+		}
+	}
+	res := ch.HandleCardAction(ctx, in)
+	resp := &callback.CardActionTriggerResponse{}
+	if res.Toast != nil {
+		resp.Toast = &callback.Toast{
+			Type:    res.Toast.Type,
+			Content: res.Toast.Content,
+		}
+	}
+	if res.UpdatedCard != nil {
+		resp.Card = &callback.Card{
+			Type: "raw",
+			Data: res.UpdatedCard,
+		}
+	}
+	return resp
 }
 
 // NewSDKReplyFunc returns a ReplyFunc that sends plain text replies using the Feishu IM Reply API.

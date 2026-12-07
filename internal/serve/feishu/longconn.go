@@ -63,24 +63,13 @@ func (c *LongConn) InstallHandler(handler *dispatcher.EventDispatcher) error {
 }
 
 // Start runs the long connection until ctx is cancelled. Returns an error if the handler was not
-// installed or the connection fails to start.
-//
-// NOTE: oapi-sdk-go/v3@v3.3.0's ws.Client.Start ends in an unconditional `select {}` and does not
-// honour ctx cancellation, and that version exposes no Stop/Close method. We therefore run Start in a
-// goroutine and return promptly on ctx.Done() so fuga serve can shut down gracefully (R-AC-05). The
-// underlying connection goroutine exits when the process does.
+// installed or the connection fails to start. oapi-sdk-go/v3@v3.14.0 natively honours callerCtx
+// cancellation and tears down the coordinator cleanly on shutdown (R-AC-05).
 func (c *LongConn) Start(ctx context.Context) error {
 	if c.client == nil {
 		return fmt.Errorf("feishu: long connection handler not installed")
 	}
-	errCh := make(chan error, 1)
-	go func() { errCh <- c.client.Start(ctx) }()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-errCh:
-		return err
-	}
+	return c.client.Start(ctx)
 }
 
 // NewSDKClient returns a plain lark.Client for REST calls (e.g. command replies) sharing the same

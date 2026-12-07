@@ -133,16 +133,29 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		srv.Watcher().SetConsoleBaseURL(baseURL)
 	}
 	if longConn != nil {
+		sdkClient := longConn.NewSDKClient()
+		cmdCfg := feishu.CommandConfig{
+			AllowedOpenIDs: cfg.Remote.Feishu.AllowedOpenIDs,
+			AllowedChatIDs: cfg.Remote.Feishu.AllowedChatIDs,
+		}
 		cmdHandler := feishu.NewCommandHandler(
-			feishu.CommandConfig{
-				AllowedOpenIDs: cfg.Remote.Feishu.AllowedOpenIDs,
-				AllowedChatIDs: cfg.Remote.Feishu.AllowedChatIDs,
-			},
+			cmdCfg,
 			srv.Watcher(),
 			actions,
-			feishu.NewSDKReplyFunc(longConn.NewSDKClient()),
+			feishu.NewSDKReplyFunc(sdkClient),
 		)
-		if err := longConn.InstallHandler(feishu.BuildEventDispatcher(cmdHandler)); err != nil {
+		cardHandler := feishu.NewCardActionHandler(
+			cmdCfg,
+			srv.Watcher(),
+			actions,
+			feishu.CardActionOptions{
+				ConsoleBaseURL: cfg.Remote.Feishu.ConsoleBaseURL,
+				Tracker:        actions.Jobs(),
+				PatchCard:      feishu.NewSDKPatchCardFunc(sdkClient),
+				SendText:       feishu.NewSDKSendTextFunc(sdkClient),
+			},
+		)
+		if err := longConn.InstallHandler(feishu.BuildEventDispatcher(cmdHandler, cardHandler)); err != nil {
 			return cliError(stderr, "serve", err, exitFailed)
 		}
 	}

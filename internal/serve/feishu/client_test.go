@@ -12,7 +12,6 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
-	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"fuga/internal/serve"
 )
@@ -171,7 +170,7 @@ func TestCardNotifierNotifyOffline(t *testing.T) {
 		cn := &CardNotifier{
 			client:      lark.NewClient("app", "secret", lark.WithHttpClient(&fakeHTTPClient{code: 0, msg: "ok"})),
 			receiveID:   "oc_chat",
-			receiveType: larkim.ReceiveIdTypeChatId,
+			receiveType: receiveIDTypeChatID,
 		}
 		if err := cn.Notify(context.Background(), serve.Notification{TaskID: "t1", Event: "stage_blocked", TransitionSeq: 2, TaskStatus: "WAITING_USER"}); err != nil {
 			t.Fatalf("Notify success path returned error: %v", err)
@@ -182,7 +181,7 @@ func TestCardNotifierNotifyOffline(t *testing.T) {
 		cn := &CardNotifier{
 			client:      lark.NewClient("app", "secret", lark.WithHttpClient(&fakeHTTPClient{code: 99991663, msg: "invalid receive_id"})),
 			receiveID:   "oc_bad",
-			receiveType: larkim.ReceiveIdTypeChatId,
+			receiveType: receiveIDTypeChatID,
 		}
 		err := cn.Notify(context.Background(), serve.Notification{TaskID: "t1", Event: "x", TransitionSeq: 1})
 		if err == nil {
@@ -231,4 +230,92 @@ func TestInstallHandlerRejectsNil(t *testing.T) {
 	if err := lc.Start(context.Background()); err == nil {
 		t.Errorf("expected Start to error after rejected nil handler")
 	}
+}
+
+func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
+	extractActions := func(t *testing.T, content string) []map[string]any {
+		t.Helper()
+		var card map[string]any
+		if err := json.Unmarshal([]byte(content), &card); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		var out []map[string]any
+		for _, rawEl := range card["elements"].([]any) {
+			el := rawEl.(map[string]any)
+			if el["tag"] == "action" {
+				for _, a := range el["actions"].([]any) {
+					out = append(out, a.(map[string]any))
+				}
+			}
+		}
+		return out
+	}
+
+	t.Run("WAITING_USER with candidate shows Resume + force Export with confirm", func(t *testing.T) {
+		c, err := BuildCardContent(serve.Notification{
+			TaskID: "t-1", TransitionSeq: 7, TaskStatus: "WAITING_USER", QualityStatus: "FAILED", CandidateAvailable: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildCardContent: %v", err)
+		}
+		acts := extractActions(t, c)
+		if len(acts) != 2 {
+			t.Fatalf("expected 2 buttons, got %d: %+v", len(acts), acts)
+		}
+		v0 := acts[0]["value"].(map[string]any)
+		if v0["fuga_action"] != "resume" || v0["task_id"] != "t-1" || v0["transition_seq"] != "7" {
+			t.Errorf("unexpected resume value: %+v", v0)
+		}
+		v1 := acts[1]["value"].(map[string]any)
+		if v1["fuga_action"] != "export" || v1["force"] != "true" {
+			t.Errorf("unexpected force export value: %+v", v1)
+		}
+		if acts[1]["confirm"] == nil {
+			t.Errorf("force export button must include native confirm dialog")
+		}
+	})
+
+	t.Run("COMPLETED PASSED with candidate shows non-force Export only", func(t *testing.T) {
+		c, err := BuildCardContent(serve.Notification{
+			TaskID: "t-2", TransitionSeq: 9, TaskStatus: "COMPLETED", QualityStatus: "PASSED", CandidateAvailable: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildCardContent: %v", err)
+		}
+		acts := extractActions(t, c)
+		if len(acts) != 1 {
+			t.Fatalf("expected 1 button, got %d", len(acts))
+		}
+		v0 := acts[0]["value"].(map[string]any)
+		if v0["fuga_action"] != "export" || v0["force"] != "false" || acts[0]["confirm"] != nil {
+			t.Errorf("unexpected normal export button: %+v", acts[0])
+		}
+	})
+
+	t.Run("RUNNING shows no write action buttons", func(t *testing.T) {
+		c, err := BuildCardContent(serve.Notification{
+			TaskID: "t-3", TransitionSeq: 3, TaskStatus: "RUNNING", CandidateAvailable: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildCardContent: %v", err)
+		}
+		if acts := extractActions(t, c); len(acts) != 0 {
+			t.Fatalf("RUNNING card must not render write buttons, got %+v", acts)
+		}
+	})
+
+	t.Run("resolved card removes action buttons and adds note", func(t *testing.T) {
+		c, err := BuildResolvedCardContent(serve.Notification{
+			TaskID: "t-4", TransitionSeq: 5, TaskStatus: "WAITING_USER", CandidateAvailable: true,
+		}, "卡片已过期")
+		if err != nil {
+			t.Fatalf("BuildResolvedCardContent: %v", err)
+		}
+		if acts := extractActions(t, c); len(acts) != 0 {
+			t.Fatalf("resolved card must not include action buttons, got %+v", acts)
+		}
+		if !strings.Contains(c, "卡片已过期") {
+			t.Errorf("resolved card missing note: %s", c)
+		}
+	})
 }
