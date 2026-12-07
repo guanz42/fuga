@@ -9,6 +9,5 @@
 
 ## 代码与规格锚点
 
-- `docs/TECH_DESIGN.md`：第 4 节工作区隔离、快照与补丁验证
-- `docs/IMPLEMENTATION.md`：`internal/config`、`internal/gitops` 接口契约
-- `internal/config/**`、`internal/gitops/**`
+- `docs/TECH_DESIGN.md`：第 2.2、4、9 节配置隔离、工作区隔离、快照与补丁验证
+- `internal/config/**`、`internal/gitops/**`、`internal/serve/**`

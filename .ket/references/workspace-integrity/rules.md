@@ -22,7 +22,7 @@
 - **路径判定先于写入：** 路径红线在初始化阶段完成，比较真实路径而非字符串前缀；符号链接逃逸按不安全处理。
 - **checkpoint 冻结：** Dev/Fix 完成后 `git add -A` 并创建本地 checkpoint commit，记录 `checkpoint_sha` 与 `checkpoint_tree`；评审、测试与交付必须引用同一快照。
 - **补丁完整重建：** 在 `verify-tmp/` 检出干净基线，执行 `git apply --index candidate.patch`，仅当 `git write-tree == checkpoint_tree` 才通过；新增、删除、二进制与 `chmod +x` 均需覆盖。
-- **远程配置凭据隔离（v0.2）：** 飞书 AppID/AppSecret、白名单与远程监听安全配置仅从全局 `~/.fuga/` 或环境变量加载，严禁项目级 `<repo>/.fuga.json` 覆盖；因 Go `encoding/json` 大小写不敏感匹配结构体字段，拦截项目级 `remote` 须做大小写不敏感顶层键检查并解码进结构上不含 `Remote` 字段的视图。`fuga serve` 枚举与详情读取任务目录时须统一校验 `safeTaskIDRe`、拒绝软链接目录与 `st.TaskID != dirName` 篡改（见 [Q-008](../../questions/Q-008.md) 与 `docs/TECH_DESIGN_v0.2.md`）。
+- **远程配置凭据隔离（v0.2）：** 飞书 AppID/AppSecret、白名单与远程监听安全配置仅从全局 `~/.fuga/` 或环境变量加载，严禁项目级 `<repo>/.fuga.json` 覆盖；因 Go `encoding/json` 大小写不敏感匹配结构体字段，拦截项目级 `remote` 须做大小写不敏感顶层键检查并解码进结构上不含 `Remote` 字段的视图。`fuga serve` 枚举与详情读取任务目录时须统一校验 `safeTaskIDRe`、拒绝软链接目录与 `st.TaskID != dirName` 篡改（见 [Q-008](../../questions/Q-008.md) 与 `docs/TECH_DESIGN.md` §2.2、§7.1、§9）。
 - **失败保留证据：** 补丁重建或一致性检查失败时保留日志与差异，不得删除后重试掩盖失败。
 
 ## 跨能力约束
@@ -33,4 +33,4 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`docs/PRD_v0.2.md`、`AGENTS.md`、[Q-008](../../questions/Q-008.md)。
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/PRD.md`、`AGENTS.md`、[Q-008](../../questions/Q-008.md)。

@@ -37,7 +37,7 @@ type CommandConfig struct {
 }
 
 // CommandHandler authorizes, deduplicates, parses, and dispatches inbound Feishu remote commands
-// per TECH_DESIGN_v0.2.md §6.3 and R-AC-06.
+// per docs/TECH_DESIGN.md §8.2 and R-AC-06.
 type CommandHandler struct {
 	allowedOpenIDs map[string]struct{}
 	allowedChatIDs map[string]struct{}

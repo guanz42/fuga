@@ -9,6 +9,5 @@
 
 ## 代码与规格锚点
 
-- `docs/TECH_DESIGN.md`：第 5 节状态数据模型、事件流与核心算法
-- `docs/IMPLEMENTATION.md`：`internal/state` 接口契约
-- `internal/state/**`、`internal/engine/**`
+- `docs/TECH_DESIGN.md`：第 2.3、5、7.1 节状态数据模型、事件流、逻辑游标与核心算法
+- `internal/state/**`、`internal/engine/**`、`internal/serve/**`

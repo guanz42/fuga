@@ -1,6 +1,6 @@
 # 可选：macOS `launchd` 前台托管 `fuga serve` 示例
 
-`fuga serve` 按设计为**按需前台进程**（非内置常驻守护进程，见 [PRD_v0.2.md](PRD_v0.2.md) §2）。若个人开发者希望在 macOS 登录会话内自动拉起并随退出优雅停机，可按需使用以下用户级 `LaunchAgent` 模板。
+`fuga serve` 按设计为**按需前台进程**（非内置常驻守护进程，见 [PRD.md](PRD.md) §1）。若个人开发者希望在 macOS 登录会话内自动拉起并随退出优雅停机，可按需使用以下用户级 `LaunchAgent` 模板。
 
 ## 1. 准备 Token 文件（仅非回环监听时需要）
 

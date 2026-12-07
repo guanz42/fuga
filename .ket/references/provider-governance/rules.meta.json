@@ -15,18 +15,8 @@
     },
     {
       "type": "doc",
-      "ref": "docs/IMPLEMENTATION.md",
-      "note": "internal/provider 接口与适配器契约"
-    },
-    {
-      "type": "doc",
       "ref": "docs/PRD.md",
       "note": "FR-01/FR-12、AC-02/AC-09/AC-15"
-    },
-    {
-      "type": "doc",
-      "ref": "docs/G0_PREFLIGHT_RECORD.md",
-      "note": "本机 Codex/Claude 实测结论"
     },
     {
       "type": "doc",

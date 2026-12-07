@@ -25,7 +25,7 @@
 - **质量状态纯函数：** `ComputeQualityStatus` 只读取绑定当前快照的结构化证据。已有失败验证或重建失败优先 `FAILED`；证据不全为 `PENDING`；有忽略阻塞项为 `ACCEPTED_WITH_RISKS`；全部满足才 `PASSED`。
 - **哈希拆分：** 验证命令变化不得使评审证据失效，目标或验收变化不得只重跑测试；两类变化同时发生时取更早阶段。
 - **活跃设计稿单一路径：** `state.json` 通过 `active_design_path` 记录当前生效设计稿的唯一相对路径（如 `v2/design.md`），不额外维护根目录副本；`resume` 哈希比对与 `status` 展示均以该路径为准。
-- **远程事件游标与 `state.Event` 演进（v0.2）：** `events.jsonl` 中的 `state.Event` 直接包含必填字段 `task_status`（研发阶段不做旧格式后向兼容，避免遗留技术债务）。`fuga serve` 的增量时间线与通知消费必须以 `(task_id, transition_seq)` 作为权威逻辑游标（持久化至独立的 `~/.fuga/serve-state.json`，权限 `0600`，不污染任务目录），禁止仅依赖文件字节 offset；`TaskCursors` 与飞书 `ProcessedEvents` 须共用同一把互斥锁与单点原子写入器，避免多写者互相覆盖。读取时须容忍并发半行写入并在 `ReconcileEvents` 原子重写后按 `transition_seq` 去重；仅启动首轮扫描为历史任务播种基线（运行期新任务从 seq 0 正常投递），且本机停机（`ctx` 取消）中断批次时不得提前推进游标（见 [Q-008](../../questions/Q-008.md) 与 `docs/TECH_DESIGN_v0.2.md` §3）。
+- **远程事件游标与 `state.Event` 演进（v0.2）：** `events.jsonl` 中的 `state.Event` 直接包含必填字段 `task_status`（研发阶段不做旧格式后向兼容，避免遗留技术债务）。`fuga serve` 的增量时间线与通知消费必须以 `(task_id, transition_seq)` 作为权威逻辑游标（持久化至独立的 `~/.fuga/serve-state.json`，权限 `0600`，不污染任务目录），禁止仅依赖文件字节 offset；`TaskCursors` 与飞书 `ProcessedEvents` 须共用同一把互斥锁与单点原子写入器，避免多写者互相覆盖。读取时须容忍并发半行写入并在 `ReconcileEvents` 原子重写后按 `transition_seq` 去重；仅启动首轮扫描为历史任务播种基线（运行期新任务从 seq 0 正常投递），且本机停机（`ctx` 取消）中断批次时不得提前推进游标（见 [Q-008](../../questions/Q-008.md) 与 `docs/TECH_DESIGN.md` §5.1、§7.1）。
 - **并发写锁与进程组守卫分层：** `<task-dir>/task.lock` 通过非阻塞 `flock(LOCK_EX|LOCK_NB)`（永不 `unlink`，Go 默认 `O_CLOEXEC` 不被子进程继承）负责 CLI 进程间并发互斥，覆盖 `run`/`resume`/`ignore`/`export`（`status` 无锁只读）；进程退出、`SIGKILL` 或系统重启由内核自动释放，不存在手工陈旧锁清理。子进程组存活与 `LAUNCHING`/`UNKNOWN` 启动窗口拦截仍由 `state.json`（`process_state`/`active_pgid`/`active_boot_id`）负责；若主进程在子进程存活时崩溃，下次 `resume` 获锁后立即进入进程组核验并被拦截。锁冲突或 `flock` 错误时 Fail-Closed，严禁改写 `state.json` 或 `events.jsonl`，返回退出码 `2`（见 [Q-001](../../questions/Q-001.md) 与 `docs/TECH_DESIGN.md` §3.2）。
 
 ## 跨能力约束
@@ -36,5 +36,5 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`docs/PRD_v0.2.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)、[Q-008](../../questions/Q-008.md)（已确认并回写）。
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/PRD.md`、`AGENTS.md`、[Q-001](../../questions/Q-001.md)、[Q-008](../../questions/Q-008.md)（已确认并回写）。
 - **待确认项：** 无。

@@ -58,7 +58,7 @@ type CardActionOptions struct {
 	Now            func() time.Time
 }
 
-// CardActionHandler processes Feishu interactive card button callbacks per TECH_DESIGN_v0.3.md §3
+// CardActionHandler processes Feishu interactive card button callbacks per docs/TECH_DESIGN.md §8.2
 // and Q-009: Fail-Closed whitelist, persistent event_id dedupe, transition_seq staleness guard,
 // Resume/Export execution, and 3-second timeout protection for slow exports.
 type CardActionHandler struct {

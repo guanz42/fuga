@@ -81,7 +81,7 @@ func (c *CardNotifier) Notify(ctx context.Context, n serve.Notification) error {
 }
 
 // BuildCardContent returns the JSON-encoded interactive card content (with state-aware action
-// buttons per TECH_DESIGN_v0.3.md §2.2). Exported for unit testing without network access.
+// buttons per docs/TECH_DESIGN.md §8.1). Exported for unit testing without network access.
 func BuildCardContent(n serve.Notification) (string, error) {
 	return marshalCard(BuildCardObject(n, ""))
 }
@@ -165,7 +165,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 	}
 }
 
-// buildCardActions builds interactive buttons matching TECH_DESIGN_v0.3.md §2.2 and Q-009.
+// buildCardActions builds interactive buttons matching docs/TECH_DESIGN.md §8.1 and Q-009.
 func buildCardActions(n serve.Notification) []map[string]any {
 	if n.TaskID == "" || n.TaskStatus == "RUNNING" {
 		return nil

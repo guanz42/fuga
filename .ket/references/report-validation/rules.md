@@ -36,4 +36,4 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`docs/prompts/code-review.md`、`AGENTS.md`。
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/PRD.md`、`AGENTS.md`。

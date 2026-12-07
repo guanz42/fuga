@@ -9,7 +9,6 @@
 
 ## 代码与规格锚点
 
-- `docs/TECH_DESIGN.md`：第 4.3、5.4、5.5 节
-- `docs/IMPLEMENTATION.md`：`internal/validator` 接口契约
-- `docs/prompts/code-review.md`：评审输出契约
-- `internal/validator/**`
+- `docs/PRD.md`：第 3.1 节评审输出契约、FR-06、AC-06/AC-07
+- `docs/TECH_DESIGN.md`：第 2.3、4.3、5.4、5.5 节
+- `internal/validator/**`、`internal/prompt/**`

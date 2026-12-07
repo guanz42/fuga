@@ -151,16 +151,6 @@
       "reason": "评审报告结构、目标绑定、枚举、原因与行号校验"
     },
     {
-      "id": "g0-preflight",
-      "repository": "main",
-      "glob": "scripts/g0/**",
-      "capabilities": [
-        "provider-governance"
-      ],
-      "contracts": [],
-      "reason": "G0 双后端预检与实测脚本"
-    },
-    {
       "id": "serve-remote",
       "repository": "main",
       "glob": "internal/serve/**",
@@ -175,7 +165,7 @@
     {
       "id": "product-spec",
       "repository": "main",
-      "glob": "docs/PRD*.md",
+      "glob": "docs/PRD.md",
       "capabilities": [
         "workflow-orchestration",
         "task-state-recovery",
@@ -184,12 +174,12 @@
         "report-validation"
       ],
       "contracts": [],
-      "reason": "产品需求基线（v0.1 PRD 与 v0.2 远程形态 PRD）"
+      "reason": "统一产品需求基线（核心闭环、远程控制台与飞书卡片交互）"
     },
     {
       "id": "technical-spec",
       "repository": "main",
-      "glob": "docs/TECH_DESIGN*.md",
+      "glob": "docs/TECH_DESIGN.md",
       "capabilities": [
         "workflow-orchestration",
         "task-state-recovery",
@@ -198,21 +188,7 @@
         "report-validation"
       ],
       "contracts": [],
-      "reason": "技术方案（v0.1 核心方案与 v0.2 远程架构设计）"
-    },
-    {
-      "id": "implementation-plan",
-      "repository": "main",
-      "glob": "docs/IMPLEMENTATION.md",
-      "capabilities": [
-        "workflow-orchestration",
-        "task-state-recovery",
-        "workspace-integrity",
-        "provider-governance",
-        "report-validation"
-      ],
-      "contracts": [],
-      "reason": "包接口契约、里程碑拆解与自测命令"
+      "reason": "统一技术方案、配置与包契约、远程控制及安全设计"
     },
     {
       "id": "agent-entrypoint",

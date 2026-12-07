@@ -15,11 +15,6 @@
     },
     {
       "type": "doc",
-      "ref": "docs/IMPLEMENTATION.md",
-      "note": "internal/config 与 internal/gitops 接口契约"
-    },
-    {
-      "type": "doc",
       "ref": "docs/PRD.md",
       "note": "FR-03/FR-05/FR-11、AC-01/AC-05/AC-11/AC-14"
     },
@@ -27,16 +22,6 @@
       "type": "doc",
       "ref": "AGENTS.md",
       "note": "禁止 /tmp、独立副本规范、原子落盘与补丁重建底线"
-    },
-    {
-      "type": "doc",
-      "ref": "docs/PRD_v0.2.md",
-      "note": "v0.2 远程配置凭据隔离与任务目录只读枚举安全边界"
-    },
-    {
-      "type": "doc",
-      "ref": "docs/TECH_DESIGN_v0.2.md",
-      "note": "v0.2 凭据隔离、任务目录校验与安全模型实施基线"
     },
     {
       "type": "question",

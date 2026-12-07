@@ -64,7 +64,7 @@ type Config struct {
 	Remote            RemoteConfig   `json:"remote,omitempty"`
 }
 
-// Default returns the built-in default configuration matching docs/IMPLEMENTATION.md §2.1.
+// Default returns the built-in default configuration matching docs/TECH_DESIGN.md §2.2.
 func Default() Config {
 	return Config{
 		RunsRoot:        "~/.fuga/runs",

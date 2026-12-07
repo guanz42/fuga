@@ -120,7 +120,7 @@ func LoadServeToken(tokenFile string) (string, error) {
 }
 
 // AuthPolicy enforces loopback Host/Origin/CSRF defenses and non-loopback Bearer/cookie token
-// authentication per TECH_DESIGN_v0.2.md §7 and R-AC-01.
+// authentication per docs/TECH_DESIGN.md §9 and R-AC-01.
 type AuthPolicy struct {
 	Loopback  bool
 	Token     string // required when !Loopback

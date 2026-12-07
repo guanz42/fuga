@@ -972,7 +972,7 @@ func (st TaskState) QualityEvidence() QualityEvidence {
 }
 
 // ComputeQualityStatus determines quality_status purely from snapshot-bound QualityEvidence.
-// Matches docs/TECH_DESIGN.md §5.4 and docs/PRD.md §6.1.
+// Matches docs/TECH_DESIGN.md §5.4 and docs/PRD.md §5.1.
 func ComputeQualityStatus(ev QualityEvidence) string {
 	if (ev.PatchAttempted && !ev.PatchVerified) || (ev.TestsRan && (!ev.TestsPassed || !ev.TestsExecutedConfirmed)) {
 		return QualityFailed

@@ -268,7 +268,7 @@ func RenderDev(in DevInput) (string, error) {
 	return sb.String(), nil
 }
 
-// RenderCodeReview renders the independent blind code review prompt for Agent B (aligned with docs/prompts/code-review.md).
+// RenderCodeReview renders the independent blind code review prompt for Agent B (aligned with docs/PRD.md §3.1).
 func RenderCodeReview(in CodeReviewInput) (string, error) {
 	if strings.TrimSpace(in.TaskID) == "" {
 		return "", errors.New("prompt.RenderCodeReview: TaskID is required")

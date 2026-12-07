@@ -54,7 +54,7 @@ type AsyncTracker interface {
 
 // JobManager tracks in-process asynchronous resume goroutines (and short background remote
 // operations) and supports graceful shutdown waiting for child process groups to exit cleanly
-// (R-AC-05 / TECH_DESIGN_v0.2.md §5.2).
+// (R-AC-05 / docs/TECH_DESIGN.md §7.3).
 type JobManager struct {
 	mu           sync.Mutex
 	active       map[string]*activeJob
@@ -338,7 +338,7 @@ func (a *ActionService) StartResume(taskID, fromStage string) error {
 	}
 }
 
-// mapActionError maps engine and serve errors to canonical HTTP status codes (TECH_DESIGN_v0.2.md §5.3).
+// mapActionError maps engine and serve errors to canonical HTTP status codes (docs/TECH_DESIGN.md §7.4).
 func mapActionError(err error) (status int, code string, message string) {
 	if err == nil {
 		return http.StatusOK, "", ""

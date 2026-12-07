@@ -15,18 +15,8 @@
     },
     {
       "type": "doc",
-      "ref": "docs/IMPLEMENTATION.md",
-      "note": "internal/validator 接口契约"
-    },
-    {
-      "type": "doc",
       "ref": "docs/PRD.md",
       "note": "FR-06/FR-08、AC-06/AC-07/AC-11/AC-12"
-    },
-    {
-      "type": "doc",
-      "ref": "docs/prompts/code-review.md",
-      "note": "代码评审报告输出契约"
     },
     {
       "type": "doc",

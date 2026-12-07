@@ -9,7 +9,5 @@
 
 ## 代码与规格锚点
 
-- `docs/TECH_DESIGN.md`：第 3 节后端 CLI 接入契约与进程组生命周期
-- `docs/IMPLEMENTATION.md`：`internal/provider` 接口契约
-- `docs/G0_PREFLIGHT_RECORD.md`：本机双后端实测结论
-- `internal/provider/**`、`scripts/g0/**`
+- `docs/TECH_DESIGN.md`：第 2.3、3 节后端 CLI 接入契约、实测边界铁律与进程组生命周期
+- `internal/provider/**`

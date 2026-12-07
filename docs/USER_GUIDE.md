@@ -1,0 +1,469 @@
+# Fuga（赋格）用户使用手册
+
+**适用版本**：v0.3.0
+
+Fuga 是一款面向个人软件工程师的本地轻量多 Agent 研发协作工具。它在独立隔离的 Git 副本中自动编排“设计/设计评审 → 代码实现 → 异构独立代码评审 → 同快照工程验证 → 完整补丁交付”，并提供本地/局域网 Web 控制台与飞书 Bot 双向通知及交互卡片遥控。
+
+你始终保留完整的架构决策权与代码合入权——Fuga **绝不修改你的原仓库，也绝不自动 `merge` 或 `push`**。
+
+---
+
+## 目录
+
+- [1. 环境要求与安装](#1-环境要求与安装)
+- [2. 5 分钟快速上手](#2-5-分钟快速上手)
+- [3. 配置文件与环境变量](#3-配置文件与环境变量)
+- [4. CLI 命令参考](#4-cli-命令参考)
+- [5. 人工介入、状态解读与安全恢复](#5-人工介入状态解读与安全恢复)
+- [6. 远程控制：Web 控制台与飞书 Bot](#6-远程控制web-控制台与飞书-bot)
+- [7. 任务产物与本地合入](#7-任务产物与本地合入)
+- [8. 常见问题排查（FAQ）](#8-常见问题排查faq)
+
+---
+
+## 1. 环境要求与安装
+
+### 环境要求
+
+| 组件 | 最低要求 | 说明 |
+| :--- | :--- | :--- |
+| **操作系统** | macOS | 当前版本面向 macOS 单机环境 |
+| **Git** | 2.50+ | 用于无硬链接隔离克隆、快照与补丁重建校验 |
+| **Go** | 1.22+ | 仅从源码编译时需要，编译产物为单二进制 |
+| **开发 Agent** | `codex` CLI `>= 0.171.0` | 默认使用 `-s workspace-write` 执行设计与编码 |
+| **评审 Agent** | `claude` CLI `>= 2.1.332`（或异构模型 `codex`） | 默认使用 `--disallowedTools "Edit,Write,Bash"` 只读盲审 |
+
+> **异构要求**：Fuga 会在任务启动前自动对开发与评审后端做只读预检，**双方实际运行的底层模型必须不同**，否则将拒绝启动。
+
+### 编译与安装
+
+```bash
+git clone <your-fuga-repo-url> fuga
+cd fuga
+go build -o ~/.local/bin/fuga ./cmd/fuga
+
+# 验证安装
+fuga --version
+fuga --help
+```
+
+确保 `~/.local/bin` 已加入你的 `PATH`。
+
+---
+
+## 2. 5 分钟快速上手
+
+### 场景 A：修复一个 Bug（不含前置设计）
+
+```bash
+# 1. 初始化任务（在原仓库外部建立隔离副本，原仓完全不动）
+fuga init /path/to/your-repo \
+  --base HEAD \
+  --template bug \
+  --goal "修复分页查询在 page_size=0 时触发除零异常" \
+  --accept "page_size<=0 返回明确参数错误，不 panic" \
+  --accept "补充单元测试覆盖边界值" \
+  --test-cmd "go test -v ./..."
+```
+
+执行后会输出任务 ID 和目录，例如：
+
+```text
+task_id = task-8c0406ff3528
+task_dir = /Users/<you>/.fuga/runs/task-8c0406ff3528
+```
+
+```bash
+# 2. 运行闭环（开发 → 快照 → 异构盲审 → 有界修复 → 同快照测试 → 补丁校验）
+fuga run task-8c0406ff3528
+
+# 3. 查看状态、评审结果、耗时与用量
+fuga status task-8c0406ff3528
+```
+
+若 `task_status = COMPLETED` 且 `quality_status = PASSED`，即可审阅交付报告并将补丁应用到原仓库：
+
+```bash
+# 查看交付报告
+cat ~/.fuga/runs/task-8c0406ff3528/delivery.md
+
+# 在原仓库先预检再应用补丁
+cd /path/to/your-repo
+git apply --check ~/.fuga/runs/task-8c0406ff3528/candidate.patch
+git apply ~/.fuga/runs/task-8c0406ff3528/candidate.patch
+```
+
+### 场景 B：复杂功能开发（启用前置设计与设计评审）
+
+对涉及架构或接口变动的任务，建议加上 `--design`；如果希望设计评审通过后先停下来由你人工确认再写代码，额外加上 `--pause-after-design`：
+
+```bash
+fuga init /path/to/your-repo \
+  --base main \
+  --template feature \
+  --design \
+  --pause-after-design \
+  --goal "为导出接口增加异步任务与进度查询能力" \
+  --non-goal "不改动现有同步导出路由的兼容性" \
+  --accept "异步任务状态持久化，重启后可查" \
+  --test-cmd "go test -v ./..."
+
+fuga run <task-id>
+```
+
+当任务在设计评审通过后暂停时，审阅 `~/.fuga/runs/<task-id>/v1/design.md`。若满意直接继续：
+
+```bash
+fuga resume <task-id>
+```
+
+若你有补充架构决策或约束，可编辑 `~/.fuga/runs/<task-id>/decision.md` 后再运行 `fuga resume <task-id>`，Fuga 会自动检测变更并从正确阶段重新校验。
+
+---
+
+## 3. 配置文件与环境变量
+
+配置按优先级合并：**内置默认值 < 全局 `~/.fuga/config.json` < 项目 `<repo>/.fuga.json` < 环境变量**。
+
+### 3.1 全局配置 `~/.fuga/config.json`
+
+首次使用可按需创建 `~/.fuga/config.json`（仅填需要覆盖的字段即可）：
+
+```json
+{
+  "runs_root": "~/.fuga/runs",
+  "max_revisions": 2,
+  "max_agent_calls": 16,
+  "stage_timeout_sec": 600,
+  "ignore_build_globs": [
+    "*.pyc",
+    "__pycache__/*",
+    ".pytest_cache/*",
+    "node_modules/*",
+    "dist/*",
+    "build/*"
+  ],
+  "default_test_cmd": "",
+  "test_evidence_regex": "",
+  "dev_provider": {
+    "cli": "codex",
+    "model": "",
+    "sandbox": "workspace-write"
+  },
+  "review_provider": {
+    "cli": "claude",
+    "model": "",
+    "disallowed_tools": "Edit,Write,Bash"
+  },
+  "remote": {
+    "listen_addr": "127.0.0.1:7788",
+    "poll_interval_ms": 1000,
+    "feishu": {
+      "enabled": false,
+      "app_id": "",
+      "app_secret": "",
+      "notify_chat_id": "",
+      "allowed_open_ids": [],
+      "allowed_chat_ids": [],
+      "console_base_url": ""
+    }
+  }
+}
+```
+
+### 3.2 字段说明
+
+| 字段 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `runs_root` | `~/.fuga/runs` | 任务运行根目录。**禁止**设为 `/tmp`、`/private/tmp`、`$TMPDIR` 或原仓库目录内部 |
+| `max_revisions` | `2` | 设计与代码各自允许的最大自动修订轮数，仅支持 `0`、`1`、`2` |
+| `max_agent_calls` | `16` | 单任务总 Agent 调用预算（含模型探测、开发、评审与重试）；Git 和测试命令不占预算 |
+| `stage_timeout_sec` | `600` | 单次子进程调用超时秒数 |
+| `ignore_build_globs` | 见上 | 验证阶段允许忽略的**未跟踪（`??`）**构建产物模式；**已跟踪文件或暂存区改动永不豁免** |
+| `default_test_cmd` | `""` | 默认验证命令（未在 `fuga init --test-cmd` 指定时生效） |
+| `test_evidence_regex` | `""` | 自定义验证命令时用于证明“至少执行了有效用例”的正则表达式 |
+| `dev_provider` | `codex` | 开发/设计后端配置；`model` 留空时自动探测并冻结实际模型 |
+| `review_provider` | `claude` | 只读评审后端配置；默认禁用 `Edit,Write,Bash` |
+| `remote` | 见上 | `fuga serve` 与飞书配置，**仅允许在全局 `~/.fuga/config.json` 中配置** |
+
+### 3.3 项目级 `<repo>/.fuga.json`
+
+你可以在具体项目根目录放置 `.fuga.json` 覆盖项目专属设置（如 `default_test_cmd`、`test_evidence_regex`、`ignore_build_globs`、`max_revisions`、`dev_provider` / `review_provider`）：
+
+```json
+{
+  "default_test_cmd": "pytest -q",
+  "ignore_build_globs": [".pytest_cache/*", "*.pyc", "__pycache__/*"]
+}
+```
+
+> **安全限制**：项目级 `.fuga.json` **严禁包含 `remote` 字段**（否则报错拒绝加载），防止第三方仓库篡改你的飞书凭据或白名单。此外，若项目设置了自定义 `runs_root`，请在该项目目录下执行 `run` / `resume` / `status` 等任务命令。
+
+### 3.4 环境变量
+
+推荐通过环境变量注入敏感凭据，避免明文落盘：
+
+| 环境变量 | 用途 |
+| :--- | :--- |
+| `FUGA_SERVE_TOKEN` | `fuga serve` 非回环监听时的访问令牌（优先级高于 `--token-file`，须 ≥ 16 字节） |
+| `FUGA_FEISHU_APP_ID` | 覆盖 `remote.feishu.app_id` |
+| `FUGA_FEISHU_APP_SECRET` | 覆盖 `remote.feishu.app_secret` |
+| `FUGA_FEISHU_NOTIFY_CHAT_ID` | 覆盖 `remote.feishu.notify_chat_id` |
+
+### 3.5 工程验证命令与非零用例确认
+
+Fuga 不仅检查测试退出码为 `0`，还要求确认**确实执行了至少 1 条用例**（避免空跑或误配测试过滤条件导致假通过）：
+
+- **开箱即用的内置解析器**：`go test`（推荐 `-v` 或 `-json`）、`pytest`、`jest`、`vitest`。
+- **自定义测试框架**（如 `cargo test`、`mvn test`、自定义脚本）：在配置中设置 `test_evidence_regex` 匹配正向通过输出（例如 `test result: ok\. [1-9][0-9]* passed`）。
+
+---
+
+## 4. CLI 命令参考
+
+### 命令一览
+
+```bash
+# 初始化任务
+fuga init <repo> --base <sha> --template <bug|feature> --goal <text> \
+  [--design] [--pause-after-design] \
+  [--test-cmd <cmd>] \
+  [--accept <text> ...] \
+  [--non-goal <text> ...]
+
+# 运行任务直至 COMPLETED 或 WAITING_USER
+fuga run <task-id>
+
+# 恢复已暂停/中断的任务（可选指定起始阶段）
+fuga resume <task-id> [--from <design|design-review|dev|review|test>]
+
+# 忽略指定阻塞 Finding（保留原始证据与原因）
+fuga ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
+
+# 只读查看任务状态、活跃评审报告与用量
+fuga status <task-id>
+
+# 刷新并导出 delivery.md 与经 Tree SHA 校验的 candidate.patch
+fuga export <task-id> [--force]
+
+# 启动本地/局域网 Web 控制台与飞书 Bot 长连接服务
+fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]
+
+# 查看版本号
+fuga version
+```
+
+> 所有子命令均支持 `fuga <command> --help` 查看参数默认值。
+
+### 统一退出码
+
+| 退出码 | 含义 |
+| :---: | :--- |
+| `0` | 正常完成（或质量已通过 `PASSED` / `ACCEPTED_WITH_RISKS`） |
+| `1` | 质量未通过、任务暂停等待人工介入（`WAITING_USER`）、工程验证或校验失败 |
+| `2` | 参数/配置错误、非回环缺 Token、并发锁冲突或安全拦截（原进程未退、模型非异构、越级 `resume`） |
+
+---
+
+## 5. 人工介入、状态解读与安全恢复
+
+### 5.1 区分 `task_status` 与 `quality_status`
+
+Fuga 将**任务生命周期**与**候选代码质量结论**严格分离：
+
+- **`task_status`**（生命周期）：
+  - `RUNNING`：正在执行
+  - `WAITING_USER`：已暂停，等待人工介入
+  - `COMPLETED`：流程已跑完
+  - `FAILED`：发生不可自动继续的错误
+- **`quality_status`**（质量结论）：
+  - `PASSED`：当前快照的所有必要评审（0 阻塞且无忽略项）、工程验证（>0 用例）与 Tree SHA 补丁校验全部通过
+  - `ACCEPTED_WITH_RISKS`：所有必要证据与工程验证、补丁校验通过，但其中存在人工 `ignore` 的阻塞 Finding（**不会伪装成 `PASSED`**）
+  - `PENDING`：进行中，或当前快照缺少最新评审/测试/补丁证据
+  - `FAILED`：存在未解决阻塞项、工程验证失败/零用例，或补丁重建校验失败
+
+### 5.2 遇到 `WAITING_USER` 怎么办？
+
+常见暂停原因与处理方式：
+
+1. **评审阻塞且达到修订上限（`max_revisions`）或预算耗尽**
+   - 运行 `fuga status <task-id>` 查看当前阻塞的 `finding_id` 与报告 `attempt_id`，并阅读对应 `v<N>/findings.json` 或 `v<N>/design-review.json`。
+   - **选择 A（认为该条可接受/误报）**：显式忽略该阻塞项，然后恢复任务：
+     ```bash
+     fuga ignore <task-id> F-001 --reason "此处上游已做参数校验，风险可控"
+     # 若历史轮次存在同号 Finding，按提示附带 --report <attempt-id>
+     fuga resume <task-id>
+     ```
+   - **选择 B（自己手动修复）**：直接修改 `~/.fuga/runs/<task-id>/repo` 中的代码（或编辑 `design.md` / `decision.md`），然后运行 `fuga resume <task-id>`。Fuga 会自动打新的 checkpoint 并进入独立评审与验证。
+   - **选择 C（直接带走当前快照）**：使用 `fuga export <task-id> --force` 导出已通过 Tree SHA 校验的 `candidate.patch`（注意：`--force` 会保留原始 `task_status` 和 `quality_status = FAILED`，不会篡改质量记录，退出码为 `1`）。
+2. **启用了 `--pause-after-design`**
+   - 审阅 `v<N>/design.md` 与 `v<N>/design-review.json`，直接运行 `fuga resume <task-id>` 进入编码；如需补充设计约束，写入 `decision.md` 后再恢复。
+3. **测试命令配置有误**
+   - 仅修改 `~/.fuga/runs/<task-id>/task.md` 中 `## Verification Command` 代码块，再运行 `fuga resume <task-id>`——Fuga 仅重跑 `test` 阶段，不会浪费额度重跑开发与代码评审。
+
+### 5.3 安全恢复规则（改了什么，从哪重跑）
+
+执行 `fuga resume` 时，Fuga 会对比输入哈希并自动计算**允许的最早恢复阶段**（绝不跳过未完成或已失效的前置阶段）：
+
+| 你修改的内容 | 最早重跑阶段 |
+| :--- | :--- |
+| `task.md` 目标/验收正文 或 `decision.md`（启用设计） | `design` |
+| `design.md` | `design-review` |
+| `task.md` 目标/验收正文 或 `decision.md`（未启用设计） | `dev` |
+| 隔离副本 `repo/` 内的代码 | `review` |
+| 仅修改 `task.md` 的 `## Verification Command` 或 `test_evidence_regex` | `test` |
+
+若显式传了越级参数（例如改了代码却执行 `fuga resume <task-id> --from test`），Fuga 会以退出码 `2` 拒绝并提示所需的正确阶段。
+
+---
+
+## 6. 远程控制：Web 控制台与飞书 Bot
+
+当你离开工位时，可通过 `fuga serve` 实时查看任务进展、接收阻塞/完成通知，并在手机或浏览器中遥控 `resume` / `ignore` / `export`。
+
+### 6.1 启动本机 Web 控制台（最简模式）
+
+```bash
+# 默认监听 127.0.0.1:7788，仅本机可访问（免 Token，自动开启 CSRF/Host 防护）
+fuga serve --no-feishu
+```
+
+打开浏览器访问 `http://127.0.0.1:7788`，可查看所有任务列表、单任务详情、实时 SSE 事件时间线、评审 Findings、`delivery.md`，并直接在网页执行 `Resume`、`Ignore` 与 `Export`。
+
+### 6.2 局域网 / Tailscale 远程访问（非回环监听）
+
+当监听非回环地址（如 `0.0.0.0:7788` 或局域网/Tailscale IP）时，Fuga 强制要求 Token 鉴权（**不提供命令行明文 `--token` 参数**，缺失或不安全权限将以退出码 `2` 拒绝启动）：
+
+```bash
+# 方式一：生成 0600 权限的 Token 文件（须 >= 16 字节，非符号链接）
+mkdir -p ~/.fuga
+openssl rand -hex 24 > ~/.fuga/serve.token
+chmod 600 ~/.fuga/serve.token
+
+fuga serve --listen 0.0.0.0:7788 --token-file ~/.fuga/serve.token
+
+# 方式二：通过环境变量传入（优先级高于 --token-file）
+FUGA_SERVE_TOKEN="$(cat ~/.fuga/serve.token)" fuga serve --listen 0.0.0.0:7788
+```
+
+手机或远端浏览器访问控制台时会自动跳转至 `/login`，输入 Token 后换取 `HttpOnly; SameSite=Strict` 会话 Cookie；程序调用 API 时使用 `Authorization: Bearer <token>` 请求头。
+
+### 6.3 接入飞书自建应用（长连接，免公网服务器）
+
+Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公网 IP、域名或反向代理**。
+
+#### 第一步：在飞书开放平台配置自建应用
+
+1. 创建企业自建应用，获取 **App ID** 与 **App Secret**，并启用**机器人**能力。
+2. 进入 **权限管理**，开通以下权限：
+   - `im:message:send_as_bot`（以应用身份发消息/卡片）
+   - `im:message.p2p_msg:readonly`（接收用户发给机器人的单聊消息；如需群聊 `@机器人`，按需加群消息权限）
+3. 进入 **事件与回调 → 事件配置**：
+   - 订阅方式选择 **「使用长连接接收事件」** 并保存；
+   - 添加事件 **`im.message.receive_v1`**。
+4. 进入 **事件与回调 → 回调配置**（启用 v0.3 交互卡片按钮必备）：
+   - 订阅方式选择 **「使用长连接接收回调」** 并保存；
+   - 添加回调 **`card.action.trigger`**（卡片回传交互）。
+5. 进入 **版本管理与发布**，创建并发布版本。
+
+> 提示：长连接模式要求你的 `fuga serve` 先启动连上飞书，开放平台后台才能保存“使用长连接接收事件/回调”。
+
+#### 第二步：配置全局 `~/.fuga/config.json` 与获取白名单 ID
+
+1. 先填入 `app_id`、`app_secret`（或通过 `FUGA_FEISHU_APP_ID` / `FUGA_FEISHU_APP_SECRET` 环境变量注入），将 `enabled` 设为 `true`，启动 `fuga serve`：
+   ```json
+   {
+     "remote": {
+       "feishu": {
+         "enabled": true,
+         "app_id": "cli_xxxxxxxx",
+         "app_secret": "xxxxxxxx",
+         "notify_chat_id": "",
+         "allowed_open_ids": [],
+         "allowed_chat_ids": [],
+         "console_base_url": "http://<your-tailscale-ip>:7788"
+       }
+     }
+   }
+   ```
+2. 在飞书里给机器人发送任意一条消息（例如 `list`）。由于白名单尚未配置，机器人会安全拒绝并在 **`fuga serve` 的本地终端日志**中打印你的 `open_id` 与 `chat_id`（不会泄露到群聊）。
+3. 将终端打印的 `open_id` 填入 `allowed_open_ids`，将目标会话的 `chat_id` 填入 `notify_chat_id`（如需限定仅在指定会话响应指令，也可填入 `allowed_chat_ids`），重启 `fuga serve` 即可生效。
+
+### 6.4 飞书交互卡片按钮与文本指令
+
+任务到达阻塞（`WAITING_USER`）、阶段完成或终态（`COMPLETED` / `FAILED`）时，飞书机器人会自动推送结构化卡片：
+
+- **交互卡片按钮（一键遥控）**：
+  - `WAITING_USER` / `FAILED` 态：显示 **恢复任务（Resume）** 按钮。
+  - 存在候选快照且已通过（`COMPLETED` + `PASSED` / `ACCEPTED_WITH_RISKS`）：显示 **导出补丁（Export）** 按钮。
+  - 存在候选快照但质量未通过/未完成：显示 **强制导出（--force）** 红色按钮，点击会弹出飞书原生二次确认框。
+  - `RUNNING` 态：不显示写按钮。
+  - **防误触保护**：每张卡片绑定发卡时的状态序号，若任务已继续推进，再点击历史旧卡片会自动拦截、弹过期 Toast 并移除旧卡片按钮。
+- **飞书文本指令**（私聊直接发，群聊可 `@机器人`，可选带 `fuga` 前缀）：
+
+| 指令 | 作用 |
+| :--- | :--- |
+| `help` | 查看指令帮助 |
+| `list` | 列出当前所有任务状态摘要 |
+| `status <task-id>` | 查看单任务状态、预算与阻塞 `finding_id` / `attempt_id` |
+| `resume <task-id> [--from <stage>]` | 异步恢复任务（秒回已受理；并发锁冲突返回拦截提示） |
+| `ignore <task-id> <finding-id> --reason "<说明>" [--report <attempt-id>]` | 忽略阻塞项并记录原因 |
+| `export <task-id> [--force]` | 导出并校验 `candidate.patch` 与 `delivery.md` |
+
+### 6.5 优雅停机与 macOS 托管
+
+- 按 `Ctrl+C` 或发送 `SIGTERM` 停止 `fuga serve` 时，服务会先停止接收新请求、关闭飞书长连接，再安全取消并等待活跃的 `resume` 子进程组与在途异步导出完成后退出。
+- 如需在 macOS 登录时自动后台托管 `fuga serve`，可参考 [macOS launchd 前台托管示例](LAUNCHD_EXAMPLE.md)。
+
+---
+
+## 7. 任务产物与本地合入
+
+每个任务的所有文件都独立存放在 `~/.fuga/runs/<task-id>/` 下：
+
+```text
+~/.fuga/runs/<task-id>/
+  task.md            # 任务目标、不做事项、验收清单与验证命令
+  decision.md        # 可选：人工补充的架构决策与约束
+  state.json         # 任务状态、模型身份、修订计数、证据绑定与耗时/用量
+  events.jsonl       # 按时间顺序记录的状态跃迁事件流
+  repo/              # 隔离 Git 副本（无硬链接、无 remote）
+  v1/, v2/, ...      # 各轮 design.md、design-review.json、handoff.md、findings.json、checks.log
+  delivery.md        # 面向人工审阅的最终交付报告
+  candidate.patch    # 经独立工作区 Tree SHA 验证完整的补丁文件
+```
+
+**推荐合入流程**：
+1. 阅读 `delivery.md` 确认改动范围、评审结论、忽略项与测试证据。
+2. 切回你的原仓库并确认处于预期的基线分支：
+   ```bash
+   git apply --check ~/.fuga/runs/<task-id>/candidate.patch
+   git apply ~/.fuga/runs/<task-id>/candidate.patch
+   git status && git diff
+   ```
+3. 自行检查并 `git commit` / `git push`。
+
+---
+
+## 8. 常见问题排查（FAQ）
+
+**Q1：`fuga init` 报错拒绝 `runs_root`？**  
+`runs_root` 不允许位于 `/tmp`、`/private/tmp`、`$TMPDIR` 或原仓库目录内部（避免 Agent 沙箱越界写入或污染原仓）。保持默认 `~/.fuga/runs` 或指定主目录下的独立目录即可。
+
+**Q2：启动时提示模型非异构或身份未知（退出码 `2`）？**  
+检查 `codex` 与 `claude` 实际路由的底层模型是否相同（例如两者都指向同一个模型），或检查本地 CLI 版本是否满足 `codex >= 0.171.0`、`claude >= 2.1.332`。可在 `~/.fuga/config.json` 中为 `dev_provider.model` / `review_provider.model` 显式指定不同的模型。
+
+**Q3：`fuga resume` 提示锁冲突或原进程状态 `UNKNOWN` / 仍在运行？**  
+- **锁冲突**：说明另一个 CLI 窗口或 `fuga serve` 正在操作同一任务，等待其结束后重试。
+- **进程组存活 / `UNKNOWN`**：按 `status` 输出确认是否仍有残留子进程在运行；只有在确认原进程组已完全退出（或机器重启）后，Fuga 才允许恢复，防止并发写坏隔离副本。
+
+**Q4：测试命令退出码为 `0`，为什么 `quality_status` 仍为 `FAILED`？**  
+常见原因有两种：
+1. **零用例匹配**：测试命令虽然退出 0，但实际未运行任何用例（如 `no tests to run`），或使用了非内置格式的自定义测试框架——请检查 `v<N>/checks.log`，自定义测试命令需配置 `test_evidence_regex`。
+2. **测试篡改已跟踪文件**：验证命令执行期间修改了仓库里已跟踪的文件或 Git 索引（即使路径在 `dist/*` 等目录内）——查看 `v<N>/tamper.diff` 排查测试副作用。
+
+**Q5：飞书发送指令没反应或提示“远程遥控未启用”？**  
+这是安全默认策略（Fail-Closed）：`remote.feishu.allowed_open_ids` 为空时，所有入站文本指令与卡片点击均会被拒绝（仅保留出站通知）。请从 `fuga serve` 本地终端日志复制你的 `open_id` 填入全局 `~/.fuga/config.json` 后重启服务。
+
+**Q6：`fuga serve --listen 0.0.0.0:7788` 启动失败并返回退出码 `2`？**  
+非回环监听必须通过 `FUGA_SERVE_TOKEN` 或权限严格为 `0600`（且非软链接）的 `--token-file` 提供至少 16 字节的令牌。运行 `chmod 600 ~/.fuga/serve.token` 后重试。

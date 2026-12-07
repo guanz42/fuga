@@ -15,11 +15,6 @@
     },
     {
       "type": "doc",
-      "ref": "docs/IMPLEMENTATION.md",
-      "note": "internal/state 接口契约"
-    },
-    {
-      "type": "doc",
       "ref": "docs/PRD.md",
       "note": "FR-08/FR-10、AC-09/AC-10/AC-12"
     },
@@ -27,16 +22,6 @@
       "type": "doc",
       "ref": "AGENTS.md",
       "note": "原子落盘、安全恢复与状态诚实底线"
-    },
-    {
-      "type": "doc",
-      "ref": "docs/PRD_v0.2.md",
-      "note": "v0.2 事件增量游标与 state.Event task_status 字段演进"
-    },
-    {
-      "type": "doc",
-      "ref": "docs/TECH_DESIGN_v0.2.md",
-      "note": "v0.2 ReadEventsSince、serve-state.json 逻辑游标与基线播种实现基线"
     },
     {
       "type": "question",

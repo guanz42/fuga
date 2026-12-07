@@ -23,7 +23,7 @@ type BlockingItem struct {
 }
 
 // Notification is the structured payload handed to a Notifier when a task undergoes a real
-// state transition worth telling a human about (TECH_DESIGN_v0.2.md §6.1 / v0.3 §2.1).
+// state transition worth telling a human about (docs/TECH_DESIGN.md §8.1).
 type Notification struct {
 	TaskID             string
 	TransitionSeq      int64
@@ -93,7 +93,7 @@ func (w *Watcher) notificationForEvent(taskDir string, ev state.Event, prev Task
 	return n, true
 }
 
-// isNotifiableTransition applies TECH_DESIGN_v0.2.md §6.2 trigger rules.
+// isNotifiableTransition applies docs/TECH_DESIGN.md §8.1 trigger rules.
 func isNotifiableTransition(ev state.Event, prev TaskCursor) bool {
 	if _, ok := blockingEvents[ev.Event]; ok {
 		return true

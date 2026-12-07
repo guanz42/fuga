@@ -10,7 +10,6 @@
 
 ## 代码与规格锚点
 
-- `docs/PRD.md`：第 3 节工作流、FR-02/FR-07/FR-09、AC-03/AC-08/AC-11
-- `docs/TECH_DESIGN.md`：第 5 节状态模型与修订上限
-- `docs/IMPLEMENTATION.md`：`internal/engine` 接口契约
-- `cmd/fuga/**`、`internal/engine/**`、`internal/prompt/**`、`internal/report/**`
+- `docs/PRD.md`：第 2、4、6 节工作流、FR/R-FR/C-FR 与 AC/R-AC/C-AC
+- `docs/TECH_DESIGN.md`：第 2.3、5–8 节引擎编排、`fuga serve` 与飞书长连接/卡片回调
+- `cmd/fuga/**`、`internal/engine/**`、`internal/prompt/**`、`internal/report/**`、`internal/serve/**`

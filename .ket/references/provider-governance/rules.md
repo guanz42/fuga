@@ -38,4 +38,4 @@
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/IMPLEMENTATION.md`、`docs/PRD.md`、`docs/G0_PREFLIGHT_RECORD.md`、`AGENTS.md`、[Q-004](../../questions/Q-004.md)（已确认并回写）。
+- **权威来源（`written`）：** `docs/TECH_DESIGN.md`、`docs/PRD.md`、`AGENTS.md`、[Q-004](../../questions/Q-004.md)（已确认并回写）。
