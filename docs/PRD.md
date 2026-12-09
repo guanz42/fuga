@@ -1,7 +1,7 @@
 # PRD｜Fuga（赋格）个人多 Agent 研发协作工具
 
 **项目名称**：Fuga（赋格）｜**CLI 命令**：`fuga`｜**当前版本基线**：v0.3
-**配套技术方案**：[TECH_DESIGN.md](TECH_DESIGN.md)｜**macOS 托管示例**：[LAUNCHD_EXAMPLE.md](LAUNCHD_EXAMPLE.md)｜**品牌规范**：[brand/BRAND.md](brand/BRAND.md)
+**配套文档**：[用户手册](USER_GUIDE.md) · [技术方案](TECH_DESIGN.md) · [品牌规范](brand/BRAND.md)
 **关键架构与产品决策**：[ADR-002](../.ket/decisions/002-edge-dependencies.md) · [ADR-003](../.ket/decisions/003-ket-v3-migration.md) · [Q-001](../.ket/questions/Q-001.md)–[Q-009](../.ket/questions/Q-009.md)
 
 ---
@@ -81,6 +81,7 @@ flowchart TD
     handoff.md         # Agent A 产出的结构化代码交接包
     findings.json      # Agent B 产出的结构化代码评审报告（绑定 checkpoint_sha）
     checks.log         # 工程验证命令、退出码、前后一致性检查与日志（绑定同一 checkpoint_sha）
+    hooks/             # 可选：只读命令钩子原始输出与 pre_context 渲染快照
   v2/                # 修订轮次独立目录；同轮重试另存 attempts/<attempt_id>/，保留旧报告
   delivery.md        # 最终交付报告（目标、改动、Finding 处置、忽略项、测试证据与风险）
   candidate.patch    # 基线到 checkpoint 的完整补丁（经独立工作区 Tree SHA 重建校验）
@@ -102,9 +103,9 @@ flowchart TD
 | 编号 | 能力名称 | 行为与边界 |
 | :--- | :--- | :--- |
 | **FR-01** | 项目与角色后端配置 | 按角色选择已注册后端。任务启动前通过只读预检确认并冻结双方实际模型标识，以每次调用的运行元数据复核。角色能力未知、身份未知、同模型或路由漂移均阻断，对应产物不得作为有效证据。 |
-| **FR-02** | 两类模板与设计评审闭环 | 通过 `task.md` 选择 Bug 或功能/架构模板；功能/架构模板支持启用 `design.md` → 异构设计评审 → 定向修订/复审 → 按需人工确认（`decision.md`）闭环；人工决定实质改变已评审方案时触发设计核对与复审。 |
+| **FR-02** | 两类模板、文件输入与本地运维 | 通过 `task.md` 选择 Bug 或功能/架构模板；`init` 支持 `--goal`/`--goal-file`、`--decision-file` 与任务级只读钩子环境变量 `--env`；功能/架构模板支持启用 `design.md` → 异构设计评审 → 定向修订/复审 → 按需人工确认（`decision.md`）闭环；本地 CLI 提供 `list` 与持锁只删 `IDLE` 终态任务的 `prune`。 |
 | **FR-03** | 独立副本与执行准入边界 | 在 `~/.fuga/runs/<task-id>/repo`（原仓外部且不在 `/tmp`）以 `git clone --local --no-hardlinks` 建独立副本并移除 remote；复用实测有效的原生执行权限（默认 Codex `-s workspace-write` 做 Dev，Claude `--disallowedTools "Edit,Write,Bash"` 或 Codex `-s read-only` 做 Reviewer）；必要权限未验证有效时禁止自动写入。 |
-| **FR-04** | 版本化产物与 Handoff 交接 | 每轮产物落盘至 `v1/v2/...` 不覆盖历史；阶段交接严格遵循 §3.1 最小结构，仅传递冻结目标、约束、产物与精确快照，不复制全量历史对话。 |
+| **FR-04** | 版本化产物、Handoff 与只读钩子 | 每轮产物落盘至 `v1/v2/...` 不覆盖历史；阶段交接严格遵循 §3.1 最小结构，仅传递冻结目标、约束、产物与精确快照，不复制全量历史对话。支持可选只读命令钩子（`pre_context` 采集并复用外部上下文，`pre_code_review` 绑定当前 checkpoint 执行检查），输出留痕于 `v<N>/hooks/` 与 `delivery.md`，并做前后工作区防篡改检查，不替代评审与工程验证。 |
 | **FR-05** | 异构独立评审与双向防篡改 | 设计评审与代码评审均强制**新 Session + 不同底层模型**及只读权限；代码评审前后校验候选工作区与快照哈希，设计评审前后校验 `design.md` 哈希，发现 Reviewer 篡改立即判本轮失效并还原干净版本。 |
 | **FR-06** | 证据核对与 Finding 处置 | 报告绑定目标。人工处置键由阶段、目标哈希、报告尝试 ID 和 Finding ID 组成，保留原报告且仅对该报告生效。新报告重新判定；`FIXED` 需有复审或验证依据，`REJECTED`/`IGNORED` 须记录原因。 |
 | **FR-07** | 严格有界自动修订 | 仅在有效报告仍有 `OPEN` 的 `HIGH`/`CRITICAL` 时自动修订。设计和代码分别限修 0–2 轮（`max_revisions` 默认 2）。任务总预算 `max_agent_calls` 默认 16 次，含预检、修订、复审和失败重试；启动前持久占用一次，恢复沿用原计数。任一额度用尽则暂停 `WAITING_USER`。未解决阻塞设计项不得进入正常编码。 |
@@ -130,7 +131,7 @@ flowchart TD
 | 编号 | 需求 | 说明 |
 | :--- | :--- | :--- |
 | **C-FR-01** | 状态感知卡片按钮渲染 | 按 `TaskStatus`、`QualityStatus` 与 `CandidateAvailable` 渲染操作按钮：`WAITING_USER`/`FAILED` 显示 `Resume`；存在候选快照时，`COMPLETED` 且通过（`PASSED`/`ACCEPTED_WITH_RISKS`）显示 `Export`，未通过或未完成显示带飞书原生 `confirm` 二次弹窗的 `强制导出 (--force)`；`RUNNING` 态不渲染写按钮。 |
-| **C-FR-02** | 长连接 `card.action.trigger` 回调接入 | 边缘适配层使用 `oapi-sdk-go/v3` `v3.14.0`，在同一 WebSocket 长连接 `EventDispatcher` 上同时注册文本消息与 `OnP2CardActionTrigger`，免公网回调服务器。 |
+| **C-FR-02** | 长连接 `card.action.trigger` 回调接入 | 边缘适配层在同一 WebSocket 长连接上同时注册文本消息与 `card.action.trigger` 卡片回调，免公网回调服务器（SDK 选型见 [TECH_DESIGN.md](TECH_DESIGN.md) §1、§8.2）。 |
 | **C-FR-03** | 陈旧卡片防误触 | 按钮 `value` 绑定发卡时的 `task_id`、`transition_seq`、`fuga_action` 与 `force`。回调前比对最新 `state.json`，若 `current.TransitionSeq != cardSeq`，拒绝写操作并返回过期 `Toast`，同时回刷移除该旧卡片按钮。 |
 | **C-FR-04** | 3 秒响应与原卡片回刷 | `Resume` 在回调内完成前置锁/守卫校验后同步返回 `Toast` 并回刷原卡片；`Export` 在短同步窗口内完成则同步返回终态 `Toast` + 更新卡片，超时未完先返回「已受理导出」`Toast` 与进行中卡片，完成后异步更新原卡片（失败降级补发文本消息），遵守 Q-005 状态语义并纳入优雅停机等待。 |
 | **C-FR-05** | 对称安全链与防重放 | 卡片回调严格按序执行：`HasProcessedEvent(event_id)` → `allowed_open_ids`（空即 Fail-Closed 拒绝）→ 可选 `allowed_chat_ids` → `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。未授权点击仅返回错误 `Toast`、不改原卡片、不泄密，并在本地日志打印 `open_id`/`chat_id`。 |
@@ -172,11 +173,7 @@ flowchart TD
 
 - **Agent 执行边界**：仅允许使用经实测验证边界的后端角色组合（当前已验证 Codex `-s workspace-write` 做 Dev + Claude `--disallowedTools "Edit,Write,Bash"` 或 Codex `-s read-only` 做 Reviewer）；若后续切换 Claude Code 担任可写 Dev，须先在临时仓通过一次 `/tmp` 外部诱饵拦截测试。
 - **工程验证命令写入边界**：Build/Test/Lint 以当前用户权限在隔离副本目录（`~/.fuga/runs/<task-id>/repo`）运行，不引入自研容器沙箱；原仓零写入承诺在工程验证阶段以用户信任候选实际执行的验证脚本遵守写入边界为前提。
-- **飞书开放平台前置配置（启用远程通知与卡片按钮时）**：
-  1. 开通应用权限：`im:message:send_as_bot`、`im:message.p2p_msg:readonly`；
-  2. **事件与回调 → 事件配置**：订阅方式选「使用长连接接收事件」，添加 `im.message.receive_v1`；
-  3. **事件与回调 → 回调配置**：订阅方式选「使用长连接接收回调」，添加 `card.action.trigger`；
-  4. 发布应用版本，并在 `~/.fuga/config.json`（或 `FUGA_FEISHU_*` 环境变量）配置 `app_id`、`app_secret`、`notify_chat_id` 与 `allowed_open_ids`。
+- **飞书开放平台前置配置**：启用远程通知与卡片按钮需开通消息/私聊权限并在开放平台以「长连接」模式订阅 `im.message.receive_v1` 事件与 `card.action.trigger` 回调后发布版本，详细步骤见 [USER_GUIDE.md](USER_GUIDE.md#63-接入飞书自建应用长连接免公网服务器)。
 
 ---
 
@@ -218,5 +215,5 @@ flowchart TD
 - **C-AC-02（陈旧卡片拦截）**：`transition_seq` 落后于当前 `state.json` 时不执行写操作，返回过期 `Toast` 并回刷移除按钮。
 - **C-AC-03（安全链与防重放）**：空 `allowed_open_ids`、非白名单操作者或非白名单会话全部拒绝且仅返错误 `Toast`、不改原卡片；相同 `event_id`（含重启后）不重复执行。
 - **C-AC-04（`Resume`/`Export` 回调与 3s 超时兜底）**：`Resume` 同步返受理 `Toast` + 更新卡片；快速 `Export` 同步返终态 `Toast` + 更新卡片；慢速 `Export` 在短超时窗口内返受理 `Toast`，完成后异步更新原卡片/降级发文本，并纳入优雅停机等待。
-- **C-AC-05（架构与依赖边界）**：边缘层 `oapi-sdk-go/v3` `v3.14.0` 下自动化边界测试 `TestArchitectureAndDependencyBoundaries` 全绿。
+- **C-AC-05（架构与依赖边界）**：边缘层飞书依赖严格遵守 ADR-002，自动化边界测试 `TestArchitectureAndDependencyBoundaries` 全绿。
 - **C-AC-06（真实飞书联调）**：飞书后台开通 `card.action.trigger` 长连接回调后，真实客户端点击 `Resume` / `Export --force`（确认弹窗）均正常返回 `Toast` 与原卡片更新。

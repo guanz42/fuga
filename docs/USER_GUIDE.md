@@ -184,6 +184,7 @@ fuga resume <task-id>
 | `test_evidence_regex` | `""` | 自定义验证命令时用于证明“至少执行了有效用例”的正则表达式 |
 | `dev_provider` | `codex` | 开发/设计后端配置；`model` 留空时自动探测并冻结实际模型 |
 | `review_provider` | `claude` | 只读评审后端配置；默认禁用 `Edit,Write,Bash` |
+| `hooks` | `{}` | 只读命令钩子配置（`pre_context` / `pre_code_review`），详见 §3.3 |
 | `remote` | 见上 | `fuga serve` 与飞书配置，**仅允许在全局 `~/.fuga/config.json` 中配置** |
 
 ### 3.3 项目级 `<repo>/.fuga.json`
@@ -219,7 +220,7 @@ fuga resume <task-id>
 
 #### 与 KET v3 联动
 
-Fuga 的[项目知识库](KET.md)和根目录 [.fuga.json](../.fuga.json) 使用 KET v3。确保 `PATH` 能找到 KET v3（CLI `0.3.0`），并使用包含 v3 知识文档的 Git 提交作为 `--base`，供隔离副本读取。其他 KET v3 仓库也可以复用这份钩子配置。
+Fuga 的[项目知识库](../.ket/)（导航见 [AGENTS.md](../AGENTS.md#1-ket-工作流入口与知识导航)）和根目录 [.fuga.json](../.fuga.json) 使用 KET v3。确保 `PATH` 能找到 KET v3（CLI `0.3.0`），并使用包含 v3 知识文档的 Git 提交作为 `--base`，供隔离副本读取。其他 KET v3 仓库也可以复用这份钩子配置。
 
 ```bash
 fuga init . --base HEAD --template feature --design \
@@ -278,12 +279,8 @@ fuga status <task-id>
 # 按更新时间从新到旧列出任务
 fuga list [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
 
-# 预览，再清理超过保留期的终态任务
-fuga prune --older-than 14d --status COMPLETED,FAILED --dry-run
-fuga prune --older-than 14d --status COMPLETED,FAILED
-
-# 在仓库外查看指定的任务目录
-fuga list --runs-root /path/to/fuga-runs
+# 预览或清理超过保留期的终态任务
+fuga prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]
 
 # 刷新并导出 delivery.md 与经 Tree SHA 校验的 candidate.patch
 fuga export <task-id> [--force]
@@ -460,10 +457,70 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
 | `ignore <task-id> <finding-id> --reason "<说明>" [--report <attempt-id>]` | 忽略阻塞项并记录原因 |
 | `export <task-id> [--force]` | 导出并校验 `candidate.patch` 与 `delivery.md` |
 
-### 6.5 优雅停机与 macOS 托管
+### 6.5 优雅停机与 macOS `launchd` 托管示例
 
-- 按 `Ctrl+C` 或发送 `SIGTERM` 停止 `fuga serve` 时，服务会先停止接收新请求、关闭飞书长连接，再安全取消并等待活跃的 `resume` 子进程组与在途异步导出完成后退出。
-- 如需在 macOS 登录时自动后台托管 `fuga serve`，可参考 [macOS launchd 前台托管示例](LAUNCHD_EXAMPLE.md)。
+按 `Ctrl+C` 或发送 `SIGTERM` 停止 `fuga serve` 时，服务会先停止接收新请求、关闭飞书长连接，再安全取消并等待活跃的 `resume` 子进程组与在途异步导出完成后退出。
+
+`fuga serve` 按设计为**按需前台进程**（非内置常驻守护进程）。若希望在 macOS 登录会话内自动拉起并随退出优雅停机，可按需使用用户级 `LaunchAgent`（非回环监听须按 §6.2 预先创建 `0600` 权限的 `~/.fuga/serve.token`）：
+
+<details>
+<summary>展开：<code>~/Library/LaunchAgents/local.fuga.serve.plist</code> 模板与 <code>launchctl</code> 命令</summary>
+
+将以下内容保存为 `~/Library/LaunchAgents/local.fuga.serve.plist`（替换 `<USER>` 与 `fuga` 二进制路径）：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.fuga.serve</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/&lt;USER&gt;/bin/fuga</string>
+    <string>serve</string>
+    <string>--listen</string>
+    <string>127.0.0.1:7788</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- 可选：通过环境变量注入飞书凭据，避免明文写入 ~/.fuga/config.json -->
+    <!-- <key>FUGA_FEISHU_APP_ID</key><string>cli_xxx</string> -->
+    <!-- <key>FUGA_FEISHU_APP_SECRET</key><string>xxx</string> -->
+    <!-- <key>FUGA_FEISHU_NOTIFY_CHAT_ID</key><string>oc_xxx</string> -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <!-- 留足时间让 fuga serve 响应 SIGTERM 并等待活跃 resume 子进程组确认退出 -->
+  <key>ExitTimeOut</key>
+  <integer>35</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/&lt;USER&gt;/.fuga/serve.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/&lt;USER&gt;/.fuga/serve.stderr.log</string>
+</dict>
+</plist>
+```
+
+加载、重启与优雅停止：
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.fuga.serve.plist
+launchctl kickstart -k gui/$(id -u)/local.fuga.serve
+# 优雅停止（发送 SIGTERM，fuga serve 会先清理活跃 resume 子进程组再退出）
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.fuga.serve.plist
+```
+
+</details>
 
 ---
 
@@ -478,7 +535,7 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
   state.json         # 任务状态、模型身份、修订计数、证据绑定与耗时/用量
   events.jsonl       # 按时间顺序记录的状态跃迁事件流
   repo/              # 隔离 Git 副本（无硬链接、无 remote）
-  v1/, v2/, ...      # 各轮 design.md、design-review.json、handoff.md、findings.json、checks.log
+  v1/, v2/, ...      # 各轮 design.md、design-review.json、handoff.md、findings.json、checks.log 及可选 hooks/
   delivery.md        # 面向人工审阅的最终交付报告
   candidate.patch    # 经独立工作区 Tree SHA 验证完整的补丁文件
 ```

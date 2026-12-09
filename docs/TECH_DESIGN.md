@@ -1,6 +1,6 @@
 # 技术方案｜Fuga（赋格）多 Agent 研发协作与远程控制架构
 
-**对应需求基线**：[PRD.md](PRD.md)（v0.3）｜**macOS 托管示例**：[LAUNCHD_EXAMPLE.md](LAUNCHD_EXAMPLE.md)
+**对应需求基线**：[PRD.md](PRD.md)（v0.3）｜**用户手册**：[USER_GUIDE.md](USER_GUIDE.md)
 **运行环境**：macOS · Git 2.50+ · Go 1.22+。CLI 后端准入门槛为最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`），实测版本号由 `Probe` 原样冻结到 `state.json`（见 [Q-004](../.ket/questions/Q-004.md)）。
 **关联决策**：[ADR-002](../.ket/decisions/002-edge-dependencies.md) · [ADR-003](../.ket/decisions/003-ket-v3-migration.md) · [Q-001](../.ket/questions/Q-001.md)–[Q-009](../.ket/questions/Q-009.md)
 
@@ -27,15 +27,16 @@
 ```text
 cmd/fuga/
   main.go                # 薄 CLI 入口：子命令路由（init/run/resume/ignore/status/export/version）与退出码映射
+  tasks.go               # 本地任务运维子命令：fuga list / fuga prune
   serve.go               # fuga serve 入口：监听/Token 门禁、signal 优雅停机、飞书长连接与卡片回调接线
 internal/
-  config/                # ~/.fuga/config.json < .fuga.json 配置合并、runs_root 校验、全局远程配置隔离
+  config/                # ~/.fuga/config.json < .fuga.json 配置合并、hooks 校验、runs_root 校验、全局远程配置隔离
   state/                 # TaskState、原子写、events.jsonl、ReadEventsSince、安全恢复与质量状态纯函数
   gitops/                # 无硬链接隔离克隆、checkpoint commit、前后篡改检测、Tree SHA 补丁重建
   provider/              # Provider 接口、Setpgid 进程组管理、Codex/Claude 适配、异构模型身份核对
   validator/             # findings.json / design-review.json 强类型校验、目标绑定与源码行号检查
   prompt/                # 5 个阶段固定 Prompt 模板渲染（design/design-review/dev/code-review/fix）
-  engine/                # 无终端耦合核心编排引擎（CLI 与 fuga serve 共用的唯一状态机入口）
+  engine/                # 无终端耦合核心编排引擎、只读命令钩子（hooks.go）与终态清理（prune.go）
   report/                # delivery.md 渲染、活跃报告读取与终端状态摘要
   serve/                 # 本地/LAN Web 控制台、Auth/CSRF、SSE、逻辑游标、Watcher、异步 resume/export 调度
   serve/web/             # go:embed 静态模板与前端脚本（index/detail/login/layout/console.js）
@@ -72,6 +73,10 @@ internal/
     "model": "",
     "disallowed_tools": "Edit,Write,Bash"
   },
+  "hooks": {
+    "pre_context": [],
+    "pre_code_review": []
+  },
   "remote": {
     "listen_addr": "127.0.0.1:7788",
     "poll_interval_ms": 1000,
@@ -89,6 +94,7 @@ internal/
 ```
 
 - **全局环境变量覆盖**：`FUGA_SERVE_TOKEN`、`FUGA_FEISHU_APP_ID`、`FUGA_FEISHU_APP_SECRET`、`FUGA_FEISHU_NOTIFY_CHAT_ID`（仅全局生效，避免明文落盘敏感凭据）。
+- **只读命令钩子（`hooks`）与 `HookEnv`**：每项含 `name`/`cmd`/`timeout_sec`（默认 30s，范围 1–120s）/`max_output_bytes`（默认 16 KiB，范围 256–65536B）/`on_error`（`warn`/`fail`），项目级列表整体覆盖全局同名列表。`pre_context` 在首个入口阶段执行一次并落盘至 `v<N>/hooks/pre_context/rendered.txt`，供 `design`/`design-review`/`dev`/`fix` 复用（入口阶段因输入变更失效时清空重采）；`pre_code_review` 每次新代码评审前执行并绑定 `checkpoint_sha`。`fuga init --env KEY=VAL` 持久化于 `state.json`（仅允许 `^[A-Z][A-Z0-9_]{0,63}$` 且禁止覆盖 `PATH`、`HOME`、`FUGA_SERVE_*`、`FUGA_FEISHU_*` 及引擎内置 `FUGA_*` 变量）。钩子执行前后核对工作区一致性，发现修改则丢弃输出并按原工作区是否干净决定还原或暂停。
 - **`task.md` 初始模板**（`fuga init` 生成，其中 `## Verification Command` 独立参与 `test_cmd_hash`，其余正文参与 `task_spec_hash`）：
 
 ````markdown
@@ -116,7 +122,7 @@ internal/
 - **`internal/gitops`**：`CloneIsolatedRepo` / `CreateCheckpointCommit` / `CheckWorkspaceConsistency` / `RestoreCheckpointClean` / `ExportAndVerifyPatch`。
 - **`internal/provider`**：`Provider`（`Name` / `Capabilities` / `Probe` / `Run`）、`RunProcessGroup` / `ProbeProcessGroup` / `TerminateProcessGroup` / `AssertHeterogeneous`。
 - **`internal/validator`**：`ValidateReviewReport(reportPath, expectedTargetRef, mode, repoRoot string) (ReviewReport, []string, error)`。
-- **`internal/engine`**：`New` / `Init` / `Run` / `Resume` / `Ignore` / `Status` / `Export`。
+- **`internal/engine`**：`New` / `Init` / `Run` / `Resume` / `Ignore` / `Status` / `Export` / `PruneTask`。
 
 ---
 
@@ -258,11 +264,13 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `fuga init <repo> --base <sha> --template <bug\|feature> [--design] [--pause-after-design] [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...] --goal "..."` | 初始化独立副本、`task.md`、`state.json`、`events.jsonl`（启用设计时 0 阻塞默认自动进入 `dev`，传 `--pause-after-design` 则暂停等待确认） |
+| `fuga init <repo> --base <sha> --template <bug\|feature> [--design] [--pause-after-design] [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...] [--goal "..." \| --goal-file <path>] [--decision-file <path>] [--env K=V ...]` | 初始化独立副本、`task.md`、`state.json`、`events.jsonl`（启用设计时 0 阻塞默认自动进入 `dev`，传 `--pause-after-design` 则暂停等待确认） |
 | `fuga run <task-id>` | 按模板顺序运行全部阶段，直至 `COMPLETED` 或 `WAITING_USER` |
 | `fuga resume <task-id> [--from <stage>]` | 核验进程组退出 → 多变更哈希校验最早阶段 → 继续运行 |
 | `fuga ignore <task-id> <F-ID> [--report <attempt-id>] --reason "..."` | 将指定阻塞 Finding 标为 `IGNORED` 并记录原因 |
 | `fuga status <task-id>` | 无锁只读打印 `task_status`、`quality_status`、修订轮次、当前有效报告引用与用量 |
+| `fuga list [--runs-root <path>] [--status <status>]` | 只读枚举任务目录中的合法任务与状态摘要 |
+| `fuga prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]` | 清理超过保留期且进程为 `IDLE` 的终态任务 |
 | `fuga export <task-id> [--force]` | 刷新 `delivery.md` 与经过 Tree SHA 校验的 `candidate.patch` |
 | `fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]` | 启动按需前台 Web 控制台与飞书长连接服务 |
 
