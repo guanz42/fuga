@@ -1,0 +1,24 @@
+{
+  "default_test_cmd": "go test -race -v ./...",
+  "hooks": {
+    "pre_context": [
+      {
+        "name": "ket-context",
+        "cmd": "ket context --files \"${FUGA_TARGET_FILES:-**}\" --max-bytes 16384",
+        "on_error": "warn"
+      }
+    ],
+    "pre_code_review": [
+      {
+        "name": "ket-diff-context",
+        "cmd": "ket context --base \"$FUGA_BASE_SHA\" --head \"$FUGA_CHECKPOINT_SHA\" --max-bytes 16384",
+        "on_error": "warn"
+      },
+      {
+        "name": "ket-check",
+        "cmd": "ket check --base \"$FUGA_BASE_SHA\" --head \"$FUGA_CHECKPOINT_SHA\"",
+        "on_error": "warn"
+      }
+    ]
+  }
+}

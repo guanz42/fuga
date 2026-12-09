@@ -1,0 +1,53 @@
+---
+status: active
+paths:
+  - "internal/provider/**"
+verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
+tags:
+  - provider-governance
+summary: "Codex/Claude 适配、模型身份准入与复核、进程组生命周期与 Agent 调用预算"
+---
+
+# 能力规则 — provider-governance
+
+## 适用范围与状态流转
+
+覆盖 `Provider` 接口、Codex/Claude 适配、角色准入、模型身份冻结与复核、进程组启动/终止，以及持久化调用预算。
+
+引擎只依赖角色能力与标准化结果，不依赖具体 CLI。后端在编译期注册，适配器负责命令、权限映射、产物提取与身份归一化；引擎负责选择角色、预占额度、复核身份与准入。
+
+## 决策表
+
+| 场景 ID | 触发条件 | 预期行为 / 待确认内容 | 来源 / Q-ID |
+| --- | --- | --- | --- |
+| `distinct-admission` | `identity=distinct_known`, `moment=admission` | 首次业务调用前分别只读探测开发与评审后端，记录后端、版本、请求模型、归一化实际模型与可信元数据来源；双方身份明确且不同时冻结到任务，并校验角色能力（开发可写、评审只读）。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `distinct-execution` | `identity=distinct_known`, `moment=execution` | 每次调用复核实际身份与冻结值；一致才允许该阶段产物入账为有效证据，并记录本次实际模型、会话标识与可空用量。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `same-admission` | `identity=same_model`, `moment=admission` | 双方实际模型相同即拒绝任务初始化或角色分配，退出 `2`；不得以不同后端名或提示正文自述冒充异构。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `same-execution` | `identity=same_model`, `moment=execution` | 执行时发现与对方模型相同，保留原始日志并暂停当前阶段，相关产物不入账为有效证据；可写调用已改动副本时隔离该次改动并恢复阶段前候选。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `unknown-admission` | `identity=unknown`, `moment=admission` | 缺少可信元数据、出现多个不可唯一归属模型或无法排除同一模型时视为未知，拒绝准入并退出 `2`。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `unknown-execution` | `identity=unknown`, `moment=execution` | 状态保留 `unknown`，产物不得作为有效阶段证据；保留原始日志与可空用量，暂停等待人工排查，禁止猜测模型或费用。 | `docs/TECH_DESIGN.md` §3.1、FR-12 |
+| `drifted-admission` | `identity=drifted`, `moment=admission` | 已有冻结身份时重新探测结果不一致，拒绝继续并要求确认配置或新建任务；改变模型组合不得沿用旧任务。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `drifted-execution` | `identity=drifted`, `moment=execution` | 预检后执行路由漂移时，本次调用产物不入账；保留日志、恢复阶段前候选并暂停。后续恢复须满足原身份约束。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+
+## 边界与异常
+
+- **进程组生命周期：** 启动前原子记录 `attempt_id`、系统启动标识与 `LAUNCHING`；使用 `SysProcAttr{Setpgid: true}` 启动，成功登记 `pid/pgid` 为 `RUNNING`。终止时向整组发送 `TERM`，宽限期后仍存活则 `KILL` 并限时复核；仅 `ESRCH` 表示组不存在，权限错误等归入 `UNKNOWN`。
+- **启动登记失败：** `Start` 成功后若持久化登记失败，立即终止新组、回收子进程并复核退出；无法持久化结果时保留预登记，恢复按未知处理。
+- **调用预算：** 每次探测、生成、评审与重试都占一次额度；在同一次启动预登记中持久增加计数。已预占额度在启动失败或中断后保留，不自动返还。
+- **用量诚实：** 未知 Token 或费用记 `null`/`unknown`；不得从提示正文、模型自述或 hooks 同名字段推断可信身份。
+- **适配器输出：** Codex 产物读取 `-o` 文件，严禁从可能混入 hooks 日志的 stdout 解析 JSON；Claude 解析末行 JSON envelope（模型身份仅取 `modelUsage` 唯一归一化模型）。
+- **CLI 版本准入粒度：** 后端准入采用经验证的最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`）+ 必需权限参数组合 + 首次探测可信元数据可解析校验，实测版本号原样冻结写入 `state.json`；不锁死 patch 版本，若升级破坏元数据格式则按 `unknown` Fail-Closed 拦截（见 [Q-004](../questions/Q-004.md)）。
+- **评审模型字段对齐：** Prompt 向 Reviewer 明确注入冻结的归一化 `ActualModel`，报告校验保持精确字符串匹配，避免路由前缀或上下文后缀导致误拒。
+
+## 跨能力约束
+
+- 为 `workflow-orchestration` 提供角色能力、调用预算与阶段结果。
+- 向 `task-state-recovery` 提供进程状态与尝试记录。
+- 为 `workspace-integrity` 提供“可写调用是否改动副本”的事实，用于隔离与还原。
+- 评审报告的有效性由 `report-validation` 判定，身份不符时不得补签。
+
+## 来源与未知项
+
+- **权威来源（`written`）：** [docs/TECH_DESIGN.md](../../docs/TECH_DESIGN.md)、[docs/PRD.md](../../docs/PRD.md)、[AGENTS.md](../../AGENTS.md)、[Q-004](../questions/Q-004.md)（已确认并回写）。
+
+原规则维护者 guanz42。v2 核对日期 2026-12-06。

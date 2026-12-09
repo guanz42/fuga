@@ -2,7 +2,7 @@
 
 **项目名称**：Fuga（赋格）｜**CLI 命令**：`fuga`｜**当前版本基线**：v0.3
 **配套技术方案**：[TECH_DESIGN.md](TECH_DESIGN.md)｜**macOS 托管示例**：[LAUNCHD_EXAMPLE.md](LAUNCHD_EXAMPLE.md)｜**品牌规范**：[brand/BRAND.md](brand/BRAND.md)
-**关键架构与产品决策**：[ADR-001](../.ket/decisions/ADR-001.md) · [ADR-002](../.ket/decisions/ADR-002.md) · [Q-001](../.ket/questions/Q-001.md)–[Q-009](../.ket/questions/Q-009.md)
+**关键架构与产品决策**：[ADR-002](../.ket/decisions/002-edge-dependencies.md) · [ADR-003](../.ket/decisions/003-ket-v3-migration.md) · [Q-001](../.ket/questions/Q-001.md)–[Q-009](../.ket/questions/Q-009.md)
 
 ---
 

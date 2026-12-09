@@ -2,7 +2,7 @@
 
 **对应需求基线**：[PRD.md](PRD.md)（v0.3）｜**macOS 托管示例**：[LAUNCHD_EXAMPLE.md](LAUNCHD_EXAMPLE.md)
 **运行环境**：macOS · Git 2.50+ · Go 1.22+。CLI 后端准入门槛为最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`），实测版本号由 `Probe` 原样冻结到 `state.json`（见 [Q-004](../.ket/questions/Q-004.md)）。
-**关联决策**：[ADR-001](../.ket/decisions/ADR-001.md) · [ADR-002](../.ket/decisions/ADR-002.md) · [Q-001](../.ket/questions/Q-001.md)–[Q-009](../.ket/questions/Q-009.md)
+**关联决策**：[ADR-002](../.ket/decisions/002-edge-dependencies.md) · [ADR-003](../.ket/decisions/003-ket-v3-migration.md) · [Q-001](../.ket/questions/Q-001.md)–[Q-009](../.ket/questions/Q-009.md)
 
 ---
 

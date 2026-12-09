@@ -4,11 +4,11 @@
 
 ## 1. KET 工作流入口
 
-本仓库使用 KET v2（`schema_version: 2`）管理能力规则、待决问题（`Q-ID`）、ADR 与迭代上下文（配置见 `.ket/ket.json`，导航见 `.ket/README.md`；Codex 入口为 `.agents/skills/ket/SKILL.md`）。
+本仓库使用 KET v3（CLI `0.3.0`）管理项目规则、ADR 和 Q-ID。知识导航见 `docs/KET.md`，Codex 入口为 `.agents/skills/ket/SKILL.md`。
 
-- **按场景加载 Skill**：评审读 `.agents/skills/ket/references/review.md`；研发与缺口跟踪读 `.agents/skills/ket/references/development.md`；知识回写与收尾读 `.agents/skills/ket/references/knowledge.md`。
-- **迭代命名**：新建迭代统一使用 `NNN-<主题>`（`001–999`，如 `002-t2-2-provider`），通过 `ket task init <NNN-slug>` 创建并用 `ket context --task <NNN-slug> --format markdown` 加载上下文。
-- **来源纪律**：仅以 `recorded`（`written`/`oral_recorded`）规则和已采纳 ADR 为权威依据；AI 新提出的缺口必须标为 `ai_draft`，不得伪造正式产品答复。
+- **加载上下文**：按目标文件运行 `ket context --files 'path/a.go,path/b.go'`，按工作区变更运行 `ket context --worktree`，按评审区间运行 `ket context --base BASE --head HEAD`。
+- **维护知识**：规则、ADR 和 Q-ID 各用一篇 Markdown，路由声明在文档的 `paths` 中。用 `ket add rule`、`ket add adr` 或 `ket add q` 建档。
+- **来源纪律**：以固定 Git 提交中经确认的 `active` 规则与 ADR 为权威依据。未确认的规则和 ADR 保持 `draft`，待确认行为登记为 `open` Q-ID，只有可追溯的实际答复才能转为 `resolved`。
 
 ## 2. 架构与安全红线
 
@@ -20,4 +20,4 @@
 
 ## 3. 验证命令
 
-- 改动 Go 代码时运行 `go vet ./...` 与 `go test -race ./...`；改动 `.ket/` 时运行 `ket validate`。
+- 改动 Go 代码时运行 `go vet ./...` 与 `go test -race ./...`；改动 `.ket/` 时运行 `ket check --worktree`。

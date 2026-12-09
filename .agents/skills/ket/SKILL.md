@@ -1,25 +1,23 @@
 ---
 name: ket
-description: 在 KET 项目中评审需求、设计或变更，按项目规则推进研发任务，跟踪 Q-ID，或把已确认的结论写回能力规则、数据契约或 ADR。也适用于用户明确要求为 Git 项目接入 KET。
+description: 在 Git 项目中按目标路径加载 KET v3 知识，检查规则、ADR 和待决问题，或将可复用的项目结论写入 .ket/。
 ---
 
 # KET 项目工作流
 
-受支持的 CLI 为 `ket 0.1.0`。在目标 Git 工作树运行 `ket version` 和 `ket doctor --json`，检查版本、顶层 `schema_version: 2` 和知识根发现行为。若命令缺失或不兼容，先停止拉取、构建和安装，说明所需能力并请用户提供兼容的 CLI，或确认源码提交与可执行文件目录。仅在用户确认后安装并重试。
+在项目的 Git 工作树中用 `ket version` 确认使用 v3 CLI（`0.3.0`）。项目知识位于 Git 工作树根的 `.ket/`。需要指定其他工作树时使用 `--root DIR` 或 `KET_ROOT`。
 
-- `READY` 或 `NEEDS_MAPPING` 表示已有已提交配置。以 `result.target_root` 为知识根，通常是仓库根下的 `.ket/`。使用同一个工作目录及 `--root` 或 `KET_ROOT` 选择运行后续命令。所需外部仓库未映射时，先按 doctor 诊断处理。
-- `CONFIG_WORKTREE_ONLY` 表示配置只存在于工作树，尚无可供固定上下文或基线校验使用的已提交基线。使用 `result.target_root`，先运行 `ket validate --json`，按 Knowledge 工作流检查并提交初始配置。提交前可审阅工作树草案，但不得把未提交规则当作已记录权威依据，也不要运行依赖已提交基线的 `ket context` 或 `--scope baseline`。
-- `NOT_INITIALIZED` 时，先检查仓库根是否存在 `.ket/ket.json`。若存在，按 CLI 不兼容处理，不重新初始化。否则仅在用户要求接入工作树时运行 `ket setup --dry-run --project-id <id> --json`，确认预览后用同一项目 ID 运行 `ket setup --yes --project-id <id> --json`，再运行 doctor。普通评审或开发请求遇到未接入仓库时，只说明当前可用证据和接入选项。
-- 遇到配置冲突、Git 不可用或诊断错误时，先处理相应诊断，再使用知识根。
+## 初始化与维护
 
-以下路径相对于本 Skill 目录。按意图读取工作流，并根据项目说明和 `ket.json` 的 `knowledge.entrypoints` 补充项目约定。
+- 用户要求接入项目时运行 `ket init`。初始化会创建目录，在空规则目录生成一份草稿。现有 v2 项目需要先转换为 v3 单文件格式。
+- 新建规则执行 `ket add rule <slug> --paths 'src/**' --draft`。新建 ADR 用 `ket add adr <slug> --paths 'src/**' --draft`。新建待确认问题用 `ket add q <slug> --paths 'src/**'`。
+- 对可复用结论记录适用条件和可追溯来源，使用简体中文撰写本仓知识。由用户或权威来源确认后将规则或 ADR 设为 `active`。开放问题记录触发条件和待确认行为，落定后更新长期规则并将问题设为 `resolved`。
+- 用 `ket ls --status open`、`ket ls --status draft` 或 `ket ls --tag TAG` 查看相关记录。
 
-| 用户意图 | 读取 |
-| --- | --- |
-| 评审需求、设计或变更 | [Review](references/review.md) |
-| 研发任务、登记缺口或核对答复 | [Development](references/development.md) |
-| 建库、更新规则或契约、起草 ADR、回写结论或收尾 | [Knowledge](references/knowledge.md) |
+## 开发与评审
 
-评审有对应任务时，用 `ket context --task <slug> --format markdown` 加载关联知识，再按 Review 工作流检查。没有任务且请求仅需评审意见时，固定 `result.head_revision` 或用户指定的完整提交 SHA，运行 `ket validate --scope baseline --knowledge-rev <SHA> --as-of <YYYY-MM-DD> --json`。通过 `git show <SHA>:<knowledge_prefix>/<path>` 读取该提交中的规则、ADR 和来源。`worktree_dirty: true` 时尤其不得把工作树文件当作该固定提交的权威内容，并在答复中说明核对范围。需要建立任务工作区时按 Development 工作流初始化。
-
-以固定 Git 提交下有来源的 `recorded` 规则和已采纳 ADR 为评审依据。将 Agent 提出的缺口标记为 `ai_draft`，附触发条件、基线证据和待确认行为，由项目负责人拍板。
+- 已知目标文件用 `ket context --files 'src/a.go,src/b.go'`。全局规则用 `ket context --files '**'`。
+- 当前修改用 `ket context --worktree`。提交区间用 `ket context --base BASE --head HEAD`。用 `--rev SHA` 固定知识版本，用 `--max-bytes N` 控制输出。机器调用可加 `--json` 读取同一份 Markdown 和结构化结果。
+- `AUTHORITATIVE` 仅包含固定提交中状态为 `active` 的规则和 ADR。查看建议时加 `--include-drafts`，将提交中的草稿及工作树改动作为候选证据。用 `OPEN_QUESTIONS` 定位风险，用 `Omitted (budget)` 定位需单独读取的文档。
+- 变更后用 `ket check --worktree` 检查结构、过期和影响范围。复核后可更新对应规则的 `verified_at`。`ket check --strict` 将过期和开放问题升级为失败。
+- Git 提交和评审走项目原有流程。

@@ -217,6 +217,19 @@ fuga resume <task-id>
 - 每条命令默认限时 30 秒（可设为 1–120 秒），注入 Prompt 的输出默认限 16 KiB（可设为 256–65536 字节）。完整 stdout、stderr 保存在 `v<N>/hooks/`。`on_error` 默认 `warn`，设为 `fail` 会在检查失败时暂停任务。
 - 钩子在隔离副本 `repo/` 中由 `/bin/sh` 以当前用户权限运行，继承环境变量，并额外获得 `FUGA_TASK_ID`、`FUGA_STAGE`、`FUGA_BASE_SHA`、`FUGA_CHECKPOINT_SHA` 和 `FUGA_REPO_DIR`。仅对受信任的配置启用钩子。工作区检查通过 Git 检测变更，进程权限由当前用户决定。
 
+#### 与 KET v3 联动
+
+Fuga 的[项目知识库](KET.md)和根目录 [.fuga.json](../.fuga.json) 使用 KET v3。确保 `PATH` 能找到 KET v3（CLI `0.3.0`），并使用包含 v3 知识文档的 Git 提交作为 `--base`，供隔离副本读取。其他 KET v3 仓库也可以复用这份钩子配置。
+
+```bash
+fuga init . --base HEAD --template feature --design \
+  --goal-file /path/to/goal.md --decision-file /path/to/decision.md \
+  --env 'FUGA_TARGET_FILES=internal/engine/hooks.go,internal/state/state.go'
+fuga run <task-id>
+```
+
+`pre_context` 按 `FUGA_TARGET_FILES` 读取规则，省略时用 `**` 匹配[全局约束](../.ket/rules/global-conventions.md)。`pre_code_review` 按基础提交到当前 checkpoint 的变更范围运行 `ket context` 和 `ket check`。模板对 KET 错误采用 `warn`，记录诊断后继续流程。
+
 ### 3.4 环境变量
 
 推荐通过环境变量注入敏感凭据，避免明文落盘：

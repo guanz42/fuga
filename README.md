@@ -18,7 +18,7 @@ v0.1 首版按角色接入 Codex 和 Claude Code；其他 Coding Agent 可通过
 - macOS `launchd` 前台托管示例：[docs/LAUNCHD_EXAMPLE.md](docs/LAUNCHD_EXAMPLE.md)
 - 品牌设计规范：[docs/brand/BRAND.md](docs/brand/BRAND.md)
 - Agent 协作开发约束：[AGENTS.md](AGENTS.md)
-- 研发知识与任务上下文（KET v2）：[.ket/README.md](.ket/README.md)
+- 研发知识与变更上下文（KET v3）：[docs/KET.md](docs/KET.md)
 
 ## 品牌资产
 
