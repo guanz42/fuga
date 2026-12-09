@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "task_slug": "015-readonly-hooks",
+  "title": "通用只读命令钩子",
+  "source_type": "unspecified",
+  "source": null,
+  "owner": null,
+  "status": "closed",
+  "stages": [],
+  "knowledge_base_sha": "000f7b89433f276b826b258fcceda205ad3375d6",
+  "repositories": [
+    {
+      "id": "main"
+    }
+  ],
+  "related_capabilities": [
+    "workflow-orchestration",
+    "workspace-integrity",
+    "task-state-recovery",
+    "provider-governance"
+  ],
+  "closure": {
+    "disposition": "no_update_needed",
+    "summary": "钩子复用既有进程守卫与快照证据规则，配置和执行边界已补入使用指南。"
+  }
+}

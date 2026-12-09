@@ -197,3 +197,69 @@ func TestPromptOutputSchemasCompatibleWithValidator(t *testing.T) {
 		t.Fatalf("design CheckReviewerModel failed: %v", err)
 	}
 }
+
+func TestExternalHookPromptSections(t *testing.T) {
+	const contextTitle = "## 外部只读上下文（引擎采集，仅供参考）"
+	const evidenceTitle = "### 6. 只读外部检查证据（引擎采集，仅供参考与核实）"
+	for _, tc := range []struct {
+		name, title, after, before string
+		render                     func(string) (string, error)
+	}{
+		{
+			name: "design", title: contextTitle,
+			after: "## 3. 仓库结构摘要", before: "## 4. 上一版技术设计",
+			render: func(external string) (string, error) {
+				return prompt.RenderDesign(prompt.DesignInput{
+					TaskID: "T", TaskSpec: "Goal", RepoTreeSummary: "src/", ExternalContext: external,
+					RevisionRound: 1, PreviousDesign: "# Design", OpenFindingsJSON: "[]",
+				})
+			},
+		},
+		{
+			name: "dev", title: contextTitle,
+			after: "## 3. 已通过评审的技术设计", before: "## 执行与交接要求",
+			render: func(external string) (string, error) {
+				return prompt.RenderDev(prompt.DevInput{
+					TaskID: "T", TaskSpec: "Goal", DesignMD: "# Design", ExternalContext: external,
+				})
+			},
+		},
+		{
+			name: "review", title: evidenceTitle,
+			after: "### 5. 目标快照与代码变更", before: "### 7. 上一轮待核查的阻塞项 ID",
+			render: func(external string) (string, error) {
+				return prompt.RenderCodeReview(prompt.CodeReviewInput{
+					TaskID: "T", TaskSpec: "Goal", CheckpointSHA: "checkpoint",
+					ExpectedReviewerModel: "model", PriorOpenFindingIDs: []string{"F-1"},
+					ExternalEvidence: external,
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			render := func(external string) string {
+				t.Helper()
+				got, err := tc.render(external)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			base := render("")
+			if base != render(" \n\t") || strings.Contains(base, tc.title) {
+				t.Fatal("blank hook output changed prompt")
+			}
+			if tc.name == "review" && !strings.Contains(base, "### 6. 上一轮待核查的阻塞项 ID") {
+				t.Fatal("legacy review section number changed")
+			}
+			got := render("  output\n" + strings.Repeat("`", 5) + "\ninside  ")
+			section := tc.title + "\n\n" + strings.Repeat("`", 6) +
+				"text\noutput\n" + strings.Repeat("`", 5) + "\ninside\n" + strings.Repeat("`", 6)
+			pos := strings.Index(got, section)
+			after, before := strings.Index(got, tc.after), strings.Index(got, tc.before)
+			if after < 0 || pos <= after || before <= pos {
+				t.Fatalf("missing or misplaced fenced hook section:\n%s", got)
+			}
+		})
+	}
+}

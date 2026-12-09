@@ -151,6 +151,7 @@ func WriteDelivery(taskDir string, st state.TaskState, changes string) error {
 		out.WriteString("No verification result is recorded for the candidate.\n")
 	}
 
+	writeExternalChecks(&out, st)
 	out.WriteString("\n## Attempt history and usage\n\n")
 	writeAttempts(&out, st)
 	if st.QualityStatus != state.QualityPassed {
@@ -175,6 +176,30 @@ func WriteDelivery(taskDir string, st state.TaskState, changes string) error {
 		return closeErr
 	}
 	return os.Rename(f.Name(), filepath.Join(taskDir, "delivery.md"))
+}
+
+func writeExternalChecks(out *strings.Builder, st state.TaskState) {
+	if st.CheckpointSHA == "" {
+		return
+	}
+	var headingWritten bool
+	for _, hook := range st.Evidence.PreReviewHooks {
+		if hook.CheckpointSHA != st.CheckpointSHA {
+			continue
+		}
+		if !headingWritten {
+			out.WriteString("\n## External checks\n\n")
+			headingWritten = true
+		}
+		fmt.Fprintf(
+			out, "- `%s`: exit_code = %d, duration_ms = %d, truncated = %t ([log](%s))",
+			hook.Name, hook.ExitCode, hook.DurationMS, hook.Truncated, hook.LogPath,
+		)
+		if hook.Tampered || hook.Warn != "" {
+			fmt.Fprintf(out, ", warn = %q", hook.Warn)
+		}
+		out.WriteByte('\n')
+	}
 }
 
 func writeAttempts(out *strings.Builder, st state.TaskState) {

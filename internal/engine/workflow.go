@@ -96,16 +96,24 @@ func (e *Engine) runDesignStage(
 	allocateRevision bool,
 ) (string, error) {
 	repoDir := filepath.Join(taskDir, "repo")
-	beforeRepoSnap, err := gitops.WorkspaceSnapshot(repoDir, cfg.IgnoreBuildGlobs)
-	if err != nil {
-		return "", fmt.Errorf("snapshot repo before design: %w", err)
-	}
 
 	// Capture previous design and open blocking findings before version bump (when revising).
 	var prevDesign, openFindingsJSON string
 	revRound := st.PendingDesignRevision
 	if allocateRevision && revRound == 0 {
 		revRound = st.DesignRevisionCount + 1
+	}
+	var externalContext string
+	if revRound == 0 && len(cfg.Hooks.PreContext) > 0 {
+		var err error
+		externalContext, err = e.runStageHooks(ctx, taskDir, st, cfg, state.StageDesign)
+		if err != nil {
+			return "", err
+		}
+	}
+	beforeRepoSnap, err := gitops.WorkspaceSnapshot(repoDir, cfg.IgnoreBuildGlobs)
+	if err != nil {
+		return "", fmt.Errorf("snapshot repo before design: %w", err)
 	}
 	if revRound > 0 {
 		if st.ActiveDesignPath != "" {
@@ -142,6 +150,7 @@ func (e *Engine) runDesignStage(
 		TaskID:           st.TaskID,
 		TaskSpec:         taskSpec,
 		DecisionMD:       decisionMD,
+		ExternalContext:  externalContext,
 		DesignOutputPath: designRelPath,
 		PreviousDesign:   prevDesign,
 		OpenFindingsJSON: openFindingsJSON,
@@ -517,6 +526,14 @@ func (e *Engine) runDevOrFixStage(
 		openFindingsJSON = extractOpenFindingsJSON(filepath.Join(taskDir, st.Evidence.CodeReview.ReportPath), st, state.StageReview, st.Evidence.CodeReview)
 	}
 
+	var externalContext string
+	if !st.EnableDesignStage && revRound == 0 && len(cfg.Hooks.PreContext) > 0 {
+		var err error
+		externalContext, err = e.runStageHooks(ctx, taskDir, st, cfg, state.StageDev)
+		if err != nil {
+			return "", err
+		}
+	}
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageDev,
 		consumeAgentBudget: true,
@@ -560,12 +577,13 @@ func (e *Engine) runDevOrFixStage(
 		})
 	} else {
 		renderedPrompt, err = prompt.RenderDev(prompt.DevInput{
-			TaskID:      st.TaskID,
-			TaskSpec:    taskSpec,
-			DecisionMD:  decisionMD,
-			DesignMD:    designMD,
-			BaseSHA:     st.BaseSHA,
-			HandoffPath: handoffRelPath,
+			TaskID:          st.TaskID,
+			TaskSpec:        taskSpec,
+			DecisionMD:      decisionMD,
+			DesignMD:        designMD,
+			ExternalContext: externalContext,
+			BaseSHA:         st.BaseSHA,
+			HandoffPath:     handoffRelPath,
 		})
 	}
 	if err != nil {
@@ -695,6 +713,10 @@ func (e *Engine) runCodeReviewStage(
 		return "", newBlockedErr(CodeTamperDetected, "workspace inconsistent with checkpoint before review:\n"+diffBefore, nil)
 	}
 
+	externalEvidence, err := e.runStageHooks(ctx, taskDir, st, cfg, state.StageReview)
+	if err != nil {
+		return "", err
+	}
 	diffText, err := gitops.DiffRange(repoDir, st.BaseSHA, st.CheckpointSHA)
 	if err != nil {
 		return "", err
@@ -733,6 +755,7 @@ func (e *Engine) runCodeReviewStage(
 		CheckpointSHA:         st.CheckpointSHA,
 		DiffText:              diffText,
 		DiffTruncated:         diffTruncated,
+		ExternalEvidence:      externalEvidence,
 		ExpectedReviewerModel: st.Models.Review.ActualModel,
 		PriorOpenFindingIDs:   priorOpen,
 	})

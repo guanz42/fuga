@@ -12,6 +12,7 @@ type DesignInput struct {
 	TaskSpec         string
 	DecisionMD       string
 	RepoTreeSummary  string
+	ExternalContext  string
 	DesignOutputPath string
 	PreviousDesign   string
 	OpenFindingsJSON string
@@ -33,12 +34,13 @@ type DesignReviewInput struct {
 
 // DevInput holds inputs for rendering the initial implementation prompt.
 type DevInput struct {
-	TaskID      string
-	TaskSpec    string
-	DecisionMD  string
-	DesignMD    string
-	BaseSHA     string
-	HandoffPath string
+	TaskID          string
+	TaskSpec        string
+	DecisionMD      string
+	DesignMD        string
+	ExternalContext string
+	BaseSHA         string
+	HandoffPath     string
 }
 
 // CodeReviewInput holds strictly independent inputs for rendering the code review prompt.
@@ -52,6 +54,7 @@ type CodeReviewInput struct {
 	CheckpointSHA         string
 	DiffText              string
 	DiffTruncated         bool
+	ExternalEvidence      string
 	ExpectedReviewerModel string
 	PriorOpenFindingIDs   []string
 }
@@ -105,6 +108,11 @@ func RenderDesign(in DesignInput) (string, error) {
 	if strings.TrimSpace(in.RepoTreeSummary) != "" {
 		sb.WriteString("## 3. 仓库结构摘要（只读参考）\n\n")
 		sb.WriteString(fenceBlock("text", strings.TrimSpace(in.RepoTreeSummary)))
+		sb.WriteString("\n\n")
+	}
+	if external := strings.TrimSpace(in.ExternalContext); external != "" {
+		sb.WriteString("## 外部只读上下文（引擎采集，仅供参考）\n\n")
+		sb.WriteString(fenceBlock("text", external))
 		sb.WriteString("\n\n")
 	}
 
@@ -250,6 +258,11 @@ func RenderDev(in DevInput) (string, error) {
 		sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.DesignMD)))
 		sb.WriteString("\n\n")
 	}
+	if external := strings.TrimSpace(in.ExternalContext); external != "" {
+		sb.WriteString("## 外部只读上下文（引擎采集，仅供参考）\n\n")
+		sb.WriteString(fenceBlock("text", external))
+		sb.WriteString("\n\n")
+	}
 
 	sb.WriteString("## 执行与交接要求（必须严格遵守）\n\n")
 	sb.WriteString("1. **边界纪律**：仅修改当前工作目录（隔离仓库副本）内的文件，不得执行 `git push` 或修改仓库外部文件；无需手动 `git commit`（引擎会在你完成后自动创建 checkpoint commit）。\n")
@@ -321,8 +334,15 @@ func RenderCodeReview(in CodeReviewInput) (string, error) {
 	sb.WriteString(fenceBlock("diff", in.DiffText))
 	sb.WriteString("\n\n")
 
+	priorSection := 6
+	if external := strings.TrimSpace(in.ExternalEvidence); external != "" {
+		sb.WriteString("### 6. 只读外部检查证据（引擎采集，仅供参考与核实）\n\n")
+		sb.WriteString(fenceBlock("text", external))
+		sb.WriteString("\n\n")
+		priorSection++
+	}
 	if len(in.PriorOpenFindingIDs) > 0 {
-		sb.WriteString("### 6. 上一轮待核查的阻塞项 ID（请独立验证当前快照是否已修复）\n\n")
+		fmt.Fprintf(&sb, "### %d. 上一轮待核查的阻塞项 ID（请独立验证当前快照是否已修复）\n\n", priorSection)
 		sb.WriteString("- " + strings.Join(in.PriorOpenFindingIDs, ", ") + "\n\n")
 	}
 

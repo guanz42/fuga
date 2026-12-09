@@ -884,10 +884,11 @@ func TestInvalidateFromStagePreservesPatchOnTestOnly(t *testing.T) {
 			StageTest:         true,
 		},
 		Evidence: EvidenceState{
-			DesignReview: &ReviewEvidence{AttemptID: "dr-1", TargetHash: "dh-1", Valid: true},
-			CodeReview:   &ReviewEvidence{AttemptID: "cr-1", TargetHash: "sha-v2", Valid: true},
-			Test:         &TestEvidence{AttemptID: "t-1", CheckpointSHA: "sha-v2", Passed: true},
-			Patch:        &PatchEvidence{CheckpointSHA: "sha-v2", CheckpointTree: "tree-v2", Attempted: true, Verified: true},
+			DesignReview:   &ReviewEvidence{AttemptID: "dr-1", TargetHash: "dh-1", Valid: true},
+			CodeReview:     &ReviewEvidence{AttemptID: "cr-1", TargetHash: "sha-v2", Valid: true},
+			PreReviewHooks: []HookEvidence{{Name: "check", CheckpointSHA: "sha-v2"}},
+			Test:           &TestEvidence{AttemptID: "t-1", CheckpointSHA: "sha-v2", Passed: true},
+			Patch:          &PatchEvidence{CheckpointSHA: "sha-v2", CheckpointTree: "tree-v2", Attempted: true, Verified: true},
 		},
 	}
 
@@ -898,6 +899,9 @@ func TestInvalidateFromStagePreservesPatchOnTestOnly(t *testing.T) {
 	}
 	if !st.CompletedStages[StageReview] || st.Evidence.CodeReview == nil {
 		t.Errorf("StageReview completion and CodeReview evidence must be preserved")
+	}
+	if len(st.Evidence.PreReviewHooks) != 1 {
+		t.Errorf("hook evidence must be preserved on StageTest invalidation")
 	}
 	if st.Evidence.Test != nil {
 		t.Errorf("Test evidence must be cleared on StageTest invalidation")
@@ -910,6 +914,9 @@ func TestInvalidateFromStagePreservesPatchOnTestOnly(t *testing.T) {
 	st.InvalidateFromStage(StageReview)
 	if st.Evidence.CodeReview != nil || st.Evidence.Patch != nil {
 		t.Errorf("StageReview invalidation must clear CodeReview and Patch evidence")
+	}
+	if st.Evidence.PreReviewHooks != nil {
+		t.Errorf("StageReview invalidation must clear hook evidence")
 	}
 }
 

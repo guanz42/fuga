@@ -50,6 +50,35 @@ const (
 	MaxPollIntervalMS = 30000
 )
 
+const (
+	DefaultHookTimeoutSec     = 30
+	MaxHookTimeoutSec         = 120
+	DefaultHookMaxOutputBytes = 16 * 1024
+	MaxHookMaxOutputBytes     = 64 * 1024
+	HookOnErrorWarn           = "warn"
+	HookOnErrorFail           = "fail"
+)
+
+type HookSpec struct {
+	Name           string `json:"name"`
+	Cmd            string `json:"cmd"`
+	TimeoutSec     int    `json:"timeout_sec,omitempty"`
+	MaxOutputBytes int    `json:"max_output_bytes,omitempty"`
+	OnError        string `json:"on_error,omitempty"`
+}
+
+type HooksConfig struct {
+	PreContext    []HookSpec `json:"pre_context,omitempty"`
+	PreCodeReview []HookSpec `json:"pre_code_review,omitempty"`
+}
+
+type partialHooksView struct {
+	PreContext    *[]HookSpec `json:"pre_context"`
+	PreCodeReview *[]HookSpec `json:"pre_code_review"`
+}
+
+var hookNameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
 // Config holds merged Fuga settings from defaults, ~/.fuga/config.json, and <repo>/.fuga.json.
 type Config struct {
 	RunsRoot          string         `json:"runs_root"`
@@ -62,6 +91,7 @@ type Config struct {
 	DevProvider       ProviderConfig `json:"dev_provider"`
 	ReviewProvider    ProviderConfig `json:"review_provider"`
 	Remote            RemoteConfig   `json:"remote,omitempty"`
+	Hooks             HooksConfig    `json:"hooks,omitempty"`
 }
 
 // Default returns the built-in default configuration matching docs/TECH_DESIGN.md §2.2.
@@ -180,6 +210,7 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 			TestEvidenceRegex *string              `json:"test_evidence_regex"`
 			DevProvider       *partialProviderView `json:"dev_provider"`
 			ReviewProvider    *partialProviderView `json:"review_provider"`
+			Hooks             *partialHooksView    `json:"hooks"`
 		}
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
@@ -216,6 +247,14 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		}
 		if projectView.ReviewProvider != nil {
 			projectView.ReviewProvider.mergeInto(&cfg.ReviewProvider)
+		}
+		if hooks := projectView.Hooks; hooks != nil {
+			if hooks.PreContext != nil {
+				cfg.Hooks.PreContext = *hooks.PreContext
+			}
+			if hooks.PreCodeReview != nil {
+				cfg.Hooks.PreCodeReview = *hooks.PreCodeReview
+			}
 		}
 		return nil
 	}
@@ -296,6 +335,36 @@ func (c Config) Validate() error {
 	}
 	if c.Remote.PollInterval != 0 && (c.Remote.PollInterval < MinPollIntervalMS || c.Remote.PollInterval > MaxPollIntervalMS) {
 		return fmt.Errorf("invalid remote.poll_interval_ms %d: must be within [%d, %d]", c.Remote.PollInterval, MinPollIntervalMS, MaxPollIntervalMS)
+	}
+	if err := validateHooks("pre_context", c.Hooks.PreContext); err != nil {
+		return err
+	}
+	return validateHooks("pre_code_review", c.Hooks.PreCodeReview)
+}
+
+func validateHooks(stage string, hooks []HookSpec) error {
+	seen := make(map[string]bool, len(hooks))
+	for i, hook := range hooks {
+		var problem string
+		name := strings.ToLower(hook.Name)
+		switch {
+		case !hookNameRE.MatchString(hook.Name):
+			problem = "name must match " + hookNameRE.String()
+		case seen[name]:
+			problem = "duplicate name (case-insensitive)"
+		case strings.TrimSpace(hook.Cmd) == "":
+			problem = "cmd must not be empty"
+		case hook.TimeoutSec < 0 || hook.TimeoutSec > MaxHookTimeoutSec:
+			problem = fmt.Sprintf("timeout_sec must be 0 or within [1, %d]", MaxHookTimeoutSec)
+		case hook.MaxOutputBytes != 0 && (hook.MaxOutputBytes < 256 || hook.MaxOutputBytes > MaxHookMaxOutputBytes):
+			problem = fmt.Sprintf("max_output_bytes must be 0 or within [256, %d]", MaxHookMaxOutputBytes)
+		case hook.OnError != "" && hook.OnError != HookOnErrorWarn && hook.OnError != HookOnErrorFail:
+			problem = `on_error must be "warn" or "fail" (empty defaults to "warn")`
+		}
+		if problem != "" {
+			return fmt.Errorf("invalid hooks.%s[%d] (%q): %s", stage, i, hook.Name, problem)
+		}
+		seen[name] = true
 	}
 	return nil
 }

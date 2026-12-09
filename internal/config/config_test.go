@@ -336,3 +336,108 @@ func TestRemotePollIntervalBounds(t *testing.T) {
 		t.Errorf("PollInterval 200 should be valid: %v", err)
 	}
 }
+
+func TestLoadHooksMergesListsIndependently(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	global := `{"hooks":{
+		"pre_context":[{"name":"context","cmd":"echo context"}],
+		"pre_code_review":[{"name":"review","cmd":"echo review"}]
+	}}`
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(global), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, project, wantContext, wantReview string
+	}{
+		{name: "inherit", project: `{"hooks":{}}`, wantContext: "context", wantReview: "review"},
+		{name: "clear context", project: `{"hooks":{"pre_context":[]}}`, wantReview: "review"},
+		{
+			name:        "replace review",
+			project:     `{"hooks":{"pre_code_review":[{"name":"local","cmd":"echo local"}]}}`,
+			wantContext: "context",
+			wantReview:  "local",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(tc.project), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(got []HookSpec, want string) {
+				t.Helper()
+				if want == "" && len(got) == 0 {
+					return
+				}
+				if len(got) != 1 || got[0].Name != want {
+					t.Errorf("got hooks %+v, want %q", got, want)
+				}
+			}
+			check(cfg.Hooks.PreContext, tc.wantContext)
+			check(cfg.Hooks.PreCodeReview, tc.wantReview)
+		})
+	}
+}
+
+func TestValidateHooks(t *testing.T) {
+	valid := HookSpec{Name: "check-1_AB", Cmd: "true"}
+	for _, tc := range []struct {
+		spec HookSpec
+		want string
+	}{
+		{spec: HookSpec{Cmd: "true"}, want: "name"},
+		{spec: HookSpec{Name: "../bad", Cmd: "true"}, want: "name"},
+		{spec: HookSpec{Name: strings.Repeat("a", 65), Cmd: "true"}, want: "name"},
+		{spec: HookSpec{Name: "CHECK-1_ab", Cmd: "true"}, want: "duplicate"},
+		{spec: HookSpec{Name: "blank", Cmd: " \t "}, want: "cmd"},
+		{spec: HookSpec{Name: "early", Cmd: "true", TimeoutSec: -1}, want: "timeout_sec"},
+		{spec: HookSpec{Name: "late", Cmd: "true", TimeoutSec: MaxHookTimeoutSec + 1}, want: "timeout_sec"},
+		{spec: HookSpec{Name: "small", Cmd: "true", MaxOutputBytes: 255}, want: "max_output_bytes"},
+		{
+			spec: HookSpec{Name: "big", Cmd: "true", MaxOutputBytes: MaxHookMaxOutputBytes + 1},
+			want: "max_output_bytes",
+		},
+		{spec: HookSpec{Name: "policy", Cmd: "true", OnError: "ignore"}, want: "on_error"},
+	} {
+		cfg := Default()
+		cfg.Hooks.PreCodeReview = []HookSpec{valid, tc.spec}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Validate(%+v) = %v, want %q", tc.spec, err, tc.want)
+		}
+	}
+
+	cfg := Default()
+	cfg.Hooks.PreContext = []HookSpec{valid}
+	cfg.Hooks.PreCodeReview = []HookSpec{{
+		Name: valid.Name, Cmd: "true", TimeoutSec: MaxHookTimeoutSec,
+		MaxOutputBytes: MaxHookMaxOutputBytes, OnError: HookOnErrorFail,
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("valid hooks in distinct lists: %v", err)
+	}
+}
+
+func TestLoadHooksRejectsUnknownFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, input := range []string{
+		`{"hooks":{"pre_test":[]}}`,
+		`{"hooks":{"pre_context":[{"name":"check","cmd":"true","cwd":"."}]}}`,
+	} {
+		if err := os.WriteFile(path, []byte(input), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, global := range []bool{true, false} {
+			cfg := Default()
+			err := mergeJSONFile(&cfg, path, global)
+			if err == nil || !strings.Contains(err.Error(), "unknown field") {
+				t.Errorf("merge %s (global=%t) = %v", input, global, err)
+			}
+		}
+	}
+}

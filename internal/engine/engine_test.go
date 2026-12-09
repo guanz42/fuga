@@ -296,8 +296,12 @@ func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
 
 func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
+	cfg.Hooks.PreContext = []config.HookSpec{{Name: "design-context", Cmd: "echo design-context-marker"}}
 
 	dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
+		if got := strings.Contains(req.Prompt, "design-context-marker"); got != (call == 1) {
+			t.Errorf("design hook output present on call %d: %t", call, got)
+		}
 		switch call {
 		case 1:
 			return "# Design v1\n## 接口契约\ninitial draft\n", nil

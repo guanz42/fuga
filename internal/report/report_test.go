@@ -197,3 +197,42 @@ func TestReadReviewRejectsNonLocalPath(t *testing.T) {
 		t.Fatal("expected error for non-local report path")
 	}
 }
+
+func TestWriteDeliveryExternalChecks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "task.md"), []byte("## Goal\nfix\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := baseState()
+	render := func() string {
+		t.Helper()
+		if err := WriteDelivery(dir, st, ""); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "delivery.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	legacy := render()
+	if strings.Contains(legacy, "## External checks") {
+		t.Fatal("unexpected external checks section")
+	}
+	st.Evidence.PreReviewHooks = []state.HookEvidence{{Name: "old-check", CheckpointSHA: "old"}}
+	if got := render(); got != legacy {
+		t.Fatal("stale hook evidence changed delivery report")
+	}
+	st.Evidence.PreReviewHooks = append(st.Evidence.PreReviewHooks, state.HookEvidence{
+		Name: "current-check", CheckpointSHA: st.CheckpointSHA, ExitCode: 3, DurationMS: 19,
+		Truncated: true, LogPath: "v1/hooks/pre_code_review/2-current-check.log", Warn: "hook failed",
+	})
+	got := render()
+	want := "- `current-check`: exit_code = 3, duration_ms = 19, truncated = true " +
+		"([log](v1/hooks/pre_code_review/2-current-check.log)), warn = \"hook failed\""
+	pos := strings.Index(got, "## External checks")
+	if !strings.Contains(got, want) || strings.Contains(got, "old-check") ||
+		pos <= strings.Index(got, "## Verification") || pos >= strings.Index(got, "## Attempt history and usage") {
+		t.Fatalf("unexpected external checks section:\n%s", got)
+	}
+}

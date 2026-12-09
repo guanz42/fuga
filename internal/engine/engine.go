@@ -563,6 +563,7 @@ func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep a
 		delete(st.CompletedStages, state.StageReview)
 		delete(st.CompletedStages, state.StageTest)
 		st.Evidence.CodeReview = nil
+		st.Evidence.PreReviewHooks = nil
 		st.Evidence.Test = nil
 		st.Evidence.Patch = nil
 	}

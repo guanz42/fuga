@@ -199,6 +199,23 @@ fuga resume <task-id>
 
 > **安全限制**：项目级 `.fuga.json` **严禁包含 `remote` 字段**（否则报错拒绝加载），防止第三方仓库篡改你的飞书凭据或白名单。此外，若项目设置了自定义 `runs_root`，请在该项目目录下执行 `run` / `resume` / `status` 等任务命令。
 
+#### 只读命令钩子
+
+在全局或项目配置中添加 `hooks`。项目中声明的列表会整体覆盖全局同名列表，`[]` 可关闭继承的钩子。
+
+```json
+{
+  "hooks": {
+    "pre_context": [{"name": "repo-layout", "cmd": "git ls-files"}],
+    "pre_code_review": [{"name": "patch-check", "cmd": "git diff --check \"$FUGA_BASE_SHA\" \"$FUGA_CHECKPOINT_SHA\"", "on_error": "warn"}]
+  }
+}
+```
+
+- `pre_context` 在首次设计前运行。禁用设计阶段时，在首次开发前运行。`pre_code_review` 在每次新代码评审前运行，结果绑定本次 checkpoint，并显示在 `delivery.md` 的 `External checks` 中。
+- 每条命令默认限时 30 秒（可设为 1–120 秒），注入 Prompt 的输出默认限 16 KiB（可设为 256–65536 字节）。完整 stdout、stderr 保存在 `v<N>/hooks/`。`on_error` 默认 `warn`，设为 `fail` 会在检查失败时暂停任务。
+- 钩子在隔离副本 `repo/` 中由 `/bin/sh` 以当前用户权限运行，继承环境变量，并额外获得 `FUGA_TASK_ID`、`FUGA_STAGE`、`FUGA_BASE_SHA`、`FUGA_CHECKPOINT_SHA` 和 `FUGA_REPO_DIR`。仅对受信任的配置启用钩子。工作区检查通过 Git 检测变更，进程权限由当前用户决定。
+
 ### 3.4 环境变量
 
 推荐通过环境变量注入敏感凭据，避免明文落盘：

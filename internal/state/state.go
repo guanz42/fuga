@@ -149,12 +149,27 @@ type PatchEvidence struct {
 	Detail         string `json:"detail,omitempty"`
 }
 
+// HookEvidence summarizes one external command and links to its full output.
+type HookEvidence struct {
+	Stage         string `json:"stage"`
+	CheckpointSHA string `json:"checkpoint_sha,omitempty"`
+	Name          string `json:"name"`
+	ExitCode      int    `json:"exit_code"`
+	DurationMS    int64  `json:"duration_ms"`
+	TimedOut      bool   `json:"timed_out,omitempty"`
+	Tampered      bool   `json:"tampered,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
+	LogPath       string `json:"log_path"`
+	Warn          string `json:"warn,omitempty"`
+}
+
 // EvidenceState holds the active evidence bound to the current task snapshot.
 type EvidenceState struct {
-	DesignReview *ReviewEvidence `json:"design_review,omitempty"`
-	CodeReview   *ReviewEvidence `json:"code_review,omitempty"`
-	Test         *TestEvidence   `json:"test,omitempty"`
-	Patch        *PatchEvidence  `json:"patch,omitempty"`
+	DesignReview   *ReviewEvidence `json:"design_review,omitempty"`
+	CodeReview     *ReviewEvidence `json:"code_review,omitempty"`
+	PreReviewHooks []HookEvidence  `json:"pre_review_hooks,omitempty"`
+	Test           *TestEvidence   `json:"test,omitempty"`
+	Patch          *PatchEvidence  `json:"patch,omitempty"`
 }
 
 // IgnoredFinding records a user disposition bound to (stage, target_hash, report_attempt_id, finding_id).
@@ -823,6 +838,7 @@ func (st *TaskState) InvalidateFromStage(stage string) {
 			st.Evidence.DesignReview = nil
 		case StageReview:
 			st.Evidence.CodeReview = nil
+			st.Evidence.PreReviewHooks = nil
 		case StageTest:
 			st.Evidence.Test = nil
 		}
