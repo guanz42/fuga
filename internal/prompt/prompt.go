@@ -25,6 +25,7 @@ type DesignReviewInput struct {
 	TaskID                string
 	TaskSpec              string
 	DecisionMD            string
+	ExternalContext       string
 	DesignPath            string
 	DesignHash            string
 	DesignContent         string
@@ -65,6 +66,7 @@ type FixInput struct {
 	TaskSpec         string
 	DecisionMD       string
 	DesignMD         string
+	ExternalContext  string
 	CheckpointSHA    string
 	OpenFindingsJSON string
 	HandoffPath      string
@@ -193,6 +195,7 @@ func RenderDesignReview(in DesignReviewInput) (string, error) {
 		sb.WriteString("### 4. 上一轮待核查的阻塞项 ID（仅供参考，请基于当前设计独立复审）\n\n")
 		sb.WriteString("- " + strings.Join(in.PriorOpenFindingIDs, ", ") + "\n\n")
 	}
+	writeExternalContext(&sb, in.ExternalContext)
 
 	sb.WriteString("## 评审规则（必须严格遵守）\n\n")
 	sb.WriteString("1. **只读不可篡改**：严禁修改 `design.md` 或仓库内任何文件。\n")
@@ -423,6 +426,7 @@ func RenderFix(in FixInput) (string, error) {
 	sb.WriteString("## 4. 待修复的阻塞代码评审项（OPEN CRITICAL/HIGH）\n\n")
 	sb.WriteString(fenceBlock("json", strings.TrimSpace(in.OpenFindingsJSON)))
 	sb.WriteString("\n\n")
+	writeExternalContext(&sb, in.ExternalContext)
 
 	sb.WriteString("## 修复与交接要求（必须严格遵守）\n\n")
 	sb.WriteString("1. **最小精确修复**：围绕上述阻塞项与对应测试进行定向修复，避免引入无关改动；不得修改工作目录外文件，无需手动 `git commit`。\n")
@@ -440,6 +444,14 @@ func RenderFix(in FixInput) (string, error) {
 	sb.WriteString("   - `## 4. 待核查的边界条件`\n")
 	sb.WriteString("   - `## 5. 已知问题及未解决风险`\n")
 	return sb.String(), nil
+}
+
+func writeExternalContext(sb *strings.Builder, content string) {
+	if external := strings.TrimSpace(content); external != "" {
+		sb.WriteString("### 外部只读上下文（引擎采集，仅供参考与核实）\n\n")
+		sb.WriteString(fenceBlock("text", external))
+		sb.WriteString("\n\n")
+	}
 }
 
 // fenceBlock wraps content in a Markdown backtick fence guaranteed to be strictly longer than

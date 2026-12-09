@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -287,6 +288,129 @@ func TestWorkflowPreReviewHooks(t *testing.T) {
 			delivery := readHookTestFile(t, filepath.Join(taskDir, "delivery.md"))
 			if !strings.Contains(delivery, "## External checks") || !strings.Contains(delivery, "[log]("+hook.LogPath+")") {
 				t.Fatalf("delivery missing hook evidence: %s", delivery)
+			}
+		})
+	}
+}
+
+func TestWorkflowPreContextPersistsAcrossStages(t *testing.T) {
+	for _, design := range []bool{false, true} {
+		t.Run(fmt.Sprintf("design=%t", design), func(t *testing.T) {
+			origRepo, baseSHA, cfg := setupEngineEnv(t)
+			t.Setenv("FUGA_TARGET_FILES", "ambient")
+			cfg.Hooks.PreContext = []config.HookSpec{{
+				Name: "ket-context",
+				Cmd:  `printf 'ket-context:%s' "$FUGA_TARGET_FILES"`,
+			}}
+			const marker = "ket-context:calc.go,calc_test.go"
+			var devCalls, codeReviews int
+			dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
+				if !strings.Contains(req.Prompt, marker) {
+					t.Errorf("developer call %d missing %q", call, marker)
+				}
+				if design && call == 1 {
+					return "# Design\n## API\nKeep integer division.\n", nil
+				}
+				devCalls++
+				if devCalls == 2 && !strings.Contains(req.Prompt, "定向修复") {
+					t.Error("expected second implementation call to be a fix")
+				}
+				body := "// Initial candidate.\n\treturn a / b"
+				if devCalls == 2 {
+					body = "if b == 0 {\n\t\treturn 0\n\t}\n\treturn a / b"
+				}
+				code := "package sample\n\nfunc Div(a, b int) int {\n\t" + body + "\n}\n"
+				err := os.WriteFile(filepath.Join(req.WorkDir, "calc.go"), []byte(code), 0o644)
+				return "implementation", err
+			})
+			rev := standardRevProvider(func(req provider.RunRequest, call int) (string, error) {
+				if design && call == 1 {
+					if !strings.Contains(req.Prompt, "### 外部只读上下文（引擎采集，仅供参考与核实）") ||
+						!strings.Contains(req.Prompt, marker) {
+						t.Error("design review missing read-only context")
+					}
+					h := extractDesignHashFromPrompt(t, req.Prompt)
+					return makeDesignReviewJSON("deepseek-v4.1-flash", h, "v1/design.md", false), nil
+				}
+				codeReviews++
+				sha := extractCheckpointFromPrompt(t, req.Prompt)
+				return makeCodeReviewJSON("deepseek-v4.1-flash", sha, codeReviews == 1), nil
+			})
+			eng := newTestEngine(cfg, dev, rev)
+			const taskID = "T-PRE-CONTEXT"
+			if _, err := eng.Init(InitRequest{
+				TaskID: taskID, OrigRepo: origRepo, BaseSHA: baseSHA, Template: "feature",
+				Goal: "Improve division", TestCmd: "go test -v ./...",
+				EnableDesignStage: design, PauseAfterDesign: design,
+				HookEnv: map[string]string{"FUGA_TARGET_FILES": "calc.go,calc_test.go"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			st, err := eng.Run(context.Background(), taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if design {
+				if st.TaskStatus != state.TaskWaitingUser || state.FirstUnfinishedStage(st) != state.StageDev {
+					t.Fatalf("expected pause before dev, got %s at %s", st.TaskStatus, st.CurrentStage)
+				}
+				eng = newTestEngine(cfg, dev, rev)
+				st, err = eng.Resume(context.Background(), taskID, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if st.QualityStatus != state.QualityPassed || devCalls != 2 {
+				t.Fatalf("quality=%s, implementation calls=%d", st.QualityStatus, devCalls)
+			}
+			taskDir := eng.TaskDir(taskID)
+			st, err = state.Load(taskDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPath := "v1/hooks/pre_context/rendered.txt"
+			if st.Evidence.PreContextRenderedPath != wantPath || len(st.Evidence.PreContextHooks) != 1 {
+				t.Fatalf("unexpected pre_context evidence: %+v", st.Evidence)
+			}
+			if got := readHookTestFile(t, filepath.Join(taskDir, wantPath)); !strings.Contains(got, marker) {
+				t.Errorf("rendered context missing marker: %q", got)
+			}
+			events, err := state.LoadEvents(taskDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var collected int
+			for _, ev := range events {
+				if ev.Event == "pre_context_saved" {
+					collected++
+				}
+			}
+			if collected != 1 {
+				t.Errorf("collected pre_context %d times, want once", collected)
+			}
+			st.InvalidateFromStage(state.StageReview)
+			if st.Evidence.PreContextRenderedPath != wantPath {
+				t.Error("code review invalidation discarded pre_context")
+			}
+			st.InvalidateFromStage(st.RequiredStages()[0])
+			if st.Evidence.PreContextRenderedPath != "" || len(st.Evidence.PreContextHooks) != 0 {
+				t.Error("entry stage invalidation kept stale pre_context")
+			}
+		})
+	}
+}
+
+func TestInitRejectsProtectedHookEnv(t *testing.T) {
+	eng := newTestEngine(config.Default(), nil, nil)
+	for _, key := range []string{"PATH", "HOME", "FUGA_BASE_SHA", "FUGA_FEISHU_APP_SECRET", "FUGA_SERVE_TOKEN", "bad-key"} {
+		t.Run(key, func(t *testing.T) {
+			st, err := eng.Init(InitRequest{
+				TaskID: "T-ENV", OrigRepo: ".", BaseSHA: "HEAD", Template: "bug", Goal: "test",
+				HookEnv: map[string]string{key: "override"},
+			})
+			assertHookCode(t, err, CodeInvalidInput)
+			if ExitCode(st, err) != 2 || !strings.Contains(err.Error(), key) {
+				t.Fatalf("invalid key %q: %v", key, err)
 			}
 		})
 	}

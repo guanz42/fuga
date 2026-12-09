@@ -165,11 +165,13 @@ type HookEvidence struct {
 
 // EvidenceState holds the active evidence bound to the current task snapshot.
 type EvidenceState struct {
-	DesignReview   *ReviewEvidence `json:"design_review,omitempty"`
-	CodeReview     *ReviewEvidence `json:"code_review,omitempty"`
-	PreReviewHooks []HookEvidence  `json:"pre_review_hooks,omitempty"`
-	Test           *TestEvidence   `json:"test,omitempty"`
-	Patch          *PatchEvidence  `json:"patch,omitempty"`
+	DesignReview           *ReviewEvidence `json:"design_review,omitempty"`
+	CodeReview             *ReviewEvidence `json:"code_review,omitempty"`
+	PreContextHooks        []HookEvidence  `json:"pre_context_hooks,omitempty"`
+	PreContextRenderedPath string          `json:"pre_context_rendered_path,omitempty"`
+	PreReviewHooks         []HookEvidence  `json:"pre_review_hooks,omitempty"`
+	Test                   *TestEvidence   `json:"test,omitempty"`
+	Patch                  *PatchEvidence  `json:"patch,omitempty"`
 }
 
 // IgnoredFinding records a user disposition bound to (stage, target_hash, report_attempt_id, finding_id).
@@ -205,13 +207,14 @@ type StageRecord struct {
 
 // TaskState is the sole authoritative state persisted atomically in state.json.
 type TaskState struct {
-	TaskID            string `json:"task_id"`
-	OrigRepo          string `json:"orig_repo"`
-	BaseSHA           string `json:"base_sha"`
-	Template          string `json:"template"`
-	EnableDesignStage bool   `json:"enable_design_stage"`
-	PauseAfterDesign  bool   `json:"pause_after_design,omitempty"`
-	ActiveDesignPath  string `json:"active_design_path,omitempty"`
+	TaskID            string            `json:"task_id"`
+	OrigRepo          string            `json:"orig_repo"`
+	BaseSHA           string            `json:"base_sha"`
+	Template          string            `json:"template"`
+	EnableDesignStage bool              `json:"enable_design_stage"`
+	PauseAfterDesign  bool              `json:"pause_after_design,omitempty"`
+	ActiveDesignPath  string            `json:"active_design_path,omitempty"`
+	HookEnv           map[string]string `json:"hook_env,omitempty"`
 
 	TaskStatus    string `json:"task_status"`
 	QualityStatus string `json:"quality_status"`
@@ -826,6 +829,10 @@ func (st *TaskState) InvalidateFromStage(stage string) {
 	idx := StageIndex(stage)
 	if idx < 0 {
 		return
+	}
+	if stage == st.RequiredStages()[0] {
+		st.Evidence.PreContextHooks = nil
+		st.Evidence.PreContextRenderedPath = ""
 	}
 	if st.CompletedStages == nil {
 		st.CompletedStages = make(map[string]bool)

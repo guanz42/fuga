@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -85,6 +86,9 @@ type InitRequest struct {
 	EnableDesignStage  bool
 	PauseAfterDesign   bool
 	Goal               string
+	DecisionContent    string
+	HasDecisionContent bool // An explicitly supplied decision file can be empty.
+	HookEnv            map[string]string
 	NonGoals           []string
 	AcceptanceCriteria []string
 	TestCmd            string
@@ -124,6 +128,9 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	}
 	if strings.TrimSpace(req.Goal) == "" {
 		return state.TaskState{}, newUsageErr(CodeInvalidInput, "goal is required", nil)
+	}
+	if err := validateHookEnv(req.HookEnv); err != nil {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "invalid task hook environment", err)
 	}
 
 	// Validate config bounds and RunsRoot safety BEFORE writing anything to disk.
@@ -185,6 +192,14 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	if err := os.WriteFile(taskMDPath, []byte(taskMDContent), 0o644); err != nil {
 		return cleanupOnErr(fmt.Errorf("write task.md: %w", err))
 	}
+	var decisionHash string
+	if req.HasDecisionContent || req.DecisionContent != "" {
+		path := filepath.Join(taskDir, "decision.md")
+		if err := os.WriteFile(path, []byte(req.DecisionContent), 0o644); err != nil {
+			return cleanupOnErr(fmt.Errorf("write decision.md: %w", err))
+		}
+		decisionHash = state.SHA256String(req.DecisionContent)
+	}
 
 	taskSpecHash, err := state.HashTaskSpec(taskMDPath)
 	if err != nil {
@@ -208,6 +223,7 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 		Template:          template,
 		EnableDesignStage: req.EnableDesignStage,
 		PauseAfterDesign:  req.PauseAfterDesign,
+		HookEnv:           maps.Clone(req.HookEnv),
 		TaskStatus:        state.TaskWaitingUser,
 		QualityStatus:     state.QualityPending,
 		CurrentStage:      firstStage,
@@ -222,7 +238,7 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 			TaskSpec:   taskSpecHash,
 			TestCmd:    state.SHA256String(extractedCmd),
 			TestRule:   state.SHA256String(e.cfg.TestEvidenceRegex),
-			DecisionMD: "",
+			DecisionMD: decisionHash,
 			DesignMD:   "",
 		},
 		CompletedStages: make(map[string]bool),

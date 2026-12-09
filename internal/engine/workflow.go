@@ -103,11 +103,8 @@ func (e *Engine) runDesignStage(
 	if allocateRevision && revRound == 0 {
 		revRound = st.DesignRevisionCount + 1
 	}
-	var externalContext string
-	if revRound == 0 && len(cfg.Hooks.PreContext) > 0 {
-		var err error
-		externalContext, err = e.runStageHooks(ctx, taskDir, st, cfg, state.StageDesign)
-		if err != nil {
+	if revRound == 0 && st.Evidence.PreContextRenderedPath == "" {
+		if _, err := e.runStageHooks(ctx, taskDir, st, cfg, state.StageDesign); err != nil {
 			return "", err
 		}
 	}
@@ -150,7 +147,7 @@ func (e *Engine) runDesignStage(
 		TaskID:           st.TaskID,
 		TaskSpec:         taskSpec,
 		DecisionMD:       decisionMD,
-		ExternalContext:  externalContext,
+		ExternalContext:  loadPreContextPrompt(taskDir, *st),
 		DesignOutputPath: designRelPath,
 		PreviousDesign:   prevDesign,
 		OpenFindingsJSON: openFindingsJSON,
@@ -334,6 +331,7 @@ func (e *Engine) runDesignReviewStage(
 		TaskID:                st.TaskID,
 		TaskSpec:              taskSpec,
 		DecisionMD:            decisionMD,
+		ExternalContext:       loadPreContextPrompt(taskDir, *st),
 		DesignPath:            st.ActiveDesignPath,
 		DesignHash:            beforeHash,
 		DesignContent:         string(designBytes),
@@ -526,14 +524,13 @@ func (e *Engine) runDevOrFixStage(
 		openFindingsJSON = extractOpenFindingsJSON(filepath.Join(taskDir, st.Evidence.CodeReview.ReportPath), st, state.StageReview, st.Evidence.CodeReview)
 	}
 
-	var externalContext string
-	if !st.EnableDesignStage && revRound == 0 && len(cfg.Hooks.PreContext) > 0 {
-		var err error
-		externalContext, err = e.runStageHooks(ctx, taskDir, st, cfg, state.StageDev)
-		if err != nil {
+	needsPreContext := !st.EnableDesignStage && revRound == 0 && st.Evidence.PreContextRenderedPath == ""
+	if needsPreContext {
+		if _, err := e.runStageHooks(ctx, taskDir, st, cfg, state.StageDev); err != nil {
 			return "", err
 		}
 	}
+	externalContext := loadPreContextPrompt(taskDir, *st)
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageDev,
 		consumeAgentBudget: true,
@@ -570,6 +567,7 @@ func (e *Engine) runDevOrFixStage(
 			TaskSpec:         taskSpec,
 			DecisionMD:       decisionMD,
 			DesignMD:         designMD,
+			ExternalContext:  externalContext,
 			CheckpointSHA:    prevSHA,
 			OpenFindingsJSON: openFindingsJSON,
 			HandoffPath:      handoffRelPath,

@@ -36,20 +36,41 @@ func LockPath(taskDir string) string {
 // On lock contention (EWOULDBLOCK/EAGAIN) or any flock system error, it fails closed with
 // CodeTaskLocked (exit code 2) without touching state.json or events.jsonl.
 func AcquireTaskLock(taskDir, command, bootID string, now time.Time) (*TaskLock, error) {
+	return acquireTaskLock(taskDir, &LockMetadata{
+		PID:       os.Getpid(),
+		Command:   command,
+		StartedAt: now.Format(time.RFC3339),
+		BootID:    bootID,
+	})
+}
+
+// A nil metadata pointer checks a lock for prune --dry-run without creating or changing it.
+func acquireTaskLock(taskDir string, meta *LockMetadata) (*TaskLock, error) {
 	if taskDir == "" {
 		return nil, newUsageErr(CodeInvalidInput, "task directory is empty", nil)
 	}
-	if info, err := os.Stat(taskDir); err != nil {
+	if info, err := os.Lstat(taskDir); err != nil {
 		return nil, newUsageErr(CodeInvalidInput, fmt.Sprintf("task directory %q not accessible", taskDir), err)
 	} else if !info.IsDir() {
 		return nil, newUsageErr(CodeInvalidInput, fmt.Sprintf("task path %q is not a directory", taskDir), nil)
 	}
 
 	lockPath := LockPath(taskDir)
+	flags := os.O_CREATE | os.O_RDWR
+	if meta == nil {
+		flags = os.O_RDONLY
+	}
 	// Go opens files with O_CLOEXEC by default so subprocesses never inherit the lock fd.
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(lockPath, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+	if meta == nil && errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, newSafetyErr(CodeTaskLocked, fmt.Sprintf("open task lock %s failed", lockPath), err)
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, newSafetyErr(CodeTaskLocked, fmt.Sprintf("invalid task lock file %s", lockPath), err)
 	}
 
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -61,11 +82,8 @@ func AcquireTaskLock(taskDir, command, bootID string, now time.Time) (*TaskLock,
 		return nil, newSafetyErr(CodeTaskLocked, fmt.Sprintf("acquire flock on %s failed", lockPath), err)
 	}
 
-	meta := LockMetadata{
-		PID:       os.Getpid(),
-		Command:   command,
-		StartedAt: now.Format(time.RFC3339),
-		BootID:    bootID,
+	if meta == nil {
+		return &TaskLock{file: f, path: lockPath}, nil
 	}
 	if data, merr := json.Marshal(meta); merr == nil {
 		data = append(data, '\n')

@@ -212,7 +212,8 @@ fuga resume <task-id>
 }
 ```
 
-- `pre_context` 在首次设计前运行。禁用设计阶段时，在首次开发前运行。`pre_code_review` 在每次新代码评审前运行，结果绑定本次 checkpoint，并显示在 `delivery.md` 的 `External checks` 中。
+- `pre_context` 在首次设计前运行。禁用设计阶段时，在首次开发前运行。渲染结果保存在 `v<N>/hooks/pre_context/rendered.txt`，供设计、设计评审、开发及定向修复复用。修改任务目标或人工决策后，从首个阶段恢复时会重新采集。
+- `pre_code_review` 在每次新代码评审前运行，结果绑定本次 checkpoint。`delivery.md` 的 `External checks` 记录前置上下文钩子和当前 checkpoint 的评审前钩子。
 - 每条命令默认限时 30 秒（可设为 1–120 秒），注入 Prompt 的输出默认限 16 KiB（可设为 256–65536 字节）。完整 stdout、stderr 保存在 `v<N>/hooks/`。`on_error` 默认 `warn`，设为 `fail` 会在检查失败时暂停任务。
 - 钩子在隔离副本 `repo/` 中由 `/bin/sh` 以当前用户权限运行，继承环境变量，并额外获得 `FUGA_TASK_ID`、`FUGA_STAGE`、`FUGA_BASE_SHA`、`FUGA_CHECKPOINT_SHA` 和 `FUGA_REPO_DIR`。仅对受信任的配置启用钩子。工作区检查通过 Git 检测变更，进程权限由当前用户决定。
 
@@ -242,8 +243,9 @@ Fuga 不仅检查测试退出码为 `0`，还要求确认**确实执行了至少
 
 ```bash
 # 初始化任务
-fuga init <repo> --base <sha> --template <bug|feature> --goal <text> \
+fuga init <repo> --base <sha> --template <bug|feature> (--goal <text> | --goal-file <path>) \
   [--design] [--pause-after-design] \
+  [--decision-file <path>] [--env KEY=VAL ...] \
   [--test-cmd <cmd>] \
   [--accept <text> ...] \
   [--non-goal <text> ...]
@@ -260,6 +262,16 @@ fuga ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
 # 只读查看任务状态、活跃评审报告与用量
 fuga status <task-id>
 
+# 按更新时间从新到旧列出任务
+fuga list [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
+
+# 预览，再清理超过保留期的终态任务
+fuga prune --older-than 14d --status COMPLETED,FAILED --dry-run
+fuga prune --older-than 14d --status COMPLETED,FAILED
+
+# 在仓库外查看指定的任务目录
+fuga list --runs-root /path/to/fuga-runs
+
 # 刷新并导出 delivery.md 与经 Tree SHA 校验的 candidate.patch
 fuga export <task-id> [--force]
 
@@ -271,6 +283,14 @@ fuga version
 ```
 
 > 所有子命令均支持 `fuga <command> --help` 查看参数默认值。
+
+`--goal` 与 `--goal-file` 二选一。`--goal-file` 的正文写入 `task.md` 的 Goal 区块。`--decision-file` 在初始化时复制为 `decision.md`，并登记初始哈希。
+
+`--env KEY=VAL` 可重复使用，同名键取最后一次设置。值保存在任务的 `state.json` 中，后续从 CLI 或远程恢复时仍会传给钩子。请仅传路径等非敏感参数。键名须匹配 `^[A-Z][A-Z0-9_]{0,63}$`。保留键包括 `PATH`、`HOME`、`FUGA_SERVE_*`、`FUGA_FEISHU_*` 和上文列出的引擎内置变量。
+
+`list` 输出任务 ID、任务状态、质量状态、当前阶段、更新时间和原仓库。`list` 与 `prune` 都支持在任意目录用 `--runs-root <path>` 指定任务根目录。省略该参数时使用当前目录的项目配置或全局默认值。
+
+`prune` 按 `updated_at` 计算保留期，默认选择超过 14 天的 `COMPLETED` 和 `FAILED` 任务。清理前会持有任务锁并重新核对状态，只清理进程状态为 `IDLE` 的任务。成功清理会删除整个任务目录，包括隔离副本、日志和交付产物。`--dry-run` 显示候选目录和普通文件的逻辑字节数。
 
 ### 统一退出码
 

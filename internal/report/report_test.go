@@ -227,11 +227,15 @@ func TestWriteDeliveryExternalChecks(t *testing.T) {
 		Name: "current-check", CheckpointSHA: st.CheckpointSHA, ExitCode: 3, DurationMS: 19,
 		Truncated: true, LogPath: "v1/hooks/pre_code_review/2-current-check.log", Warn: "hook failed",
 	})
+	st.Evidence.PreContextHooks = []state.HookEvidence{{
+		Name: "initial-context", CheckpointSHA: st.BaseSHA, LogPath: "v1/hooks/pre_context/1-initial-context.log",
+	}}
 	got := render()
-	want := "- `current-check`: exit_code = 3, duration_ms = 19, truncated = true " +
+	want := "- `pre_code_review` · `current-check`: exit_code = 3, duration_ms = 19, truncated = true " +
 		"([log](v1/hooks/pre_code_review/2-current-check.log)), warn = \"hook failed\""
 	pos := strings.Index(got, "## External checks")
-	if !strings.Contains(got, want) || strings.Contains(got, "old-check") ||
+	if !strings.Contains(got, want) || !strings.Contains(got, "`pre_context` · `initial-context`") ||
+		strings.Contains(got, "old-check") ||
 		pos <= strings.Index(got, "## Verification") || pos >= strings.Index(got, "## Attempt history and usage") {
 		t.Fatalf("unexpected external checks section:\n%s", got)
 	}

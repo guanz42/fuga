@@ -143,7 +143,8 @@ internal/
 
 对同一任务的并发互斥与子进程组守卫分为两层：
 
-- **本地独占写锁（`<task-dir>/task.lock`）**：使用标准库 `syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)` 非阻塞加锁。`run`、`resume`、`ignore`、`export` 均须持有独占锁；`status` 只读原子替换后的 `state.json`，不加锁。退出时仅解锁关闭 fd，**永不 `unlink` `task.lock`**，避免 inode 分裂。获锁后截断写入轻量诊断 JSON（`pid`、`command`、`started_at`、`boot_id`），仅用于冲突诊断，不作为锁有效性依据。遇 `EWOULDBLOCK`/`EAGAIN` 或系统错误时 Fail-Closed：**严禁修改 `state.json` 或 `events.jsonl`**，返回退出码 `2`（HTTP 映射 `409`）。
+- **本地独占写锁（`<task-dir>/task.lock`）**：使用标准库 `syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)` 非阻塞加锁。`run`、`resume`、`ignore`、`export` 均须持有独占锁；`status` 只读原子替换后的 `state.json`，不加锁。退出时仅解锁关闭 fd，**任务存在期间保留 `task.lock`**，避免 inode 分裂。获锁后截断写入轻量诊断 JSON（`pid`、`command`、`started_at`、`boot_id`），仅用于冲突诊断，不作为锁有效性依据。遇 `EWOULDBLOCK`/`EAGAIN` 或系统错误时 Fail-Closed：**严禁修改 `state.json` 或 `events.jsonl`**，返回退出码 `2`（HTTP 映射 `409`）。
+- **任务清理（`prune`）**：获取同一独占锁后重读状态，仅删除超过保留期且进程状态为 `IDLE` 的终态任务。持锁整体移出目录后再删除。
 - **独立进程组启动与退出协议**：
   1. 启动前原子记录 `attempt_id`、当前系统 `boot_id`（macOS `kern.bootsessionuuid`）及 `process_state=LAUNCHING`，Agent 调用同步预占预算；预登记失败即停止。
   2. 以 `Setpgid: true` 启动；`Start` 明确失败可写回 `IDLE`；启动成功立即原子登记 PID/PGID 为 `RUNNING`。登记失败时立即终止新进程组、回收子进程并复核退出；结果无法持久化则保留预登记供恢复按未知处理。

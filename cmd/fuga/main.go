@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"fuga/internal/config"
@@ -35,11 +36,15 @@ Usage:
   fuga <command> [options]
 
 Commands:
-  init <repo> --base <sha> --template <bug|feature> --goal <text> [--design] [--pause-after-design] [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
+  init <repo> --base <sha> --template <bug|feature> (--goal <text> | --goal-file <path>)
+      [--decision-file <path>] [--env KEY=VAL ...] [--design] [--pause-after-design]
+      [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
   run <task-id>
   resume <task-id> [--from <stage>]
   ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
   status <task-id>
+  list [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
+  prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]
   export <task-id> [--force]
   serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]
   version
@@ -66,6 +71,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "init", "run", "resume", "ignore", "status", "export":
 		return runCommand(args, stdout, stderr)
+	case "list", "prune":
+		return runTaskMaintenance(args, stdout, stderr)
 	case "serve":
 		return runServeCommand(args[1:], stdout, stderr)
 	default:
@@ -81,6 +88,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 
 	var initReq engine.InitRequest
+	var goalFile, decisionFile string
 	var from, reason, reportID string
 	var force bool
 	switch command {
@@ -88,6 +96,19 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		flags.StringVar(&initReq.BaseSHA, "base", "", "base Git commit or ref")
 		flags.StringVar(&initReq.Template, "template", "", "bug or feature")
 		flags.StringVar(&initReq.Goal, "goal", "", "task goal")
+		flags.StringVar(&goalFile, "goal-file", "", "read the task goal from a file")
+		flags.StringVar(&decisionFile, "decision-file", "", "copy a file to decision.md")
+		flags.Func("env", "task hook environment KEY=VAL (repeatable)", func(entry string) error {
+			key, value, ok := strings.Cut(entry, "=")
+			if !ok {
+				return errors.New("expected KEY=VAL")
+			}
+			if initReq.HookEnv == nil {
+				initReq.HookEnv = make(map[string]string)
+			}
+			initReq.HookEnv[key] = value
+			return nil
+		})
 		flags.BoolVar(&initReq.EnableDesignStage, "design", false, "enable design and design review")
 		flags.BoolVar(&initReq.PauseAfterDesign, "pause-after-design", false, "pause after design review")
 		flags.StringVar(&initReq.TestCmd, "test-cmd", "", "engineering verification command")
@@ -138,6 +159,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	var err error
 	if command == "init" {
 		initReq.OrigRepo = operand
+		if err := readInitFiles(flags, &initReq, goalFile, decisionFile); err != nil {
+			return cliError(stderr, command, err, exitUsageOrBl)
+		}
 		cfg, err = config.Load(operand)
 	} else {
 		cfg, err = loadTaskConfig()
@@ -217,6 +241,33 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	return cliError(stderr, command, err, engine.ExitCode(st, err))
+}
+
+func readInitFiles(flags *flag.FlagSet, req *engine.InitRequest, goalFile, decisionFile string) error {
+	supplied := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
+	if supplied["goal"] == supplied["goal-file"] {
+		return errors.New("supply exactly one of --goal or --goal-file")
+	}
+	if supplied["goal-file"] {
+		data, err := os.ReadFile(goalFile)
+		if err != nil {
+			return fmt.Errorf("read --goal-file: %w", err)
+		}
+		req.Goal = string(data)
+	}
+	if strings.TrimSpace(req.Goal) == "" {
+		return errors.New("goal is required")
+	}
+	if supplied["decision-file"] {
+		data, err := os.ReadFile(decisionFile)
+		if err != nil {
+			return fmt.Errorf("read --decision-file: %w", err)
+		}
+		req.DecisionContent = string(data)
+		req.HasDecisionContent = true
+	}
+	return nil
 }
 
 func loadTaskConfig() (config.Config, error) {

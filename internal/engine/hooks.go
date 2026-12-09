@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +22,24 @@ const (
 	hookPreContext    = "pre_context"
 	hookPreCodeReview = "pre_code_review"
 )
+
+var hookEnvKey = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
+func validateHookEnv(env map[string]string) error {
+	for key, value := range env {
+		if !hookEnvKey.MatchString(key) || strings.IndexByte(value, 0) >= 0 {
+			return fmt.Errorf("invalid hook environment entry %q", key)
+		}
+		switch key {
+		case "PATH", "HOME", "FUGA_TASK_ID", "FUGA_STAGE", "FUGA_BASE_SHA", "FUGA_CHECKPOINT_SHA", "FUGA_REPO_DIR":
+			return fmt.Errorf("protected hook environment key %q", key)
+		}
+		if strings.HasPrefix(key, "FUGA_SERVE_") || strings.HasPrefix(key, "FUGA_FEISHU_") {
+			return fmt.Errorf("protected hook environment key %q", key)
+		}
+	}
+	return nil
+}
 
 type hookRunInput struct {
 	TaskDir          string
@@ -56,6 +76,17 @@ func (e *Engine) runStageHooks(ctx context.Context, taskDir string, st *state.Ta
 	})
 	if stage == state.StageReview {
 		st.Evidence.PreReviewHooks = out.Results
+	} else {
+		st.Evidence.PreContextHooks = out.Results
+		if err == nil && len(specs) > 0 {
+			rel := filepath.Join(fmt.Sprintf("v%d", st.Version), "hooks", hookPreContext, "rendered.txt")
+			err = writeRenderedContext(filepath.Join(taskDir, rel), out.RenderedPrompt)
+			if err == nil {
+				st.Evidence.PreContextRenderedPath = rel
+				return out.RenderedPrompt, e.commitState(taskDir, st, "pre_context_saved", stage, rel)
+			}
+			err = fmt.Errorf("save rendered pre_context: %w", err)
+		}
 	}
 	if err != nil {
 		st.TaskStatus = state.TaskWaitingUser
@@ -64,6 +95,34 @@ func (e *Engine) runStageHooks(ctx context.Context, taskDir string, st *state.Ta
 		}
 	}
 	return out.RenderedPrompt, err
+}
+
+func writeRenderedContext(path, rendered string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".rendered-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = io.WriteString(f, rendered)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func loadPreContextPrompt(taskDir string, st state.TaskState) string {
+	rel := st.Evidence.PreContextRenderedPath
+	if !filepath.IsLocal(rel) {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(taskDir, rel))
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 func (e *Engine) runReadOnlyHooks(ctx context.Context, st *state.TaskState, in hookRunInput) (hookRunOutput, error) {
@@ -76,8 +135,17 @@ func (e *Engine) runReadOnlyHooks(ctx context.Context, st *state.TaskState, in h
 	if err := os.MkdirAll(filepath.Join(in.TaskDir, dir), 0o700); err != nil {
 		return out, err
 	}
-	env := append(
-		os.Environ(),
+	keys := make([]string, 0, len(st.HookEnv))
+	for key := range st.HookEnv {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	env := os.Environ()
+	for _, key := range keys {
+		env = append(env, key+"="+st.HookEnv[key])
+	}
+	env = append(
+		env,
 		"FUGA_TASK_ID="+in.TaskID,
 		"FUGA_STAGE="+in.Stage,
 		"FUGA_BASE_SHA="+in.BaseSHA,

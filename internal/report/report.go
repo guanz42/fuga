@@ -179,26 +179,28 @@ func WriteDelivery(taskDir string, st state.TaskState, changes string) error {
 }
 
 func writeExternalChecks(out *strings.Builder, st state.TaskState) {
-	if st.CheckpointSHA == "" {
-		return
-	}
 	var headingWritten bool
-	for _, hook := range st.Evidence.PreReviewHooks {
-		if hook.CheckpointSHA != st.CheckpointSHA {
-			continue
-		}
+	write := func(stage string, hook state.HookEvidence) {
 		if !headingWritten {
 			out.WriteString("\n## External checks\n\n")
 			headingWritten = true
 		}
 		fmt.Fprintf(
-			out, "- `%s`: exit_code = %d, duration_ms = %d, truncated = %t ([log](%s))",
-			hook.Name, hook.ExitCode, hook.DurationMS, hook.Truncated, hook.LogPath,
+			out, "- `%s` · `%s`: exit_code = %d, duration_ms = %d, truncated = %t ([log](%s))",
+			stage, hook.Name, hook.ExitCode, hook.DurationMS, hook.Truncated, hook.LogPath,
 		)
 		if hook.Tampered || hook.Warn != "" {
 			fmt.Fprintf(out, ", warn = %q", hook.Warn)
 		}
 		out.WriteByte('\n')
+	}
+	for _, hook := range st.Evidence.PreContextHooks {
+		write("pre_context", hook)
+	}
+	for _, hook := range st.Evidence.PreReviewHooks {
+		if st.CheckpointSHA != "" && hook.CheckpointSHA == st.CheckpointSHA {
+			write("pre_code_review", hook)
+		}
 	}
 }
 

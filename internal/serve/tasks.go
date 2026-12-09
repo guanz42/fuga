@@ -33,6 +33,7 @@ type TaskSummary struct {
 	ProcessState   string `json:"process_state,omitempty"`
 	Template       string `json:"template,omitempty"`
 	UpdatedAt      string `json:"updated_at,omitempty"`
+	OrigRepo       string `json:"-"`
 	TransitionSeq  int64  `json:"transition_seq"`
 	AgentCallsUsed int    `json:"agent_calls_used"`
 	MaxAgentCalls  int    `json:"max_agent_calls"`
@@ -97,8 +98,13 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 			continue
 		}
 		taskDir := filepath.Join(runsRoot, name)
-		if _, serr := os.Stat(state.StatePath(taskDir)); serr != nil {
+		file, err := os.Lstat(state.StatePath(taskDir))
+		if err != nil {
 			// Not a task directory.
+			continue
+		}
+		if !file.Mode().IsRegular() {
+			out = append(out, TaskSummary{TaskID: name, Corrupt: true, Error: "state.json is not a regular file"})
 			continue
 		}
 
@@ -124,6 +130,7 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 			ProcessState:   st.ProcessState,
 			Template:       st.Template,
 			UpdatedAt:      st.UpdatedAt,
+			OrigRepo:       st.OrigRepo,
 			TransitionSeq:  st.TransitionSeq,
 			AgentCallsUsed: st.AgentCallsUsed,
 			MaxAgentCalls:  st.MaxAgentCalls,

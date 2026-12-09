@@ -232,8 +232,12 @@ func newTestEngine(cfg config.Config, dev, rev provider.Provider, extra ...func(
 
 func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
+	const decision = "# Decision\nKeep integer division.\n"
 
 	dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
+		if !strings.Contains(req.Prompt, strings.TrimSpace(decision)) {
+			t.Error("dev prompt missing initial decision")
+		}
 		var code string
 		if call == 1 {
 			code = "package sample\n\nfunc Div(a, b int) int {\n\t// round 1\n\treturn a / b\n}\n"
@@ -252,15 +256,20 @@ func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
 	})
 
 	eng := newTestEngine(cfg, dev, rev)
-	if _, err := eng.Init(InitRequest{
-		TaskID:   "T-BUG-1",
-		OrigRepo: origRepo,
-		BaseSHA:  baseSHA,
-		Template: "bug",
-		Goal:     "Fix division by zero",
-		TestCmd:  "go test -v ./...",
-	}); err != nil {
+	initialized, err := eng.Init(InitRequest{
+		TaskID:          "T-BUG-1",
+		OrigRepo:        origRepo,
+		BaseSHA:         baseSHA,
+		Template:        "bug",
+		Goal:            "Fix division by zero",
+		DecisionContent: decision,
+		TestCmd:         "go test -v ./...",
+	})
+	if err != nil {
 		t.Fatalf("Init: %v", err)
+	}
+	if want := state.SHA256String(decision); initialized.Hashes.DecisionMD != want {
+		t.Fatalf("initial decision hash = %q, want %q", initialized.Hashes.DecisionMD, want)
 	}
 
 	st, err := eng.Run(context.Background(), "T-BUG-1")
@@ -299,8 +308,8 @@ func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {
 	cfg.Hooks.PreContext = []config.HookSpec{{Name: "design-context", Cmd: "echo design-context-marker"}}
 
 	dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
-		if got := strings.Contains(req.Prompt, "design-context-marker"); got != (call == 1) {
-			t.Errorf("design hook output present on call %d: %t", call, got)
+		if !strings.Contains(req.Prompt, "design-context-marker") {
+			t.Errorf("design hook output missing on call %d", call)
 		}
 		switch call {
 		case 1:
