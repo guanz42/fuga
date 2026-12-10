@@ -130,6 +130,8 @@ func (c Config) StageEffort(stage string, providerDefault string) string {
 	return strings.ToLower(strings.TrimSpace(providerDefault))
 }
 
+const defaultClaudeDisallowedTools = "Edit,Write,Bash"
+
 // Default returns the built-in default configuration matching docs/TECH_DESIGN.md §2.2.
 func Default() Config {
 	return Config{
@@ -155,7 +157,7 @@ func Default() Config {
 		ReviewProvider: ProviderConfig{
 			CLI:             "claude",
 			Model:           "",
-			DisallowedTools: "Edit,Write,Bash",
+			DisallowedTools: defaultClaudeDisallowedTools,
 		},
 		Remote: RemoteConfig{
 			ListenAddr:   "127.0.0.1:7788",
@@ -331,6 +333,7 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		return nil
 	}
 
+	prevRevCLI := cfg.ReviewProvider.CLI
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
@@ -340,7 +343,35 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return fmt.Errorf("parse config %s: unexpected trailing content", path)
 	}
+	if strings.EqualFold(strings.TrimSpace(prevRevCLI), "claude") &&
+		!strings.EqualFold(strings.TrimSpace(cfg.ReviewProvider.CLI), "claude") &&
+		cfg.ReviewProvider.DisallowedTools == defaultClaudeDisallowedTools &&
+		!jsonHasNestedKey(data, "review_provider", "disallowed_tools") {
+		cfg.ReviewProvider.DisallowedTools = ""
+	}
 	return nil
+}
+
+func jsonHasNestedKey(data []byte, section, field string) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return false
+	}
+	for k, raw := range top {
+		if !strings.EqualFold(k, section) {
+			continue
+		}
+		var nested map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &nested); err != nil {
+			return false
+		}
+		for nk := range nested {
+			if strings.EqualFold(nk, field) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // partialProviderView captures only the provider fields actually present in a project file, so
@@ -360,6 +391,12 @@ type partialProviderView struct {
 
 func (p partialProviderView) mergeInto(dst *ProviderConfig) {
 	if p.CLI != nil {
+		if strings.EqualFold(strings.TrimSpace(dst.CLI), "claude") &&
+			!strings.EqualFold(strings.TrimSpace(*p.CLI), "claude") &&
+			p.DisallowedTools == nil &&
+			dst.DisallowedTools == defaultClaudeDisallowedTools {
+			dst.DisallowedTools = ""
+		}
 		dst.CLI = *p.CLI
 	}
 	if p.Provider != nil {

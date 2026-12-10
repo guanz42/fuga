@@ -709,3 +709,30 @@ func TestProjectProviderCommandBlockedAndGlobalCommandAllowed(t *testing.T) {
 		t.Fatalf("expected error for blank command[0], got: %v", err)
 	}
 }
+
+func TestSwitchingReviewCLIClearsDefaultClaudeDisallowedTools(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(`{
+  "review_provider": {
+    "cli": "pi",
+    "provider": "magpie",
+    "model": "workbuddy/deepseek-v4.1-flash"
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.ReviewProvider.CLI != "pi" {
+		t.Fatalf("ReviewProvider.CLI = %q, want pi", cfg.ReviewProvider.CLI)
+	}
+	if cfg.ReviewProvider.DisallowedTools != "" {
+		t.Fatalf("ReviewProvider.DisallowedTools = %q, want empty so pi adapter applies its own read-only defaults", cfg.ReviewProvider.DisallowedTools)
+	}
+}

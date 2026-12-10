@@ -343,7 +343,71 @@ func parseClaudeEnvelope(stdoutBytes []byte) parsedClaudeOutput {
 		out.rawModel, out.actualModel = resolveUniqueClaudeModel(env.ModelUsage)
 		return out
 	}
-	return parsedClaudeOutput{}
+	return parseClaudePartialStream(lines)
+}
+
+// parseClaudePartialStream recovers observed session_id and deduplicated token usage from
+// stream-json assistant frames when a Claude invocation is interrupted (e.g. timeout) before
+// emitting the final result envelope. Model identity and cost remain empty/nil because neither
+// modelUsage nor total_cost_usd was emitted.
+func parseClaudePartialStream(lines [][]byte) parsedClaudeOutput {
+	type partialFrame struct {
+		Type      string `json:"type"`
+		SessionID string `json:"session_id"`
+		Message   *struct {
+			ID    string       `json:"id"`
+			Usage *claudeUsage `json:"usage"`
+		} `json:"message"`
+	}
+
+	var out parsedClaudeOutput
+	byMsgID := make(map[string]*claudeUsage)
+	var msgOrder []string
+	var anonUsages []*claudeUsage
+
+	for _, rawLine := range lines {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) < 2 || line[0] != '{' || line[len(line)-1] != '}' {
+			continue
+		}
+		var frame partialFrame
+		if err := json.Unmarshal(line, &frame); err != nil {
+			continue
+		}
+		if out.sessionID == "" && strings.TrimSpace(frame.SessionID) != "" {
+			out.sessionID = strings.TrimSpace(frame.SessionID)
+		}
+		if frame.Type != "assistant" || frame.Message == nil || frame.Message.Usage == nil {
+			continue
+		}
+		if id := strings.TrimSpace(frame.Message.ID); id != "" {
+			if _, seen := byMsgID[id]; !seen {
+				msgOrder = append(msgOrder, id)
+			}
+			byMsgID[id] = frame.Message.Usage
+		} else {
+			anonUsages = append(anonUsages, frame.Message.Usage)
+		}
+	}
+
+	var total int64
+	hasTokens := false
+	for _, id := range msgOrder {
+		if tok := sumClaudeTokens(byMsgID[id]); tok != nil {
+			total += *tok
+			hasTokens = true
+		}
+	}
+	for _, u := range anonUsages {
+		if tok := sumClaudeTokens(u); tok != nil {
+			total += *tok
+			hasTokens = true
+		}
+	}
+	if hasTokens {
+		out.tokensUsed = &total
+	}
+	return out
 }
 
 func sumClaudeTokens(u *claudeUsage) *int64 {

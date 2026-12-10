@@ -373,6 +373,23 @@ func parsePiJSONStream(stdoutBytes []byte) parsedPiOutput {
 	var uniqueNorm string
 	var chosenRaw string
 	ambiguousModel := false
+	var pendingUsage *piUsage
+
+	addUsage := func(u *piUsage) {
+		if u == nil {
+			return
+		}
+		if tok := extractPiTokens(u); tok != nil {
+			totalTokens += *tok
+			hasTokens = true
+		}
+		if u.Cost != nil && u.Cost.Total != nil && u.Cost.TotalFromProvider {
+			totalCost += *u.Cost.Total
+			hasVerifiedCost = true
+		} else {
+			allCostsVerified = false
+		}
+	}
 
 	for _, rawLine := range lines {
 		line := bytes.TrimSpace(rawLine)
@@ -388,11 +405,16 @@ func parsePiJSONStream(stdoutBytes []byte) parsedPiOutput {
 			if ev.ID != "" && out.sessionID == "" {
 				out.sessionID = strings.TrimSpace(ev.ID)
 			}
+		case "message_end":
+			if ev.Message != nil && ev.Message.Role == "assistant" && ev.Message.Usage != nil {
+				pendingUsage = ev.Message.Usage
+			}
 		case "turn_end":
 			if ev.Message == nil || ev.Message.Role != "assistant" {
 				continue
 			}
 			out.ok = true
+			pendingUsage = nil
 			if model := strings.TrimSpace(ev.Message.Model); model != "" {
 				norm := NormalizeModelID(model)
 				if norm == "" {
@@ -414,19 +436,12 @@ func parsePiJSONStream(stdoutBytes []byte) parsedPiOutput {
 				out.hasResult = true
 				out.resultText = strings.Join(textParts, "")
 			}
-			if ev.Message.Usage != nil {
-				if tok := extractPiTokens(ev.Message.Usage); tok != nil {
-					totalTokens += *tok
-					hasTokens = true
-				}
-				if ev.Message.Usage.Cost != nil && ev.Message.Usage.Cost.Total != nil && ev.Message.Usage.Cost.TotalFromProvider {
-					totalCost += *ev.Message.Usage.Cost.Total
-					hasVerifiedCost = true
-				} else {
-					allCostsVerified = false
-				}
-			}
+			addUsage(ev.Message.Usage)
 		}
+	}
+
+	if pendingUsage != nil {
+		addUsage(pendingUsage)
 	}
 
 	if !ambiguousModel && uniqueNorm != "" {

@@ -380,3 +380,33 @@ exit 0
 		t.Fatalf("raw log missing or incomplete: err=%v", err)
 	}
 }
+
+func TestParseClaudePartialStreamFallbackOnTimeout(t *testing.T) {
+	// Simulated stream-json interrupted before final type=result envelope.
+	// msg-1 appears twice (thinking + tool_use block) and must be deduplicated,
+	// taking the latest usage snapshot for msg-1 plus msg-2.
+	stream := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"sess-partial-1","model":"workbuddy/deepseek-v4.1-flash[1m]"}`,
+		`{"type":"assistant","session_id":"sess-partial-1","message":{"id":"msg-1","model":"workbuddy/deepseek-v4.1-flash","usage":{"input_tokens":1000,"output_tokens":0,"cache_read_input_tokens":200}}}`,
+		`{"type":"assistant","session_id":"sess-partial-1","message":{"id":"msg-1","model":"workbuddy/deepseek-v4.1-flash","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_input_tokens":200}}}`,
+		`{"type":"assistant","session_id":"sess-partial-1","message":{"id":"msg-2","model":"workbuddy/deepseek-v4.1-flash","usage":{"input_tokens":2000,"output_tokens":100,"cache_creation_input_tokens":50}}}`,
+	}, "\n")
+
+	parsed := parseClaudeEnvelope([]byte(stream))
+	if parsed.ok || parsed.hasResult {
+		t.Fatalf("interrupted stream must not mark ok/hasResult: %+v", parsed)
+	}
+	if parsed.sessionID != "sess-partial-1" {
+		t.Fatalf("sessionID = %q, want sess-partial-1", parsed.sessionID)
+	}
+	if parsed.actualModel != "" || parsed.rawModel != "" {
+		t.Fatalf("interrupted stream without modelUsage must leave model unknown, got %+v", parsed)
+	}
+	if parsed.costUSD != nil {
+		t.Fatalf("interrupted stream without total_cost_usd must keep costUSD=nil, got %v", *parsed.costUSD)
+	}
+	// msg-1 latest: 1000+50+200 = 1250; msg-2: 2000+100+50 = 2150; total = 3400.
+	if parsed.tokensUsed == nil || *parsed.tokensUsed != 3400 {
+		t.Fatalf("tokensUsed = %v, want 3400", parsed.tokensUsed)
+	}
+}

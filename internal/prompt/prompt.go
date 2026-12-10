@@ -197,7 +197,7 @@ func RenderDesignReview(in DesignReviewInput) (string, error) {
 	}
 
 	sb.WriteString("### 3. 待评审设计文档\n\n")
-	fmt.Fprintf(&sb, "- **设计文件路径**：`%s`\n", strings.TrimSpace(in.DesignPath))
+	fmt.Fprintf(&sb, "- **设计文件路径**（仅用于报告中的 `location.file`，设计正文已完整内嵌在下方，无需在仓库中查找或读取该文件）：`%s`\n", strings.TrimSpace(in.DesignPath))
 	fmt.Fprintf(&sb, "- **目标 Design Hash（SHA-256）**：`%s`\n\n", strings.TrimSpace(in.DesignHash))
 	sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.DesignContent)))
 	sb.WriteString("\n\n")
@@ -222,15 +222,16 @@ func RenderDesignReview(in DesignReviewInput) (string, error) {
 	sb.WriteString("## 评审规则（必须严格遵守）\n\n")
 	sb.WriteString("1. **只读不可篡改**：严禁修改 `design.md` 或仓库内任何文件。\n")
 	sb.WriteString("2. **证据优先**：每条问题必须给出具体章节/段落定位（`location.file` 必须填 `" + strings.TrimSpace(in.DesignPath) + "`，不可填代码文件路径，且至少提供 `section`、`paragraph` 或 `line` 之一），并引用需求约束、设计原文或仓库现有源码契约作为证据。\n")
-	sb.WriteString("3. **禁止凑数与过度细化**：若无真实阻塞缺陷，输出完整 JSON 对象且 `\"findings\": []`。设计评审审的是架构方向、关键契约与风险边界，不要把适合在代码实现和单元测试中收敛的局部细节拔高为阻塞项。\n")
-	sb.WriteString("4. **严重度定义（设计粒度）**：\n")
+	sb.WriteString("3. **定向核验与探索收敛**：设计正文已完整内嵌，不要在仓库目录中搜索或读取 `design.md`；核对代码时仅定向查阅与设计直接相关的关键接口、状态契约与守卫测试，避免通读全量文档或无关源码，完成关键风险核验后尽早收敛并输出 JSON。\n")
+	sb.WriteString("4. **禁止凑数与过度细化**：若无真实阻塞缺陷，输出完整 JSON 对象且 `\"findings\": []`。设计评审审的是架构方向、关键契约与风险边界，不要把适合在代码实现和单元测试中收敛的局部细节拔高为阻塞项。\n")
+	sb.WriteString("5. **严重度定义（设计粒度）**：\n")
 	sb.WriteString("   - `CRITICAL`：违反架构/安全红线、数据损坏风险、与核心目标或强制约束根本冲突。\n")
 	sb.WriteString("   - `HIGH`：导致实现无法落地、必然引发接口/状态契约破坏或遗漏核心验收路径的实质性设计缺口。\n")
 	sb.WriteString("   - `MEDIUM`：实现阶段可细化的属性命名/错误文案/日志格式/非主路径优化或补充守卫建议（不阻塞设计进入开发）。\n")
 	sb.WriteString("   - `LOW`：局部清晰度、表述精简或轻微建议（不阻塞设计）。\n")
-	sb.WriteString("5. **状态与只输出合法 JSON**：严重度仅允许 `CRITICAL | HIGH | MEDIUM | LOW`；新发现 `status` 必须为 `\"OPEN\"`（不得自行填写 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `checkpoint_sha` 字段。\n")
+	sb.WriteString("6. **状态与只输出合法 JSON**：严重度仅允许 `CRITICAL | HIGH | MEDIUM | LOW`；新发现 `status` 必须为 `\"OPEN\"`（不得自行填写 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `checkpoint_sha` 字段。\n")
 	if in.RevisionRound > 0 || len(in.PriorOpenFindingIDs) > 0 || (strings.TrimSpace(in.PriorOpenFindingsJSON) != "" && strings.TrimSpace(in.PriorOpenFindingsJSON) != "[]") {
-		sb.WriteString("6. **收敛复审纪律**：本轮为设计复审，请优先逐条核验上一轮阻塞项是否已在当前设计中闭环；仅当旧阻塞项仍未解决，或本轮修订引入了新的致命架构/契约缺陷时，才输出新的 `CRITICAL`/`HIGH`。其余细节改进统一标为 `MEDIUM` 或 `LOW`，避免每轮从零发散。\n")
+		sb.WriteString("7. **收敛复审纪律**：本轮为设计复审，请优先逐条核验上一轮阻塞项是否已在当前设计中闭环；仅当旧阻塞项仍未解决，或本轮修订引入了新的致命架构/契约缺陷时，才输出新的 `CRITICAL`/`HIGH`。其余细节改进统一标为 `MEDIUM` 或 `LOW`，避免每轮从零发散。\n")
 	}
 	sb.WriteString("\n")
 
@@ -398,15 +399,16 @@ func RenderCodeReview(in CodeReviewInput) (string, error) {
 	sb.WriteString("## 评审规则（必须严格遵守）\n\n")
 	sb.WriteString("1. **只读不可篡改**：严禁修改、创建或删除工作区中的任何文件。\n")
 	sb.WriteString("2. **证据优先**：每一条问题都必须定位到当前仓库存在的相对文件路径和有效行号（`line >= 1`），并给出明确的代码依据或触发路径。无法在给定代码中找到依据的猜测，不要作为 `CRITICAL` 或 `HIGH` 输出。\n")
-	sb.WriteString("3. **禁止凑数**：如果没有发现真实缺陷，输出下方完整的 JSON 对象并将 `\"findings\"` 设为空数组 `[]`，不要为了显得专业而编造风格建议或过度设计意见。\n")
-	sb.WriteString("4. **严重度定义**：\n")
+	sb.WriteString("3. **定向核验与探索收敛**：优先围绕 Diff 及直接受影响的调用链、接口契约与测试定向核查，避免通读全量文档或无关源码，完成关键风险核验后尽早收敛并输出 JSON。\n")
+	sb.WriteString("4. **禁止凑数**：如果没有发现真实缺陷，输出下方完整的 JSON 对象并将 `\"findings\"` 设为空数组 `[]`，不要为了显得专业而编造风格建议或过度设计意见。\n")
+	sb.WriteString("5. **严重度定义**：\n")
 	sb.WriteString("   - `CRITICAL`：数据损坏、安全越权、崩溃、死锁、核心业务完全错误。\n")
 	sb.WriteString("   - `HIGH`：边界条件错误、破坏现有接口/契约、重要回归、错误吞没导致静默失败。\n")
 	sb.WriteString("   - `MEDIUM`：非主路径缺陷、状态不一致风险、明显的资源泄漏或可维护性隐患。\n")
 	sb.WriteString("   - `LOW`：局部清晰度或轻微优化（不阻塞交付）。\n")
-	sb.WriteString("5. **状态与只输出合法 JSON**：新发现 `status` 必须为 `\"OPEN\"`（不得自行标 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `design_hash` 字段。\n")
+	sb.WriteString("6. **状态与只输出合法 JSON**：新发现 `status` 必须为 `\"OPEN\"`（不得自行标 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `design_hash` 字段。\n")
 	if in.RevisionRound > 0 || len(in.PriorOpenFindingIDs) > 0 || (strings.TrimSpace(in.PriorOpenFindingsJSON) != "" && strings.TrimSpace(in.PriorOpenFindingsJSON) != "[]") {
-		sb.WriteString("6. **收敛复审纪律**：本轮为代码复审，请优先独立核验上一轮阻塞项是否已修复，并重点检查本轮修复引入的新回归；非关键的风格或局部建议标为 `MEDIUM`/`LOW`，避免无休止扩大阻塞范围。\n")
+		sb.WriteString("7. **收敛复审纪律**：本轮为代码复审，请优先独立核验上一轮阻塞项是否已修复，并重点检查本轮修复引入的新回归；非关键的风格或局部建议标为 `MEDIUM`/`LOW`，避免无休止扩大阻塞范围。\n")
 	}
 	sb.WriteString("\n")
 

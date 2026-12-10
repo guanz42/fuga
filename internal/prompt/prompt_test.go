@@ -276,7 +276,7 @@ func TestDesignReviewSeverityAndDeltaGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderDesignReview initial: %v", err)
 	}
-	for _, want := range []string{"严重度定义（设计粒度）", "不阻塞设计进入开发"} {
+	for _, want := range []string{"严重度定义（设计粒度）", "不阻塞设计进入开发", "设计正文已完整内嵌", "定向核验与探索收敛"} {
 		if !strings.Contains(first, want) {
 			t.Errorf("initial design review missing %q", want)
 		}

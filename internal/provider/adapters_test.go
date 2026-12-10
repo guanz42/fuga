@@ -355,6 +355,21 @@ echo '{"type":"agent_settled","aborted":false}'
 	if parsedAmbig.actualModel != "" {
 		t.Fatalf("multi-model pi output must be unknown, got %q", parsedAmbig.actualModel)
 	}
+
+	// Interrupted stream killed after message_end before turn_end must preserve partial tokens
+	// without double-counting completed turns that emitted both message_end and turn_end.
+	parsedPartial := parsePiJSONStream([]byte(
+		`{"type":"session","id":"sess-pi-partial"}` + "\n" +
+			`{"type":"message_end","message":{"role":"assistant","model":"workbuddy/deepseek-v4.1-flash","usage":{"totalTokens":1000,"cost":{"total":0.001,"totalFromProvider":false}}}}` + "\n" +
+			`{"type":"turn_end","message":{"role":"assistant","model":"workbuddy/deepseek-v4.1-flash","content":[{"type":"toolCall","name":"read","arguments":{"path":"go.mod"}}],"usage":{"totalTokens":1000,"cost":{"total":0.001,"totalFromProvider":false}}}}` + "\n" +
+			`{"type":"message_end","message":{"role":"assistant","model":"workbuddy/deepseek-v4.1-flash","usage":{"totalTokens":1800,"cost":{"total":0.002,"totalFromProvider":false}}}}` + "\n",
+	))
+	if parsedPartial.tokensUsed == nil || *parsedPartial.tokensUsed != 2800 {
+		t.Fatalf("partial pi tokens = %v, want 2800", parsedPartial.tokensUsed)
+	}
+	if parsedPartial.costUSD != nil {
+		t.Fatalf("unverified partial pi cost must stay nil, got %v", *parsedPartial.costUSD)
+	}
 }
 
 func TestDshAdapterPermissionsPatchProbeRunAndStreaming(t *testing.T) {
