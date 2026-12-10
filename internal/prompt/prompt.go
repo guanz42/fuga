@@ -34,6 +34,7 @@ type DesignReviewInput struct {
 	PriorOpenFindingIDs   []string
 	PriorOpenFindingsJSON string
 	RevisionRound         int
+	ValidationFeedback    string
 }
 
 // DevInput holds inputs for rendering the initial implementation prompt.
@@ -64,6 +65,7 @@ type CodeReviewInput struct {
 	PriorOpenFindingIDs   []string
 	PriorOpenFindingsJSON string
 	RevisionRound         int
+	ValidationFeedback    string
 }
 
 // FixInput holds inputs for rendering a bounded targeted code revision prompt.
@@ -229,11 +231,18 @@ func RenderDesignReview(in DesignReviewInput) (string, error) {
 	sb.WriteString("   - `HIGH`：导致实现无法落地、必然引发接口/状态契约破坏或遗漏核心验收路径的实质性设计缺口。\n")
 	sb.WriteString("   - `MEDIUM`：实现阶段可细化的属性命名/错误文案/日志格式/非主路径优化或补充守卫建议（不阻塞设计进入开发）。\n")
 	sb.WriteString("   - `LOW`：局部清晰度、表述精简或轻微建议（不阻塞设计）。\n")
-	sb.WriteString("6. **状态与只输出合法 JSON**：严重度仅允许 `CRITICAL | HIGH | MEDIUM | LOW`；新发现 `status` 必须为 `\"OPEN\"`（不得自行填写 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `checkpoint_sha` 字段。\n")
+	fmt.Fprintf(&sb, "6. **状态与只输出合法 JSON**：顶层 JSON 对象**必须同时包含且原样保留 4 个必填键**：`reviewer_model`（必须精确等于 `%s`）、`design_hash`（必须精确等于 `%s`）、`summary`、`findings`（数组，无问题时为 `[]`），缺任一字段或值不匹配都会被校验器自动拒收；严重度仅允许 `CRITICAL | HIGH | MEDIUM | LOW`；新发现 `status` 必须为 `\"OPEN\"`（不得自行填写 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `checkpoint_sha` 字段。\n",
+		strings.TrimSpace(in.ExpectedReviewerModel), strings.TrimSpace(in.DesignHash))
 	if in.RevisionRound > 0 || len(in.PriorOpenFindingIDs) > 0 || (strings.TrimSpace(in.PriorOpenFindingsJSON) != "" && strings.TrimSpace(in.PriorOpenFindingsJSON) != "[]") {
 		sb.WriteString("7. **收敛复审纪律**：本轮为设计复审，请优先逐条核验上一轮阻塞项是否已在当前设计中闭环；仅当旧阻塞项仍未解决，或本轮修订引入了新的致命架构/契约缺陷时，才输出新的 `CRITICAL`/`HIGH`。其余细节改进统一标为 `MEDIUM` 或 `LOW`，避免每轮从零发散。\n")
 	}
 	sb.WriteString("\n")
+	if fb := strings.TrimSpace(in.ValidationFeedback); fb != "" {
+		sb.WriteString("## 上次输出格式校验失败（必须修正）\n\n")
+		sb.WriteString("你上一轮输出的 JSON 未通过机器校验，错误如下；请重新输出**完整且严格满足下方格式的 JSON**，务必包含所有顶层必填字段：\n\n")
+		sb.WriteString(fenceBlock("text", fb))
+		sb.WriteString("\n\n")
+	}
 
 	sb.WriteString("## 输出格式（与当前 design_hash 精确绑定）\n\n")
 	schema := fmt.Sprintf(`{
@@ -407,11 +416,18 @@ func RenderCodeReview(in CodeReviewInput) (string, error) {
 	sb.WriteString("   - `HIGH`：边界条件错误、破坏现有接口/契约、重要回归、错误吞没导致静默失败。\n")
 	sb.WriteString("   - `MEDIUM`：非主路径缺陷、状态不一致风险、明显的资源泄漏或可维护性隐患。\n")
 	sb.WriteString("   - `LOW`：局部清晰度或轻微优化（不阻塞交付）。\n")
-	sb.WriteString("6. **状态与只输出合法 JSON**：新发现 `status` 必须为 `\"OPEN\"`（不得自行标 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `design_hash` 字段。\n")
+	fmt.Fprintf(&sb, "6. **状态与只输出合法 JSON**：顶层 JSON 对象**必须同时包含且原样保留 4 个必填键**：`reviewer_model`（必须精确等于 `%s`）、`checkpoint_sha`（必须精确等于 `%s`）、`summary`、`findings`（数组，无问题时为 `[]`），缺任一字段或值不匹配都会被校验器自动拒收；新发现 `status` 必须为 `\"OPEN\"`（不得自行标 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `design_hash` 字段。\n",
+		strings.TrimSpace(in.ExpectedReviewerModel), strings.TrimSpace(in.CheckpointSHA))
 	if in.RevisionRound > 0 || len(in.PriorOpenFindingIDs) > 0 || (strings.TrimSpace(in.PriorOpenFindingsJSON) != "" && strings.TrimSpace(in.PriorOpenFindingsJSON) != "[]") {
 		sb.WriteString("7. **收敛复审纪律**：本轮为代码复审，请优先独立核验上一轮阻塞项是否已修复，并重点检查本轮修复引入的新回归；非关键的风格或局部建议标为 `MEDIUM`/`LOW`，避免无休止扩大阻塞范围。\n")
 	}
 	sb.WriteString("\n")
+	if fb := strings.TrimSpace(in.ValidationFeedback); fb != "" {
+		sb.WriteString("## 上次输出格式校验失败（必须修正）\n\n")
+		sb.WriteString("你上一轮输出的 JSON 未通过机器校验，错误如下；请重新输出**完整且严格满足下方格式的 JSON**，务必包含所有顶层必填字段：\n\n")
+		sb.WriteString(fenceBlock("text", fb))
+		sb.WriteString("\n\n")
+	}
 
 	sb.WriteString("## 输出格式（与当前 checkpoint_sha 精确绑定）\n\n")
 	schema := fmt.Sprintf(`{

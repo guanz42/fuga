@@ -350,3 +350,153 @@ func TestSelectReviewSkipsRejectedMalformedHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitLocalSequentialIterationAndBranchFallback(t *testing.T) {
+	t.Parallel()
+	origRepo, base, cfg := setupEngineEnv(t)
+
+	// Task 1: auto-derived title, emits stage_started, commits locally onto origRepo's current branch.
+	dev1 := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		return "handoff 1", os.WriteFile(filepath.Join(req.WorkDir, "iter1.txt"), []byte("v1\n"), 0o644)
+	})
+	rev := standardRevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), false), nil
+	})
+	eng1 := newTestEngine(cfg, dev1, rev)
+	st1Init, err := eng1.Init(InitRequest{
+		TaskID: "T-ITER-1", OrigRepo: origRepo, BaseSHA: base,
+		Template: "bug", Goal: "# 实现第一阶段能力\n详细说明", TestCmd: fastVerboseTestCmd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1Init.Title != "实现第一阶段能力" {
+		t.Fatalf("derived title = %q, want 实现第一阶段能力", st1Init.Title)
+	}
+	// Cannot commit before completion.
+	if _, err := eng1.CommitLocal("T-ITER-1", CommitOptions{}); err == nil {
+		t.Fatalf("expected CommitLocal before completion to fail")
+	}
+
+	st1, err := eng1.Run(context.Background(), "T-ITER-1")
+	if err != nil || st1.TaskStatus != state.TaskCompleted || st1.QualityStatus != state.QualityPassed {
+		t.Fatalf("task 1 failed: %s/%s err=%v", st1.TaskStatus, st1.QualityStatus, err)
+	}
+	// Verify stage_started events were emitted.
+	evs, err := state.LoadEvents(eng1.TaskDir("T-ITER-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startedStages []string
+	for _, ev := range evs {
+		if ev.Event == "stage_started" {
+			startedStages = append(startedStages, ev.Stage)
+		}
+	}
+	if len(startedStages) < 3 {
+		t.Fatalf("expected stage_started for dev/review/test, got %v", startedStages)
+	}
+
+	res1, err := eng1.CommitLocal("T-ITER-1", CommitOptions{})
+	if err != nil {
+		t.Fatalf("CommitLocal merge: %v", err)
+	}
+	if res1.Mode != CommitModeMerge || res1.AlreadyCommitted || res1.CommitSHA == "" {
+		t.Fatalf("unexpected CommitResult: %+v", res1)
+	}
+	if !strings.Contains(res1.CommitMessage, "实现第一阶段能力") {
+		t.Errorf("default commit message should include title, got %q", res1.CommitMessage)
+	}
+	// Repeat CommitLocal is idempotent.
+	res1Again, err := eng1.CommitLocal("T-ITER-1", CommitOptions{})
+	if err != nil || !res1Again.AlreadyCommitted || res1Again.CommitSHA != res1.CommitSHA {
+		t.Fatalf("expected idempotent repeat commit, got %+v err=%v", res1Again, err)
+	}
+
+	// Task 2: starts from HEAD in origRepo and must see iter1.txt from Task 1's local commit!
+	dev2 := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		prev, rerr := os.ReadFile(filepath.Join(req.WorkDir, "iter1.txt"))
+		if rerr != nil || string(prev) != "v1\n" {
+			return "", errors.New("task 2 did not inherit task 1 local commit")
+		}
+		return "handoff 2", os.WriteFile(filepath.Join(req.WorkDir, "iter2.txt"), []byte("v2\n"), 0o644)
+	})
+	eng2 := newTestEngine(cfg, dev2, rev)
+	st2Init, err := eng2.Init(InitRequest{
+		TaskID: "T-ITER-2", Title: "第二阶段迭代", OrigRepo: origRepo, BaseSHA: "HEAD",
+		Template: "bug", Goal: "在第一阶段基础上扩展", TestCmd: fastVerboseTestCmd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2Init.Title != "第二阶段迭代" {
+		t.Fatalf("explicit title = %q, want 第二阶段迭代", st2Init.Title)
+	}
+	if _, err := eng2.Run(context.Background(), "T-ITER-2"); err != nil {
+		t.Fatalf("task 2 run: %v", err)
+	}
+	// Exercise fallback local branch mode without touching origRepo working tree.
+	res2, err := eng2.CommitLocal("T-ITER-2", CommitOptions{NewBranch: true})
+	if err != nil {
+		t.Fatalf("CommitLocal branch: %v", err)
+	}
+	if res2.Mode != CommitModeBranch || res2.Branch != "fuga/T-ITER-2" {
+		t.Fatalf("unexpected branch commit result: %+v", res2)
+	}
+	if _, err := os.Stat(filepath.Join(origRepo, "iter2.txt")); !os.IsNotExist(err) {
+		t.Fatalf("local_branch mode must not modify origRepo working tree")
+	}
+}
+
+func TestDesignReviewAutoRetriesOnceOnFormatValidationFailure(t *testing.T) {
+	t.Parallel()
+	origRepo, base, cfg := setupEngineEnv(t)
+
+	dev := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		if strings.Contains(req.OutputPath, "design.md") {
+			return "# Design\n\n## Architecture\nSimple design.\n", nil
+		}
+		return "handoff", os.WriteFile(filepath.Join(req.WorkDir, "impl.txt"), []byte("ok\n"), 0o644)
+	})
+	var revCalls int
+	var secondPrompt, seenSchema string
+	rev := standardRevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		if strings.Contains(req.OutputPath, "design-review.json") {
+			revCalls++
+			seenSchema = req.OutputSchemaJSON
+			if revCalls == 1 {
+				// Simulate pi/deepseek omitting design_hash on first attempt.
+				return `{"reviewer_model":"deepseek-v4.1-flash","summary":"missing hash","findings":[]}`, nil
+			}
+			secondPrompt = req.Prompt
+			hash := extractDesignHashFromPrompt(t, req.Prompt)
+			return makeDesignReviewJSON("deepseek-v4.1-flash", hash, "v1/design.md", false), nil
+		}
+		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), false), nil
+	})
+
+	eng := newTestEngine(cfg, dev, rev)
+	if _, err := eng.Init(InitRequest{
+		TaskID: "T-VAL-RETRY", OrigRepo: origRepo, BaseSHA: base,
+		Template: "feature", EnableDesignStage: true, PauseAfterDesign: true,
+		Goal: "verify format validation auto retry", TestCmd: fastVerboseTestCmd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.Run(context.Background(), "T-VAL-RETRY")
+	if err != nil {
+		t.Fatalf("expected auto-retry to recover design-review, got err=%v", err)
+	}
+	if revCalls != 2 {
+		t.Fatalf("expected 2 design-review calls (1 fail + 1 retry), got %d", revCalls)
+	}
+	if !strings.Contains(seenSchema, `"design_hash"`) {
+		t.Errorf("expected OutputSchemaJSON to bind design_hash, got %q", seenSchema)
+	}
+	if !strings.Contains(secondPrompt, "missing or invalid 'design_hash'") {
+		t.Errorf("expected retry prompt to include validation feedback, got %q", secondPrompt)
+	}
+	if !st.CompletedStages[state.StageDesignReview] {
+		t.Fatalf("design-review should be marked completed after retry")
+	}
+}

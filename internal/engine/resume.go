@@ -132,6 +132,7 @@ func (e *Engine) ResumeWithOptions(ctx context.Context, taskID string, opts Resu
 		st.InvalidateFromStage(state.StageTest)
 	}
 
+	st.TaskStatus = state.TaskRunning
 	if err := e.commitState(taskDir, &st, "resume_started", state.ReasonResumeStarted, startStage,
 		fmt.Sprintf("resuming task from stage %s (required=%s, inputs_changed=%t, repo_dirty=%t)", startStage, required, inputsChanged, repoDirty)); err != nil {
 		return st, err
@@ -146,7 +147,7 @@ func (e *Engine) ResumeWithOptions(ctx context.Context, taskID string, opts Resu
 //     old OS process groups cannot survive reboot -> clear to IDLE and record reboot evidence event.
 //   - RUNNING (same boot or missing boot_id): probe ActivePGID via kill(-pgid, 0).
 //     Only GroupExited (ESRCH) allows clearing to IDLE; ALIVE or UNKNOWN rejects with exit code 2 without signaling.
-//   - LAUNCHING / UNKNOWN without proven reboot (including historical records missing ActiveBootID):
+//   - LAUNCHING / UNKNOWN without proven reboot:
 //     always rejected with exit code 2 for manual verification.
 func (e *Engine) verifyAndClearProcessGuard(taskDir string, st *state.TaskState, curBootID string, bootErr error) error {
 	if st.ProcessState == "" || st.ProcessState == state.ProcessIdle {
@@ -193,13 +194,9 @@ func (e *Engine) verifyAndClearProcessGuard(taskDir string, st *state.TaskState,
 		}
 
 	case state.ProcessLaunching, state.ProcessUnknown:
-		reason := "startup registration interrupted or exit state unknown"
-		if strings.TrimSpace(st.ActiveBootID) == "" {
-			reason = "historical state is missing active_boot_id; manual verification required"
-		}
 		return newSafetyErr(CodeProcessGuard,
-			fmt.Sprintf("cannot resume: process_state=%s (attempt=%s pgid=%d): %s",
-				st.ProcessState, st.ActiveAttemptID, st.ActivePGID, reason), nil)
+			fmt.Sprintf("cannot resume: process_state=%s (attempt=%s pgid=%d): startup registration interrupted or exit state unknown",
+				st.ProcessState, st.ActiveAttemptID, st.ActivePGID), nil)
 
 	default:
 		return newSafetyErr(CodeProcessGuard,

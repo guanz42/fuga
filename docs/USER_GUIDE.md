@@ -455,15 +455,16 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
 移动端可在飞书内全程免敲复杂 CLI 参数完成建单、忽略阻塞项、恢复与导出：
 
 - **新建任务表单卡片**：
-  - 向机器人发送 `new` 或 `新建`，机器人会回复交互表单卡片（`fuga_create_form`），可点选全局 `remote.allowed_repos` 已注册的仓库别名（单仓库自动预选）、流程模板（标准 Feature / Feature + 设计评审 / Bug 修复）、输入任务目标（支持手机语音转文字）及可选涉及路径（写入 `FUGA_TARGET_FILES` 供 `hooks` 消费）。
-  - 提交后立即初始化隔离副本并后台启动 `fuga run`，原卡片自动替换为结果卡片（大仓克隆超过 `1500ms` 时先展示初始化中卡片，完成后异步回刷，失败降级文本提示）。
+  - 向机器人发送 `new` 或 `新建`，机器人会回复交互表单卡片（`fuga_create_form`），可点选全局 `remote.allowed_repos` 已注册的仓库别名（单仓库自动预选）、流程模板（功能开发 / 含设计评审 / 设计评审后暂停确认 / 缺陷修复），填写可选任务标题（留空自动取目标首行）、任务目标（支持手机语音转文字）、可选基线引用（默认 `HEAD`，支持本地分支或提交 SHA）、可选验证命令及涉及路径（写入 `FUGA_TARGET_FILES` 供 `hooks` 消费）。
+  - 提交后立即初始化隔离副本并后台启动 `fuga run`，原卡片自动成为该任务的**实时进度主卡**（后续阶段切换、执行 Agent/模型、耗时与自动修订进度原地刷新，不刷屏）。
   - 若 `remote.allowed_repos` 未配置，默认 Fail-Closed 拒绝远程建单并提示在全局 `~/.fuga/config.json` 配置。
 - **通知卡片按钮与内嵌「忽略阻塞项」表单**：
+  - 常规推进（模型准入、阶段开始/完成、自动打回修订）原地刷新主进度卡；阻塞、失败、等待确认、取消与任务完成会新发强提醒卡片，展示任务标题、执行 Agent 与模型、诊断原因与 `Summary` 详情。
+  - `RUNNING` 态（本服务托管）：主进度卡显示 **中止任务（Cancel）** 红色按钮（带二次确认弹窗）。
   - `WAITING_USER` / `FAILED` 态：显示 **恢复任务（Resume）** 按钮。
   - 存在阻塞 Finding 且非 `RUNNING` 态：卡片底部内嵌 **忽略阻塞项表单**（`fuga_ignore_form`，单阻塞项自动预选），点选 Finding 并填写忽略原因提交后，原卡片原地刷新最新状态序号与剩余阻塞项；全部忽略后表单自动消失，可直接点击原卡片的 **恢复任务（Resume）** 继续推进。
-  - 存在候选快照且已通过（`COMPLETED` + `PASSED` / `ACCEPTED_WITH_RISKS`）：显示 **导出补丁（Export）** 按钮。
+  - 存在候选快照且已通过（`COMPLETED` + `PASSED` / `ACCEPTED_WITH_RISKS`）：显示 **本地合并提交**（合入原仓当前本地分支并 `git commit`，严禁 `git push`，完成后发 `new` 即可直接连续迭代）、**新建本地分支**（原仓有未提交改动时的零触碰兜底 `fuga/<task-id>`，均附二次确认弹窗）与 **导出补丁（Export）** 按钮。
   - 存在候选快照但质量未通过/未完成：显示 **强制导出（--force）** 红色按钮，点击会弹出飞书原生二次确认框。
-  - `RUNNING` 态：不显示写按钮与忽略表单。
   - **防误触保护**：每张卡片绑定发卡时的状态序号，若任务已继续推进，再点击历史旧卡片按钮或提交旧卡忽略表单都会自动拦截、弹过期 Toast 并移除旧卡片控件。
 - **飞书文本指令**（私聊直接发，群聊可 `@机器人`，可选带 `fuga` 前缀）：
 
@@ -472,11 +473,15 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
 | `help` | 查看指令帮助 |
 | `new` / `新建` | 弹出新建任务交互表单卡片 |
 | `repos` | 查看 `remote.allowed_repos` 已注册仓库别名 |
-| `list` | 列出当前所有任务状态摘要 |
-| `status <task-id>` | 查看单任务状态、预算与阻塞 `finding_id` / `attempt_id` |
-| `resume <task-id> [--from <stage>]` | 异步恢复任务（秒回已受理；并发锁冲突返回拦截提示） |
+| `list` | 列出当前所有任务标题与状态摘要 |
+| `status <task-id>` | 查看单任务标题、模型绑定、预算、本地提交与阻塞 `finding_id` / `attempt_id` |
+| `diff <task-id>` | 查看当前检查点的变更统计与 diff 摘录 |
+| `show <task-id> <design\|delivery\|logs>` | 查看设计稿、交付报告或最新验证日志摘录 |
+| `cancel <task-id>` | 中止当前服务托管运行中的任务 |
+| `resume <task-id> [--from <stage>] [--rebind-models]` | 异步恢复任务（秒回已受理；并发锁冲突返回拦截提示） |
 | `ignore <task-id> <finding-id> --reason "<说明>" [--report <attempt-id>]` | 忽略阻塞项并记录原因 |
 | `export <task-id> [--force]` | 导出并校验 `candidate.patch` 与 `delivery.md` |
+| `commit <task-id> [--message "<说明>"] [--branch <名称> \| --new-branch]` | 在原仓本地合并提交或创建独立本地分支（严禁 `git push`） |
 
 ### 6.5 优雅停机与 macOS `launchd` 托管示例
 

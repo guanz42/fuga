@@ -26,17 +26,21 @@ type TaskCursor struct {
 // ServeState is the durable serve-side cursor and dedupe state, persisted separately from
 // task directories in ~/.fuga/serve-state.json (Q-008).
 type ServeState struct {
-	Version         int                   `json:"version"`
-	TaskCursors     map[string]TaskCursor `json:"task_cursors"`
-	ProcessedEvents map[string]int64      `json:"processed_events"`
+	Version           int                   `json:"version"`
+	TaskCursors       map[string]TaskCursor `json:"task_cursors"`
+	ProcessedEvents   map[string]int64      `json:"processed_events"`
+	TaskNotifyChats   map[string]string     `json:"task_notify_chats,omitempty"`
+	TaskProgressCards map[string]string     `json:"task_progress_cards,omitempty"`
 }
 
 // newServeState returns an initialized empty ServeState.
 func newServeState() ServeState {
 	return ServeState{
-		Version:         ServeStateVersion,
-		TaskCursors:     make(map[string]TaskCursor),
-		ProcessedEvents: make(map[string]int64),
+		Version:           ServeStateVersion,
+		TaskCursors:       make(map[string]TaskCursor),
+		ProcessedEvents:   make(map[string]int64),
+		TaskNotifyChats:   make(map[string]string),
+		TaskProgressCards: make(map[string]string),
 	}
 }
 
@@ -63,6 +67,12 @@ func LoadServeState(path string) (ServeState, error) {
 	}
 	if st.ProcessedEvents == nil {
 		st.ProcessedEvents = make(map[string]int64)
+	}
+	if st.TaskNotifyChats == nil {
+		st.TaskNotifyChats = make(map[string]string)
+	}
+	if st.TaskProgressCards == nil {
+		st.TaskProgressCards = make(map[string]string)
 	}
 	return st, nil
 }

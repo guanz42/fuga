@@ -193,23 +193,12 @@ func TestCreateAndRemoveWorktreeAndOrigUntouched(t *testing.T) {
 		t.Errorf("expected worktree to be unregistered, got:\n%s", wtList)
 	}
 
-	// Calling RemoveWorktree again (or when origRepo is gone) is idempotent,
-	// and also cleans up legacy standalone clone directories cleanly.
+	// Calling RemoveWorktree again (or when origRepo is gone) is idempotent.
 	if err := RemoveWorktree(origRepo, targetRepo); err != nil {
 		t.Errorf("idempotent RemoveWorktree failed: %v", err)
 	}
 	if err := RemoveWorktree(filepath.Join(t.TempDir(), "missing-orig"), targetRepo); err != nil {
 		t.Errorf("RemoveWorktree with missing origRepo failed: %v", err)
-	}
-	legacyClone := filepath.Join(t.TempDir(), "legacy-clone")
-	if _, err := runGitChecked("", "clone", "--local", "--no-hardlinks", origRepo, legacyClone); err != nil {
-		t.Fatalf("create legacy clone: %v", err)
-	}
-	if err := RemoveWorktree(origRepo, legacyClone); err != nil {
-		t.Errorf("RemoveWorktree on legacy standalone clone failed: %v", err)
-	}
-	if _, err := os.Stat(legacyClone); !os.IsNotExist(err) {
-		t.Errorf("expected legacy clone %s to be removed", legacyClone)
 	}
 }
 
@@ -559,5 +548,110 @@ func TestRestoreCheckpointCleanFailsOnLeftoverNestedGitRepo(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "nested-subrepo") {
 		t.Errorf("expected error to report leftover nested-subrepo diff, got: %v", err)
+	}
+}
+
+func TestApplyPatchAndCommitGuardsAndSuccess(t *testing.T) {
+	t.Parallel()
+	origRepo, baseSHA := initSampleRepo(t)
+	taskDir := t.TempDir()
+	wtRepo := filepath.Join(taskDir, "repo")
+	if err := CreateWorktree(origRepo, baseSHA, wtRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, wtRepo) })
+
+	writeTestFile(t, filepath.Join(wtRepo, "feature.txt"), "hello world\n", 0o644)
+	cpSHA, cpTree, err := CreateCheckpointCommit(wtRepo, 1)
+	if err != nil {
+		t.Fatalf("CreateCheckpointCommit: %v", err)
+	}
+	verified, patchPath, detail, err := ExportAndVerifyPatch(wtRepo, baseSHA, cpSHA, taskDir)
+	if err != nil || !verified {
+		t.Fatalf("ExportAndVerifyPatch: verified=%v detail=%s err=%v", verified, detail, err)
+	}
+
+	// Dirty tracked file in origRepo must fail closed without applying patch.
+	writeTestFile(t, filepath.Join(origRepo, "README.md"), "dirty edit\n", 0o644)
+	if _, _, err := ApplyPatchAndCommit(origRepo, baseSHA, cpTree, patchPath, "feat: add feature"); err == nil {
+		t.Fatalf("expected dirty origRepo to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(origRepo, "feature.txt")); !os.IsNotExist(err) {
+		t.Fatalf("dirty rejection must not leave feature.txt behind")
+	}
+	if _, err := runGitChecked(origRepo, "checkout", "--", "README.md"); err != nil {
+		t.Fatalf("restore README: %v", err)
+	}
+
+	// Detached HEAD must fail closed.
+	origBranch, err := CurrentBranch(origRepo)
+	if err != nil {
+		t.Fatalf("CurrentBranch: %v", err)
+	}
+	if _, err := runGitChecked(origRepo, "checkout", "--detach", baseSHA); err != nil {
+		t.Fatalf("detach HEAD: %v", err)
+	}
+	if _, _, err := ApplyPatchAndCommit(origRepo, baseSHA, cpTree, patchPath, "feat: add feature"); err == nil {
+		t.Fatalf("expected detached HEAD to be rejected")
+	}
+	if _, err := runGitChecked(origRepo, "checkout", origBranch); err != nil {
+		t.Fatalf("checkout %s: %v", origBranch, err)
+	}
+
+	// Clean origRepo at baseSHA succeeds and verifies tree SHA == checkpointTree.
+	branch, commitSHA, err := ApplyPatchAndCommit(origRepo, baseSHA, cpTree, patchPath, "feat: add feature")
+	if err != nil {
+		t.Fatalf("ApplyPatchAndCommit: %v", err)
+	}
+	if branch != origBranch {
+		t.Errorf("branch = %q, want %q", branch, origBranch)
+	}
+	headTree, err := RevParse(origRepo, commitSHA+"^{tree}")
+	if err != nil || headTree != cpTree {
+		t.Errorf("committed tree = %q, want %q (err=%v)", headTree, cpTree, err)
+	}
+	data, err := os.ReadFile(filepath.Join(origRepo, "feature.txt"))
+	if err != nil || string(data) != "hello world\n" {
+		t.Errorf("feature.txt = %q (err=%v)", string(data), err)
+	}
+}
+
+func TestCommitToNewBranchLeavesOrigRepoUntouched(t *testing.T) {
+	t.Parallel()
+	origRepo, baseSHA := initSampleRepo(t)
+	taskDir := t.TempDir()
+	wtRepo := filepath.Join(taskDir, "repo")
+	if err := CreateWorktree(origRepo, baseSHA, wtRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, wtRepo) })
+
+	writeTestFile(t, filepath.Join(wtRepo, "isolated.txt"), "branch only\n", 0o644)
+	_, cpTree, err := CreateCheckpointCommit(wtRepo, 1)
+	if err != nil {
+		t.Fatalf("CreateCheckpointCommit: %v", err)
+	}
+
+	// Protected branch names are rejected.
+	if _, err := CommitToNewBranch(origRepo, baseSHA, cpTree, "main", "msg"); err == nil {
+		t.Fatalf("expected main to be rejected")
+	}
+
+	// Dirty origRepo does not block CommitToNewBranch and remains untouched.
+	writeTestFile(t, filepath.Join(origRepo, "README.md"), "local wip\n", 0o644)
+	commitSHA, err := CommitToNewBranch(origRepo, baseSHA, cpTree, "fuga/task-1", "feat: branch commit")
+	if err != nil {
+		t.Fatalf("CommitToNewBranch: %v", err)
+	}
+	refSHA, err := RevParse(origRepo, "refs/heads/fuga/task-1")
+	if err != nil || refSHA != commitSHA {
+		t.Fatalf("branch ref = %q, want %q (err=%v)", refSHA, commitSHA, err)
+	}
+	if _, err := os.Stat(filepath.Join(origRepo, "isolated.txt")); !os.IsNotExist(err) {
+		t.Fatalf("CommitToNewBranch must not touch origRepo working tree")
+	}
+	// Existing branch cannot be overwritten.
+	if _, err := CommitToNewBranch(origRepo, baseSHA, cpTree, "fuga/task-1", "feat: duplicate"); err == nil {
+		t.Fatalf("expected duplicate branch name to fail closed")
 	}
 }

@@ -67,8 +67,9 @@ type Watcher struct {
 	pollInterval time.Duration
 	now          func() time.Time
 
-	hub      *TaskEventHub
-	notifier Notifier
+	hub       *TaskEventHub
+	notifier  Notifier
+	jobActive jobActive
 
 	// consoleBaseURL optionally prefixes task deep links in notifications (e.g. a Tailscale URL).
 	consoleBaseURL string
@@ -107,6 +108,62 @@ func (w *Watcher) SetNotifier(n Notifier) { w.notifier = n }
 
 // SetConsoleBaseURL sets the optional prefix used for task deep links in notifications.
 func (w *Watcher) SetConsoleBaseURL(u string) { w.consoleBaseURL = u }
+
+// SetJobActive configures the predicate used to determine if a task is actively managed by serve.
+func (w *Watcher) SetJobActive(fn func(taskID string) bool) { w.jobActive = fn }
+
+// RegisterTaskChat records the originating chat_id and optional initial progress card message_id
+// for taskID so subsequent progress updates patch the card in place and route to the right chat.
+func (w *Watcher) RegisterTaskChat(taskID, chatID, progressMsgID string) {
+	if taskID == "" {
+		return
+	}
+	w.mu.Lock()
+	if w.state.TaskNotifyChats == nil {
+		w.state.TaskNotifyChats = make(map[string]string)
+	}
+	if w.state.TaskProgressCards == nil {
+		w.state.TaskProgressCards = make(map[string]string)
+	}
+	changed := false
+	if chatID != "" && w.state.TaskNotifyChats[taskID] != chatID {
+		w.state.TaskNotifyChats[taskID] = chatID
+		changed = true
+	}
+	if progressMsgID != "" && w.state.TaskProgressCards[taskID] != progressMsgID {
+		w.state.TaskProgressCards[taskID] = progressMsgID
+		changed = true
+	}
+	if changed {
+		_ = w.persist()
+	}
+	w.mu.Unlock()
+}
+
+func (w *Watcher) taskChatID(taskID string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.state.TaskNotifyChats[taskID]
+}
+
+func (w *Watcher) progressCardID(taskID string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.state.TaskProgressCards[taskID]
+}
+
+func (w *Watcher) setProgressCardID(taskID, messageID string) {
+	if taskID == "" || messageID == "" {
+		return
+	}
+	w.mu.Lock()
+	if w.state.TaskProgressCards == nil {
+		w.state.TaskProgressCards = make(map[string]string)
+	}
+	w.state.TaskProgressCards[taskID] = messageID
+	_ = w.persist()
+	w.mu.Unlock()
+}
 
 // Hub returns the event hub so the HTTP layer can register SSE subscribers.
 func (w *Watcher) Hub() *TaskEventHub { return w.hub }

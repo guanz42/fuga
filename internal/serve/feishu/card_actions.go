@@ -55,6 +55,8 @@ type CardActionOptions struct {
 	ConsoleBaseURL string
 	ExportSyncWait time.Duration
 	Tracker        serve.AsyncTracker
+	TaskChats      serve.TaskChatRegistrar
+	HasNotifyChat  bool
 	PatchCard      PatchCardFunc
 	SendText       SendTextFunc
 	Now            func() time.Time
@@ -62,7 +64,7 @@ type CardActionOptions struct {
 
 // CardActionHandler processes Feishu interactive card button callbacks per docs/TECH_DESIGN.md §8.2
 // and Q-009: Fail-Closed whitelist, persistent event_id dedupe, transition_seq staleness guard,
-// Resume/Export execution, and 3-second timeout protection for slow exports.
+// Resume/Export/Cancel/CommitLocal execution, and 3-second timeout protection.
 type CardActionHandler struct {
 	allowedOpenIDs map[string]struct{}
 	allowedChatIDs map[string]struct{}
@@ -71,6 +73,8 @@ type CardActionHandler struct {
 	consoleBaseURL string
 	exportSyncWait time.Duration
 	tracker        serve.AsyncTracker
+	taskChats      serve.TaskChatRegistrar
+	hasNotifyChat  bool
 	patchCard      PatchCardFunc
 	sendText       SendTextFunc
 	now            func() time.Time
@@ -107,6 +111,8 @@ func NewCardActionHandler(cfg CommandConfig, deduper serve.EventDeduper, svc ser
 		consoleBaseURL: strings.TrimRight(strings.TrimSpace(opts.ConsoleBaseURL), "/"),
 		exportSyncWait: syncWait,
 		tracker:        opts.Tracker,
+		taskChats:      opts.TaskChats,
+		hasNotifyChat:  opts.HasNotifyChat,
 		patchCard:      opts.PatchCard,
 		sendText:       opts.SendText,
 		now:            nowFn,
@@ -156,7 +162,7 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 		return h.handleCreateTaskCallback(act, eventID, openID)
 	case "ignore":
 		return h.handleIgnoreCallback(act, eventID)
-	case "resume", "export":
+	case "resume", "export", "cancel", "commit_local":
 		return h.handleTaskButtonCallback(act, eventID, openID, action)
 	default:
 		return toastResult("error", "无效的卡片按钮载荷")
@@ -188,10 +194,15 @@ func (h *CardActionHandler) handleCreateTaskCallback(act InboundCardAction, even
 
 	template := "feature"
 	enableDesign := false
+	pauseAfterDesign := false
 	switch strings.TrimSpace(act.FormValue["mode"]) {
 	case "feature_design":
 		template = "feature"
 		enableDesign = true
+	case "feature_design_pause":
+		template = "feature"
+		enableDesign = true
+		pauseAfterDesign = true
 	case "bug":
 		template = "bug"
 	default:
@@ -204,11 +215,15 @@ func (h *CardActionHandler) handleCreateTaskCallback(act InboundCardAction, even
 	}
 
 	req := serve.CreateTaskRequest{
-		RepoAlias:    repoAlias,
-		Template:     template,
-		EnableDesign: enableDesign,
-		Goal:         goal,
-		HookEnv:      hookEnv,
+		RepoAlias:        repoAlias,
+		Title:            strings.TrimSpace(act.FormValue["title"]),
+		BaseRef:          strings.TrimSpace(act.FormValue["base_ref"]),
+		Template:         template,
+		EnableDesign:     enableDesign,
+		PauseAfterDesign: pauseAfterDesign,
+		Goal:             goal,
+		TestCmd:          strings.TrimSpace(act.FormValue["test_cmd"]),
+		HookEnv:          hookEnv,
 	}
 
 	if res, ok := h.claimEvent(eventID); !ok {
@@ -253,13 +268,19 @@ func (h *CardActionHandler) handleCreateTaskAction(act InboundCardAction, openID
 	defer timer.Stop()
 	select {
 	case out := <-resCh:
-		return h.formatSyncCreateTaskResult(req, openID, out)
+		if out.err == nil && h.taskChats != nil && out.st.TaskID != "" {
+			h.taskChats.RegisterTaskChat(out.st.TaskID, strings.TrimSpace(act.OpenChatID), strings.TrimSpace(act.OpenMessageID))
+		}
+		return h.formatSyncCreateTaskResult(act, req, openID, out)
 	case <-timer.C:
 		mu.Lock()
 		select {
 		case out := <-resCh:
 			mu.Unlock()
-			return h.formatSyncCreateTaskResult(req, openID, out)
+			if out.err == nil && h.taskChats != nil && out.st.TaskID != "" {
+				h.taskChats.RegisterTaskChat(out.st.TaskID, strings.TrimSpace(act.OpenChatID), strings.TrimSpace(act.OpenMessageID))
+			}
+			return h.formatSyncCreateTaskResult(act, req, openID, out)
 		default:
 			timedOut = true
 			mu.Unlock()
@@ -273,13 +294,13 @@ func (h *CardActionHandler) handleCreateTaskAction(act InboundCardAction, openID
 	}
 }
 
-func (h *CardActionHandler) formatSyncCreateTaskResult(req serve.CreateTaskRequest, openID string, out createTaskOutcome) CardActionResult {
+func (h *CardActionHandler) formatSyncCreateTaskResult(act InboundCardAction, req serve.CreateTaskRequest, openID string, out createTaskOutcome) CardActionResult {
 	if out.err != nil {
 		return toastResult("error", fmt.Sprintf("创建任务失败。%s", serve.ActionErrorText(out.err)))
 	}
 	return CardActionResult{
 		Toast:       &CardToast{Type: "success", Content: "已创建并启动 " + out.st.TaskID},
-		UpdatedCard: h.buildCreateSuccessCard(req, out.st, openID),
+		UpdatedCard: h.buildCreateSuccessCard(act, req, out.st, openID),
 	}
 }
 
@@ -292,7 +313,10 @@ func (h *CardActionHandler) finishAsyncCreateTask(ctx context.Context, act Inbou
 		finalCard, _ = marshalCard(BuildCreateTaskResultCard("创建任务失败", "red", body, note))
 		fallbackText = fmt.Sprintf("创建任务失败（repo=%s）。%s", req.RepoAlias, serve.ActionErrorText(out.err))
 	} else {
-		finalCard, _ = marshalCard(h.buildCreateSuccessCard(req, out.st, openID))
+		if h.taskChats != nil && out.st.TaskID != "" {
+			h.taskChats.RegisterTaskChat(out.st.TaskID, strings.TrimSpace(act.OpenChatID), strings.TrimSpace(act.OpenMessageID))
+		}
+		finalCard, _ = marshalCard(h.buildCreateSuccessCard(act, req, out.st, openID))
 		fallbackText = fmt.Sprintf("已创建并启动任务 %s（仓库 %s）", out.st.TaskID, req.RepoAlias)
 		if h.consoleBaseURL != "" {
 			fallbackText += "\n控制台：" + h.consoleBaseURL + "/tasks/" + out.st.TaskID
@@ -318,14 +342,22 @@ func (h *CardActionHandler) finishAsyncCreateTask(ctx context.Context, act Inbou
 	}
 }
 
-func (h *CardActionHandler) buildCreateSuccessCard(req serve.CreateTaskRequest, st state.TaskState, openID string) map[string]any {
+func (h *CardActionHandler) buildCreateSuccessCard(act InboundCardAction, req serve.CreateTaskRequest, st state.TaskState, openID string) map[string]any {
 	consoleURL := ""
 	if h.consoleBaseURL != "" && st.TaskID != "" {
 		consoleURL = h.consoleBaseURL + "/tasks/" + st.TaskID
 	}
 	body := formatCreateTaskBody(req, st.TaskID, consoleURL)
-	note := fmt.Sprintf("已创建并启动（操作者：%s · %s），后续进度将通过卡片通知。", openID, h.now().Format("15:04:05"))
-	return BuildCreateTaskResultCard(fmt.Sprintf("已创建任务 · %s", st.TaskID), "green", body, note)
+	titleText := st.TaskID
+	if t := strings.TrimSpace(st.Title); t != "" {
+		titleText = truncateRunes(t, 36)
+	}
+	noteSuffix := "后续进度将在本卡片实时更新。"
+	if !h.hasNotifyChat && strings.TrimSpace(act.OpenChatID) == "" {
+		noteSuffix = "提示：未配置 notify_chat_id，不会推送阶段通知卡片。"
+	}
+	note := fmt.Sprintf("已创建并启动（操作者：%s · %s），%s", openID, h.now().Format("15:04:05"), noteSuffix)
+	return BuildCreateTaskResultCard(fmt.Sprintf("已创建任务 · %s", titleText), "green", body, note)
 }
 
 func formatCreateTaskBody(req serve.CreateTaskRequest, taskID, consoleURL string) string {
@@ -333,15 +365,26 @@ func formatCreateTaskBody(req serve.CreateTaskRequest, taskID, consoleURL string
 	if taskID != "" {
 		b.WriteString(fmt.Sprintf("**任务 ID**：`%s`\n", escapeMarkdown(taskID)))
 	}
+	if t := strings.TrimSpace(req.Title); t != "" {
+		b.WriteString(fmt.Sprintf("**任务标题**：%s\n", escapeMarkdown(t)))
+	}
 	b.WriteString(fmt.Sprintf("**目标仓库**：`%s`\n", escapeMarkdown(req.RepoAlias)))
 	modeLabel := "功能开发"
 	switch {
 	case req.Template == "bug":
 		modeLabel = "缺陷修复"
+	case req.EnableDesign && req.PauseAfterDesign:
+		modeLabel = "功能开发（设计评审后暂停确认）"
 	case req.EnableDesign:
 		modeLabel = "功能开发（含设计评审）"
 	}
 	b.WriteString(fmt.Sprintf("**流程模板**：%s\n", escapeMarkdown(modeLabel)))
+	if br := strings.TrimSpace(req.BaseRef); br != "" {
+		b.WriteString(fmt.Sprintf("**基线引用**：`%s`\n", escapeMarkdown(br)))
+	}
+	if tc := strings.TrimSpace(req.TestCmd); tc != "" {
+		b.WriteString(fmt.Sprintf("**验证命令**：`%s`\n", escapeMarkdown(tc)))
+	}
 	if tf := strings.TrimSpace(req.HookEnv["FUGA_TARGET_FILES"]); tf != "" {
 		b.WriteString(fmt.Sprintf("**涉及路径**：`%s`\n", escapeMarkdown(tf)))
 	}
@@ -449,9 +492,135 @@ func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, even
 		return h.handleResumeAction(taskID, openID, notif)
 	case "export":
 		return h.handleExportAction(act, taskID, openID, force, notif)
+	case "cancel":
+		return h.handleCancelAction(taskID, openID, notif)
+	case "commit_local":
+		mode := strings.ToLower(strings.TrimSpace(act.Value["mode"]))
+		opts := engine.CommitOptions{NewBranch: mode == "branch"}
+		return h.handleCommitLocalAction(act, taskID, openID, opts, notif)
 	default:
 		return toastResult("error", "不支持的卡片动作")
 	}
+}
+
+func (h *CardActionHandler) handleCancelAction(taskID, openID string, notif serve.Notification) CardActionResult {
+	if err := h.svc.Cancel(taskID); err != nil {
+		return toastResult("error", fmt.Sprintf("中止任务失败。%s", serve.ActionErrorText(err)))
+	}
+	note := fmt.Sprintf("已请求中止任务 %s（操作者：%s · %s）", taskID, openID, h.now().Format("15:04:05"))
+	return CardActionResult{
+		Toast:       &CardToast{Type: "warning", Content: "正在中止任务 " + taskID},
+		UpdatedCard: BuildProgressCardObject(notif, note),
+	}
+}
+
+type commitLocalOutcome struct {
+	res engine.CommitResult
+	err error
+}
+
+func (h *CardActionHandler) handleCommitLocalAction(act InboundCardAction, taskID, openID string, opts engine.CommitOptions, notif serve.Notification) CardActionResult {
+	var mu sync.Mutex
+	timedOut := false
+	resCh := make(chan commitLocalOutcome, 1)
+
+	run := func(bgCtx context.Context) {
+		res, err := h.svc.CommitLocal(taskID, opts)
+		out := commitLocalOutcome{res: res, err: err}
+		mu.Lock()
+		isAsync := timedOut
+		if !isAsync {
+			resCh <- out
+		}
+		mu.Unlock()
+		if isAsync {
+			h.finishAsyncCommitLocal(bgCtx, act, taskID, openID, notif, out)
+		}
+	}
+
+	if h.tracker != nil {
+		if !h.tracker.Go(run) {
+			return toastResult("error", "服务正在停机，已拒绝本地提交")
+		}
+	} else {
+		go run(context.Background())
+	}
+
+	timer := time.NewTimer(h.exportSyncWait)
+	defer timer.Stop()
+	select {
+	case out := <-resCh:
+		return h.formatSyncCommitLocalResult(notif, out)
+	case <-timer.C:
+		mu.Lock()
+		select {
+		case out := <-resCh:
+			mu.Unlock()
+			return h.formatSyncCommitLocalResult(notif, out)
+		default:
+			timedOut = true
+			mu.Unlock()
+		}
+		note := fmt.Sprintf("正在执行本地提交（操作者：%s · %s，不执行 push），完成后将自动更新…", openID, h.now().Format("15:04:05"))
+		return CardActionResult{
+			Toast:       &CardToast{Type: "info", Content: "已受理本地提交，正在写入原仓库…"},
+			UpdatedCard: BuildCardObject(notif, note),
+		}
+	}
+}
+
+func (h *CardActionHandler) formatSyncCommitLocalResult(notif serve.Notification, out commitLocalOutcome) CardActionResult {
+	if out.err != nil {
+		return toastResult("error", fmt.Sprintf("本地提交失败。%s", serve.ActionErrorText(out.err)))
+	}
+	updatedNotif := applyCommitResult(notif, out.res)
+	note := commitText(out.res)
+	return CardActionResult{
+		Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("已本地提交至 %s（未 push）", out.res.Branch)},
+		UpdatedCard: BuildCardObject(updatedNotif, note),
+	}
+}
+
+func (h *CardActionHandler) finishAsyncCommitLocal(ctx context.Context, act InboundCardAction, taskID, openID string, notif serve.Notification, out commitLocalOutcome) {
+	var finalCard string
+	var fallbackText string
+	if out.err != nil {
+		note := fmt.Sprintf("本地提交失败（%s）。%s", h.now().Format("15:04:05"), serve.ActionErrorText(out.err))
+		finalCard, _ = BuildResolvedCardContent(notif, note)
+		fallbackText = fmt.Sprintf("任务 %s 本地提交失败。%s", taskID, serve.ActionErrorText(out.err))
+	} else {
+		updatedNotif := applyCommitResult(notif, out.res)
+		note := commitText(out.res)
+		finalCard, _ = BuildResolvedCardContent(updatedNotif, note)
+		fallbackText = commitText(out.res)
+	}
+
+	patchCtx, cancel := context.WithTimeout(ctx, sdkReqTimeout)
+	defer cancel()
+
+	if h.patchCard != nil && strings.TrimSpace(act.OpenMessageID) != "" && finalCard != "" {
+		if err := h.patchCard(patchCtx, act.OpenMessageID, finalCard); err == nil {
+			return
+		} else {
+			slog.Warn("feishu: async commit card patch failed, falling back to text message",
+				"task_id", taskID, "message_id", act.OpenMessageID, "open_id", openID, "error", err)
+		}
+	}
+	if h.sendText != nil && strings.TrimSpace(act.OpenChatID) != "" {
+		if err := h.sendText(patchCtx, act.OpenChatID, fallbackText); err != nil {
+			slog.Warn("feishu: async commit fallback text failed", "task_id", taskID, "chat_id", act.OpenChatID, "error", err)
+		}
+	}
+}
+
+func applyCommitResult(n serve.Notification, res engine.CommitResult) serve.Notification {
+	n.TaskStatus = res.State.TaskStatus
+	n.QualityStatus = res.State.QualityStatus
+	n.TransitionSeq = res.State.TransitionSeq
+	n.DeliveryModeLabel = res.Mode
+	n.DeliveryBranch = res.Branch
+	n.DeliveryCommitSHA = res.CommitSHA
+	return n
 }
 
 func (h *CardActionHandler) handleResumeAction(taskID, openID string, notif serve.Notification) CardActionResult {
@@ -585,8 +754,9 @@ func (h *CardActionHandler) notificationFromDetail(d serve.TaskDetail) serve.Not
 	if h.consoleBaseURL != "" {
 		consoleURL = h.consoleBaseURL + "/tasks/" + st.TaskID
 	}
-	return serve.Notification{
+	n := serve.Notification{
 		TaskID:             st.TaskID,
+		TaskTitle:          st.Title,
 		TransitionSeq:      st.TransitionSeq,
 		Stage:              st.CurrentStage,
 		Event:              "card_action",
@@ -596,6 +766,9 @@ func (h *CardActionHandler) notificationFromDetail(d serve.TaskDetail) serve.Not
 		ConsoleURL:         consoleURL,
 		CandidateAvailable: st.CandidateAvailable && st.CheckpointSHA != "",
 	}
+	serve.PopulateNotificationFromState("", st, &n, func(string) bool { return d.ActiveJob })
+	n.Blocking = blocking
+	return n
 }
 
 func applyExportResult(n serve.Notification, res engine.ExportResult) serve.Notification {

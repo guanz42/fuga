@@ -84,6 +84,7 @@ func New(cfg config.Config, devProv, revProv provider.Provider, optFns ...func(*
 // InitRequest holds parameters for initializing an isolated Fuga task workspace.
 type InitRequest struct {
 	TaskID             string
+	Title              string
 	OrigRepo           string
 	BaseSHA            string
 	Template           string // "bug" or "feature"
@@ -223,6 +224,7 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 
 	st := state.TaskState{
 		TaskID:            taskID,
+		Title:             state.NormalizeTitle(req.Title, req.Goal),
 		OrigRepo:          absOrigRepo,
 		BaseSHA:           resolvedBase,
 		Template:          template,
@@ -559,6 +561,8 @@ type attemptPrep struct {
 	consumeAgentBudget bool
 	allocateDesignRev  bool
 	allocateCodeRev    bool
+	emitStageStarted   bool
+	startSummary       string
 	cfg                *config.Config
 }
 
@@ -660,6 +664,16 @@ func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep a
 	st.ActiveBootID = bootID
 	st.ActiveStage = prep.stage
 
+	if prep.emitStageStarted {
+		summary := strings.TrimSpace(prep.startSummary)
+		if summary == "" {
+			summary = fmt.Sprintf("starting %s (v%d)", prep.stage, st.Version)
+		}
+		if err := e.commitState(taskDir, st, "stage_started", state.ReasonStageStarted, prep.stage, summary); err != nil {
+			return "", fmt.Errorf("persist LAUNCHING state and stage_started: %w", err)
+		}
+		return attemptID, nil
+	}
 	if err := e.saveStateOnly(taskDir, st); err != nil {
 		return "", fmt.Errorf("persist LAUNCHING state: %w", err)
 	}

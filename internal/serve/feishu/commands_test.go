@@ -24,7 +24,21 @@ type fakeCommandService struct {
 	ignoreCalls  int
 	exportCalls  int
 	resumeCalls  int
-	lastIgnore   struct{ taskID, reportID, findingID, reason string }
+	cancelCalls  int
+	commitCalls  int
+	previewCalls int
+	lastCancel   string
+	lastPreview  struct{ taskID, kind string }
+	previewText  string
+	previewErr   error
+	lastCommit   struct {
+		taskID string
+		opts   engine.CommitOptions
+	}
+	commitRes  engine.CommitResult
+	commitErr  error
+	cancelErr  error
+	lastIgnore struct{ taskID, reportID, findingID, reason string }
 	onIgnore     func(taskID, reportAttemptID, findingID, reason string)
 	lastExport   struct {
 		taskID string
@@ -46,6 +60,50 @@ func (f *fakeCommandService) TaskDetail(taskID string) (serve.TaskDetail, error)
 		return f.detailFn(taskID)
 	}
 	return f.detail, nil
+}
+func (f *fakeCommandService) TaskPreview(taskID, kind string) (string, error) {
+	f.previewCalls++
+	f.lastPreview.taskID = taskID
+	f.lastPreview.kind = kind
+	if f.previewErr != nil {
+		return "", f.previewErr
+	}
+	if f.previewText != "" {
+		return f.previewText, nil
+	}
+	return "preview:" + kind + ":" + taskID, nil
+}
+func (f *fakeCommandService) Cancel(taskID string) error {
+	f.cancelCalls++
+	f.lastCancel = taskID
+	return f.cancelErr
+}
+func (f *fakeCommandService) CommitLocal(taskID string, opts engine.CommitOptions) (engine.CommitResult, error) {
+	f.commitCalls++
+	f.lastCommit.taskID = taskID
+	f.lastCommit.opts = opts
+	if f.commitErr != nil {
+		return engine.CommitResult{}, f.commitErr
+	}
+	if f.commitRes.CommitSHA != "" {
+		return f.commitRes, nil
+	}
+	mode := engine.CommitModeMerge
+	branch := "main"
+	if opts.NewBranch || opts.Branch != "" {
+		mode = engine.CommitModeBranch
+		branch = opts.Branch
+		if branch == "" {
+			branch = "fuga/" + taskID
+		}
+	}
+	return engine.CommitResult{
+		State:         state.TaskState{TaskID: taskID, TaskStatus: state.TaskCompleted, QualityStatus: state.QualityPassed},
+		Mode:          mode,
+		Branch:        branch,
+		CommitSHA:     "abcdef1234567890",
+		CommitMessage: "feat: local commit",
+	}, nil
 }
 func (f *fakeCommandService) AllowedRepoAliases() []string { return f.aliases }
 func (f *fakeCommandService) CreateAndStart(req serve.CreateTaskRequest) (state.TaskState, error) {
@@ -247,6 +305,61 @@ func TestCommandHandlerPersistentEventDedupeAndEndToEndCommands(t *testing.T) {
 	}
 	if svc.resumeCalls != 1 {
 		t.Fatalf("duplicate event_id must not re-execute resume, got resumeCalls=%d", svc.resumeCalls)
+	}
+}
+
+func TestCommandHandlerNewMobileCommands(t *testing.T) {
+	dir := t.TempDir()
+	w := serve.NewWatcher(filepath.Join(dir, "runs"), filepath.Join(dir, "serve-state.json"), time.Hour, nil, nil)
+	svc := &fakeCommandService{
+		previewText: "1 file changed, 10 insertions(+)",
+		tasks: []serve.TaskSummary{
+			{TaskID: "t1", Title: "支持本地提交", TaskStatus: state.TaskCompleted, QualityStatus: state.QualityPassed, CurrentStage: state.StageTest},
+		},
+		detail: serve.TaskDetail{
+			TaskID: "t1",
+			State: state.TaskState{
+				TaskID: "t1", Title: "支持本地提交", TaskStatus: state.TaskCompleted, QualityStatus: state.QualityPassed, CurrentStage: state.StageTest,
+				Models: state.ModelsInfo{
+					Dev:    &state.ModelBinding{CLI: "codex", ActualModel: "gpt-5.3-codex"},
+					Review: &state.ModelBinding{CLI: "claude", ActualModel: "claude-sonnet-4-6"},
+				},
+			},
+		},
+	}
+	var replies []string
+	h := NewCommandHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, func(_ context.Context, _, _, text string) error {
+		replies = append(replies, text)
+		return nil
+	})
+
+	for _, m := range []InboundMessage{
+		{EventID: "ev-diff", OpenID: "ou_owner", ChatID: "oc_1", Text: "diff t1"},
+		{EventID: "ev-show", OpenID: "ou_owner", ChatID: "oc_1", Text: "show t1 delivery"},
+		{EventID: "ev-cancel", OpenID: "ou_owner", ChatID: "oc_1", Text: "cancel t1"},
+		{EventID: "ev-commit", OpenID: "ou_owner", ChatID: "oc_1", Text: `commit t1 --message "feat: done"`},
+		{EventID: "ev-commit-br", OpenID: "ou_owner", ChatID: "oc_1", Text: `commit t1 --branch fuga/custom`},
+		{EventID: "ev-st2", OpenID: "ou_owner", ChatID: "oc_1", Text: "status t1"},
+		{EventID: "ev-ls2", OpenID: "ou_owner", ChatID: "oc_1", Text: "list"},
+	} {
+		if err := h.HandleMessage(context.Background(), m); err != nil {
+			t.Fatalf("HandleMessage(%s): %v", m.EventID, err)
+		}
+	}
+	if svc.previewCalls != 2 || svc.lastPreview.kind != "delivery" {
+		t.Fatalf("unexpected preview calls: %d %+v", svc.previewCalls, svc.lastPreview)
+	}
+	if svc.cancelCalls != 1 || svc.lastCancel != "t1" {
+		t.Fatalf("unexpected cancel calls: %d %q", svc.cancelCalls, svc.lastCancel)
+	}
+	if svc.commitCalls != 2 || svc.lastCommit.opts.Branch != "fuga/custom" {
+		t.Fatalf("unexpected commit calls: %d %+v", svc.commitCalls, svc.lastCommit)
+	}
+	if !strings.Contains(replies[3], "未 push") || !strings.Contains(replies[5], "支持本地提交") || !strings.Contains(replies[5], "codex / gpt-5.3-codex") {
+		t.Errorf("unexpected replies: %q", replies)
+	}
+	if !strings.Contains(replies[6], "支持本地提交（t1）") {
+		t.Errorf("list reply missing title: %q", replies[6])
 	}
 }
 

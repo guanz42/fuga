@@ -199,8 +199,12 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 				b.WriteString(fmt.Sprintf("- %s：任务状态无法读取\n", t.TaskID))
 				continue
 			}
+			label := t.TaskID
+			if strings.TrimSpace(t.Title) != "" {
+				label = fmt.Sprintf("%s（%s）", t.Title, t.TaskID)
+			}
 			b.WriteString(fmt.Sprintf("- %s | %s | 质量结论 %s | 当前阶段 %s | 模型调用 %d/%d\n",
-				t.TaskID, taskStatus(t.TaskStatus), qualityStatus(t.QualityStatus),
+				label, taskStatus(t.TaskStatus), qualityStatus(t.QualityStatus),
 				presentation.WithRaw(presentation.StageLabel(t.CurrentStage), t.CurrentStage), t.AgentCallsUsed, t.MaxAgentCalls))
 		}
 		return strings.TrimRight(b.String(), "\n")
@@ -212,13 +216,24 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 		}
 		var b strings.Builder
 		st := d.State
-		b.WriteString(fmt.Sprintf("任务 %s\n任务状态 %s | 质量结论 %s | 当前阶段 %s | 进程状态 %s\n",
-			st.TaskID, taskStatus(st.TaskStatus), qualityStatus(st.QualityStatus),
+		if strings.TrimSpace(st.Title) != "" {
+			b.WriteString(fmt.Sprintf("任务 %s（%s）\n", st.Title, st.TaskID))
+		} else {
+			b.WriteString(fmt.Sprintf("任务 %s\n", st.TaskID))
+		}
+		b.WriteString(fmt.Sprintf("任务状态 %s | 质量结论 %s | 当前阶段 %s | 进程状态 %s\n",
+			taskStatus(st.TaskStatus), qualityStatus(st.QualityStatus),
 			presentation.WithRaw(presentation.StageLabel(st.CurrentStage), st.CurrentStage),
 			presentation.WithRaw(presentation.ProcessStateLabel(st.ProcessState), st.ProcessState)))
-		b.WriteString(fmt.Sprintf("修订次数：设计 %d/%d，代码 %d/%d | 模型调用 %d/%d | 正在恢复：%s\n",
+		if devM, revM := serve.FormatModelBinding(st.Models.Dev), serve.FormatModelBinding(st.Models.Review); devM != "" || revM != "" {
+			b.WriteString(fmt.Sprintf("Agent 模型：开发 %s | 评审 %s\n", fallbackDash(devM), fallbackDash(revM)))
+		}
+		b.WriteString(fmt.Sprintf("修订次数：设计 %d/%d，代码 %d/%d | 模型调用 %d/%d | 运行托管中：%s\n",
 			st.DesignRevisionCount, st.MaxRevisions, st.CodeRevisionCount, st.MaxRevisions,
 			st.AgentCallsUsed, st.MaxAgentCalls, presentation.YesNo(d.ActiveJob)))
+		if del := st.Evidence.Delivery; del != nil && del.CommitSHA != "" {
+			b.WriteString(fmt.Sprintf("本地提交：分支 %s（%s，未 push）\n", del.Branch, shortCommitSHA(del.CommitSHA)))
+		}
 		var blockingLines []string
 		for _, rev := range d.ActiveReviews {
 			if rev.Error != "" {
@@ -280,9 +295,64 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 		}
 		return exportText(res.State.TaskID, res)
 
+	case "commit":
+		res, err := h.svc.CommitLocal(cmd.TaskID, engine.CommitOptions{
+			Branch:    cmd.Branch,
+			Message:   cmd.Message,
+			NewBranch: cmd.NewBranch,
+		})
+		if err != nil {
+			return fmt.Sprintf("本地提交任务 %s 失败。%s", cmd.TaskID, serve.ActionErrorText(err))
+		}
+		return commitText(res)
+
+	case "cancel":
+		if err := h.svc.Cancel(cmd.TaskID); err != nil {
+			return fmt.Sprintf("中止任务 %s 失败。%s", cmd.TaskID, serve.ActionErrorText(err))
+		}
+		return fmt.Sprintf("已请求中止任务 %s，正在安全停止当前阶段子进程组。", cmd.TaskID)
+
+	case "diff":
+		preview, err := h.svc.TaskPreview(cmd.TaskID, "diff")
+		if err != nil {
+			return fmt.Sprintf("查看任务 %s 变更失败。%s", cmd.TaskID, serve.ActionErrorText(err))
+		}
+		return fmt.Sprintf("任务 %s 代码变更：\n%s", cmd.TaskID, preview)
+
+	case "show":
+		preview, err := h.svc.TaskPreview(cmd.TaskID, cmd.PreviewKind)
+		if err != nil {
+			return fmt.Sprintf("查看任务 %s %s 失败。%s", cmd.TaskID, cmd.PreviewKind, serve.ActionErrorText(err))
+		}
+		return fmt.Sprintf("任务 %s（%s）：\n%s", cmd.TaskID, cmd.PreviewKind, preview)
+
 	default:
 		return commandHelp()
 	}
+}
+
+func fallbackDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "未绑定"
+	}
+	return s
+}
+
+func commitText(res engine.CommitResult) string {
+	modeLabel := "本地合并提交"
+	if res.Mode == engine.CommitModeBranch {
+		modeLabel = "新建本地分支"
+	}
+	prefix := fmt.Sprintf("任务 %s %s成功（未 push）", res.State.TaskID, modeLabel)
+	if res.AlreadyCommitted {
+		prefix = fmt.Sprintf("任务 %s 当前快照已完成%s（幂等返回，未 push）", res.State.TaskID, modeLabel)
+	}
+	nextHint := "现在可直接发送 new 开启下一轮本地迭代。"
+	if res.Mode == engine.CommitModeBranch {
+		nextHint = fmt.Sprintf("新建迭代任务时可将基线引用填为 %s。", res.Branch)
+	}
+	return fmt.Sprintf("%s\n分支：%s\n提交：%s\n说明：%s\n%s",
+		prefix, res.Branch, shortCommitSHA(res.CommitSHA), res.CommitMessage, nextHint)
 }
 
 func taskStatus(value string) string {
@@ -307,9 +377,13 @@ func commandHelp() string {
 - repos（查看已注册仓库别名）
 - list
 - status <task-id>
+- diff <task-id>（查看代码变更统计与摘要）
+- show <task-id> <design|delivery|logs>（查看设计稿/交付报告/日志摘要）
+- cancel <task-id>（中止运行中的托管任务）
 - resume <task-id> [--from <stage>] [--rebind-models]
 - ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]
-- export <task-id> [--force]`)
+- export <task-id> [--force]
+- commit <task-id> [--message "<text>"] [--branch <name> | --new-branch]（仅本地提交，不 push）`)
 }
 
 // ParsedCommand is the structured result of parsing a Feishu remote text command.
@@ -320,6 +394,10 @@ type ParsedCommand struct {
 	FindingID    string
 	Reason       string
 	ReportID     string
+	PreviewKind  string
+	Branch       string
+	Message      string
+	NewBranch    bool
 	Force        bool
 	RebindModels bool
 }
@@ -446,6 +524,64 @@ func ParseCommand(raw string) (ParsedCommand, error) {
 			}
 		}
 		return cmd, nil
+
+	case "commit":
+		if len(args) < 1 {
+			return ParsedCommand{}, fmt.Errorf(`用法：commit <task-id> [--message "<text>"] [--branch <name> | --new-branch]`)
+		}
+		cmd := ParsedCommand{Name: "commit", TaskID: args[0]}
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--message", "-m":
+				if i+1 >= len(args) {
+					return ParsedCommand{}, fmt.Errorf("--message 缺少提交说明")
+				}
+				i++
+				cmd.Message = args[i]
+			case "--branch":
+				if i+1 >= len(args) {
+					return ParsedCommand{}, fmt.Errorf("--branch 缺少分支名称")
+				}
+				i++
+				cmd.Branch = args[i]
+			case "--new-branch":
+				cmd.NewBranch = true
+			default:
+				switch {
+				case strings.HasPrefix(args[i], "--message="):
+					cmd.Message = strings.TrimPrefix(args[i], "--message=")
+				case strings.HasPrefix(args[i], "--branch="):
+					cmd.Branch = strings.TrimPrefix(args[i], "--branch=")
+				default:
+					return ParsedCommand{}, fmt.Errorf("commit 未知参数 %q", args[i])
+				}
+			}
+		}
+		return cmd, nil
+
+	case "cancel":
+		if len(args) != 1 {
+			return ParsedCommand{}, fmt.Errorf("用法：cancel <task-id>")
+		}
+		return ParsedCommand{Name: "cancel", TaskID: args[0]}, nil
+
+	case "diff":
+		if len(args) != 1 {
+			return ParsedCommand{}, fmt.Errorf("用法：diff <task-id>")
+		}
+		return ParsedCommand{Name: "diff", TaskID: args[0]}, nil
+
+	case "show":
+		if len(args) != 2 {
+			return ParsedCommand{}, fmt.Errorf("用法：show <task-id> <design|delivery|logs>")
+		}
+		kind := strings.ToLower(strings.TrimSpace(args[1]))
+		switch kind {
+		case "design", "delivery", "logs":
+			return ParsedCommand{Name: "show", TaskID: args[0], PreviewKind: kind}, nil
+		default:
+			return ParsedCommand{}, fmt.Errorf("show 类型仅支持 design / delivery / logs，收到 %q", args[1])
+		}
 
 	default:
 		return ParsedCommand{Name: "help"}, nil

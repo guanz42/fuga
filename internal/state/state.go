@@ -149,6 +149,16 @@ type PatchEvidence struct {
 	Detail         string `json:"detail,omitempty"`
 }
 
+// DeliveryEvidence records a completed local merge-commit or local branch creation in orig_repo.
+type DeliveryEvidence struct {
+	Mode           string `json:"mode"` // "local_commit" | "local_branch"
+	Branch         string `json:"branch"`
+	CommitSHA      string `json:"commit_sha"`
+	CommitMessage  string `json:"commit_message"`
+	CheckpointTree string `json:"checkpoint_tree"`
+	CommittedAt    string `json:"committed_at"`
+}
+
 // HookEvidence summarizes one external command and links to its full output.
 type HookEvidence struct {
 	Stage         string `json:"stage"`
@@ -165,13 +175,14 @@ type HookEvidence struct {
 
 // EvidenceState holds the active evidence bound to the current task snapshot.
 type EvidenceState struct {
-	DesignReview           *ReviewEvidence `json:"design_review,omitempty"`
-	CodeReview             *ReviewEvidence `json:"code_review,omitempty"`
-	PreContextHooks        []HookEvidence  `json:"pre_context_hooks,omitempty"`
-	PreContextRenderedPath string          `json:"pre_context_rendered_path,omitempty"`
-	PreReviewHooks         []HookEvidence  `json:"pre_review_hooks,omitempty"`
-	Test                   *TestEvidence   `json:"test,omitempty"`
-	Patch                  *PatchEvidence  `json:"patch,omitempty"`
+	DesignReview           *ReviewEvidence   `json:"design_review,omitempty"`
+	CodeReview             *ReviewEvidence   `json:"code_review,omitempty"`
+	PreContextHooks        []HookEvidence    `json:"pre_context_hooks,omitempty"`
+	PreContextRenderedPath string            `json:"pre_context_rendered_path,omitempty"`
+	PreReviewHooks         []HookEvidence    `json:"pre_review_hooks,omitempty"`
+	Test                   *TestEvidence     `json:"test,omitempty"`
+	Patch                  *PatchEvidence    `json:"patch,omitempty"`
+	Delivery               *DeliveryEvidence `json:"delivery,omitempty"`
 }
 
 // IgnoredFinding records a user disposition bound to (stage, target_hash, report_attempt_id, finding_id).
@@ -209,6 +220,7 @@ type StageRecord struct {
 // TaskState is the sole authoritative state persisted atomically in state.json.
 type TaskState struct {
 	TaskID            string            `json:"task_id"`
+	Title             string            `json:"title,omitempty"`
 	OrigRepo          string            `json:"orig_repo"`
 	BaseSHA           string            `json:"base_sha"`
 	Template          string            `json:"template"`
@@ -858,6 +870,7 @@ func (st *TaskState) InvalidateFromStage(stage string) {
 	// (per task-state-recovery rule idle-test-cmd).
 	if stage != StageTest {
 		st.Evidence.Patch = nil
+		st.Evidence.Delivery = nil
 	}
 }
 
@@ -1013,4 +1026,37 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 		return QualityAcceptedWithRisks
 	}
 	return QualityPassed
+}
+
+// NormalizeTitle cleans an explicit task title or derives one from the first non-empty line of goal.
+func NormalizeTitle(explicit, goal string) string {
+	const maxExplicitRunes = 60
+	const maxDerivedRunes = 40
+	if cleaned := cleanSingleLine(explicit); cleaned != "" {
+		return truncateTitleRunes(cleaned, maxExplicitRunes)
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(goal, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimLeft(line, "#-*•> ")
+		line = cleanSingleLine(line)
+		if line != "" {
+			return truncateTitleRunes(line, maxDerivedRunes)
+		}
+	}
+	return ""
+}
+
+func cleanSingleLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateTitleRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }

@@ -215,8 +215,7 @@ func CreateWorktree(origRepo, baseSHA, targetRepo string) error {
 }
 
 // RemoveWorktree unregisters and deletes a linked worktree created by CreateWorktree.
-// If origRepo is missing or targetRepo is a legacy standalone clone, it falls back to removing
-// targetRepo and pruning stale worktree metadata so cleanup remains idempotent.
+// If origRepo is missing, it removes targetRepo directly so cleanup remains idempotent.
 func RemoveWorktree(origRepo, targetRepo string) error {
 	if strings.TrimSpace(targetRepo) == "" {
 		return nil
@@ -638,6 +637,210 @@ func VerifyPatch(repo, baseSHA, checkpointSHA, patchPath, taskDir string) (verif
 		return false, fmt.Sprintf("tree SHA mismatch: rebuilt=%s expected=%s", rebuiltTree, expectedTree), nil
 	}
 	return true, fmt.Sprintf("tree SHA matched: %s", rebuiltTree), nil
+}
+
+// CurrentBranch returns the short name of the currently checked-out local branch in repo,
+// or an error when repo is in a detached HEAD state.
+func CurrentBranch(repo string) (string, error) {
+	if strings.TrimSpace(repo) == "" {
+		return "", errors.New("repo must not be empty")
+	}
+	branch, err := runGitChecked(repo, "symbolic-ref", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return "", fmt.Errorf("repository %q is not on a local branch (detached HEAD)", repo)
+	}
+	return branch, nil
+}
+
+// ApplyPatchAndCommit applies a verified patch onto origRepo's currently checked-out local branch
+// and creates a local commit (never pushing to any remote). It fails closed if origRepo is in
+// detached HEAD, has tracked/staged uncommitted modifications, or if git apply --check fails.
+// When HEAD still equals baseSHA, it additionally verifies git write-tree == checkpointTree.
+func ApplyPatchAndCommit(origRepo, baseSHA, checkpointTree, patchPath, message string) (branch, commitSHA string, err error) {
+	origRepo = strings.TrimSpace(origRepo)
+	patchPath = strings.TrimSpace(patchPath)
+	message = strings.TrimSpace(message)
+	if origRepo == "" || patchPath == "" || message == "" {
+		return "", "", errors.New("origRepo, patchPath, and commit message must not be empty")
+	}
+
+	branch, err = CurrentBranch(origRepo)
+	if err != nil {
+		return "", "", err
+	}
+	origHead, err := RevParse(origRepo, "HEAD^{commit}")
+	if err != nil {
+		return "", "", fmt.Errorf("resolve origRepo HEAD: %w", err)
+	}
+
+	trackedStatus, _, statusErr := runGit(origRepo, "-c", "core.fileMode=true", "status", "--porcelain=v1", "--untracked-files=no")
+	if statusErr != nil {
+		return "", "", fmt.Errorf("check origRepo status: %w", statusErr)
+	}
+	if len(bytes.TrimSpace(trackedStatus)) > 0 {
+		return "", "", errors.New("original repository has uncommitted tracked or staged changes; clean workspace or use local branch mode")
+	}
+
+	absPatchPath, err := filepath.Abs(patchPath)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve patch path %q: %w", patchPath, err)
+	}
+	patchBytes, err := os.ReadFile(absPatchPath)
+	if err != nil {
+		return "", "", fmt.Errorf("read patch %q: %w", absPatchPath, err)
+	}
+	if len(bytes.TrimSpace(patchBytes)) == 0 {
+		return "", "", errors.New("patch is empty; nothing to commit")
+	}
+
+	// Read-only preflight check before mutating origRepo.
+	if _, stderr, checkErr := runGit(origRepo, "-c", "apply.whitespace=nowarn", "apply", "--check", "--index", "--whitespace=nowarn", absPatchPath); checkErr != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = checkErr.Error()
+		}
+		return "", "", fmt.Errorf("patch cannot be cleanly applied to branch %q: %s", branch, msg)
+	}
+
+	preUntracked := listUntrackedFiles(origRepo)
+	rollback := func() {
+		_, _, _ = runGit(origRepo, "reset", "--hard", origHead)
+		for rel := range listUntrackedFiles(origRepo) {
+			if _, existed := preUntracked[rel]; !existed {
+				_ = os.Remove(filepath.Join(origRepo, filepath.FromSlash(rel)))
+			}
+		}
+	}
+
+	if _, stderr, applyErr := runGit(origRepo, "-c", "apply.whitespace=nowarn", "apply", "--index", "--whitespace=nowarn", absPatchPath); applyErr != nil {
+		rollback()
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = applyErr.Error()
+		}
+		return "", "", fmt.Errorf("git apply --index on branch %q failed: %s", branch, msg)
+	}
+
+	if strings.TrimSpace(baseSHA) != "" && strings.TrimSpace(checkpointTree) != "" {
+		if resolvedBase, berr := RevParse(origRepo, baseSHA+"^{commit}"); berr == nil && origHead == resolvedBase {
+			rebuiltTree, terr := runGitChecked(origRepo, "write-tree")
+			if terr != nil {
+				rollback()
+				return "", "", fmt.Errorf("verify tree before commit: %w", terr)
+			}
+			if rebuiltTree != strings.TrimSpace(checkpointTree) {
+				rollback()
+				return "", "", fmt.Errorf("tree SHA mismatch before commit: rebuilt=%s expected=%s", rebuiltTree, checkpointTree)
+			}
+		}
+	}
+
+	args := append(commitIdentityArgs(origRepo), "commit", "--no-verify", "-m", message)
+	if _, stderr, commitErr := runGit(origRepo, args...); commitErr != nil {
+		rollback()
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = commitErr.Error()
+		}
+		return "", "", fmt.Errorf("git commit on branch %q failed: %s", branch, msg)
+	}
+
+	commitSHA, err = RevParse(origRepo, "HEAD^{commit}")
+	if err != nil {
+		return "", "", fmt.Errorf("resolve new commit SHA: %w", err)
+	}
+	return branch, commitSHA, nil
+}
+
+// CommitToNewBranch creates a single clean local commit on a brand-new branch in origRepo using
+// Git plumbing (commit-tree + CAS update-ref) without modifying origRepo's HEAD, index, or working
+// tree. It fails closed if branchName is protected/invalid or already exists.
+func CommitToNewBranch(origRepo, baseSHA, checkpointTree, branchName, message string) (string, error) {
+	origRepo = strings.TrimSpace(origRepo)
+	baseSHA = strings.TrimSpace(baseSHA)
+	checkpointTree = strings.TrimSpace(checkpointTree)
+	branchName = strings.TrimSpace(branchName)
+	message = strings.TrimSpace(message)
+	if origRepo == "" || baseSHA == "" || checkpointTree == "" || branchName == "" || message == "" {
+		return "", errors.New("origRepo, baseSHA, checkpointTree, branchName, and message must not be empty")
+	}
+	if err := ValidateDeliveryBranchName(origRepo, branchName); err != nil {
+		return "", err
+	}
+
+	resolvedBase, err := RevParse(origRepo, baseSHA+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve baseSHA %q: %w", baseSHA, err)
+	}
+	resolvedTree, err := RevParse(origRepo, checkpointTree+"^{tree}")
+	if err != nil {
+		return "", fmt.Errorf("resolve checkpointTree %q: %w", checkpointTree, err)
+	}
+
+	ref := "refs/heads/" + branchName
+	if _, _, existsErr := runGit(origRepo, "show-ref", "--verify", "--quiet", ref); existsErr == nil {
+		return "", fmt.Errorf("local branch %q already exists", branchName)
+	}
+
+	args := append(commitIdentityArgs(origRepo), "commit-tree", resolvedTree, "-p", resolvedBase, "-m", message)
+	commitSHA, err := runGitChecked(origRepo, args...)
+	if err != nil {
+		return "", fmt.Errorf("create commit object for branch %q: %w", branchName, err)
+	}
+	// CAS update-ref with empty oldvalue guarantees we never overwrite a concurrently created branch.
+	if _, stderr, uerr := runGit(origRepo, "update-ref", ref, commitSHA, ""); uerr != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = uerr.Error()
+		}
+		return "", fmt.Errorf("create local branch %q failed: %s", branchName, msg)
+	}
+	return commitSHA, nil
+}
+
+// ValidateDeliveryBranchName rejects protected branch names and verifies git branch ref syntax.
+func ValidateDeliveryBranchName(repo, branchName string) error {
+	branchName = strings.TrimSpace(branchName)
+	if branchName == "" {
+		return errors.New("branch name must not be empty")
+	}
+	lower := strings.ToLower(branchName)
+	if lower == "main" || lower == "master" || lower == "head" || strings.HasPrefix(branchName, "-") {
+		return fmt.Errorf("branch name %q is protected or invalid", branchName)
+	}
+	if _, stderr, err := runGit(repo, "check-ref-format", "--branch", branchName); err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("invalid branch name %q: %s", branchName, msg)
+	}
+	return nil
+}
+
+func commitIdentityArgs(repo string) []string {
+	var args []string
+	if name, err := runGitChecked(repo, "config", "--get", "user.name"); err != nil || strings.TrimSpace(name) == "" {
+		args = append(args, "-c", "user.name=Fuga")
+	}
+	if email, err := runGitChecked(repo, "config", "--get", "user.email"); err != nil || strings.TrimSpace(email) == "" {
+		args = append(args, "-c", "user.email=fuga@local")
+	}
+	return args
+}
+
+func listUntrackedFiles(repo string) map[string]struct{} {
+	out, _, err := runGit(repo, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	files := make(map[string]struct{})
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) > 0 {
+			files[string(entry)] = struct{}{}
+		}
+	}
+	return files
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

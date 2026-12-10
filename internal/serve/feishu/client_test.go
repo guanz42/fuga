@@ -98,8 +98,12 @@ func TestNewCardNotifierValidation(t *testing.T) {
 	if _, err := NewCardNotifier("app", "", "oc_chat"); err == nil {
 		t.Errorf("expected error for empty app_secret")
 	}
-	if _, err := NewCardNotifier("app", "secret", ""); err == nil {
-		t.Errorf("expected error for empty notify_chat_id")
+	dyn, err := NewCardNotifier("app", "secret", "")
+	if err != nil {
+		t.Fatalf("NewCardNotifier without default notify_chat_id should succeed for dynamic routing: %v", err)
+	}
+	if err := dyn.Notify(context.Background(), serve.Notification{TaskID: "t1"}); err == nil {
+		t.Errorf("expected error when both default notify_chat_id and notification TargetChatID are empty")
 	}
 
 	cn, err := NewCardNotifier("app", "secret", "oc_chat")
@@ -264,32 +268,64 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("COMPLETED PASSED with candidate shows non-force Export only", func(t *testing.T) {
+	t.Run("COMPLETED PASSED with candidate shows local commit, branch, and non-force Export", func(t *testing.T) {
 		c, err := BuildCardContent(serve.Notification{
-			TaskID: "t-2", TransitionSeq: 9, TaskStatus: "COMPLETED", QualityStatus: "PASSED", CandidateAvailable: true,
+			TaskID: "t-2", TaskTitle: "优化通知卡片", TransitionSeq: 9, TaskStatus: "COMPLETED", QualityStatus: "PASSED", CandidateAvailable: true,
 		})
 		if err != nil {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
 		acts := extractActions(t, c)
-		if len(acts) != 1 {
-			t.Fatalf("expected 1 button, got %d", len(acts))
+		if len(acts) != 3 {
+			t.Fatalf("expected 3 buttons (commit, branch, export), got %d: %+v", len(acts), acts)
 		}
 		v0 := acts[0]["value"].(map[string]any)
-		if v0["fuga_action"] != "export" || v0["force"] != "false" || acts[0]["confirm"] != nil {
-			t.Errorf("unexpected normal export button: %+v", acts[0])
+		if v0["fuga_action"] != "commit_local" || v0["mode"] != "merge" || acts[0]["confirm"] == nil {
+			t.Errorf("unexpected local commit button: %+v", acts[0])
+		}
+		v1 := acts[1]["value"].(map[string]any)
+		if v1["fuga_action"] != "commit_local" || v1["mode"] != "branch" || acts[1]["confirm"] == nil {
+			t.Errorf("unexpected local branch button: %+v", acts[1])
+		}
+		v2 := acts[2]["value"].(map[string]any)
+		if v2["fuga_action"] != "export" || v2["force"] != "false" || acts[2]["confirm"] != nil {
+			t.Errorf("unexpected normal export button: %+v", acts[2])
+		}
+		if !strings.Contains(c, "优化通知卡片 · 已完成") {
+			t.Errorf("card header should use task title, got %s", c)
 		}
 	})
 
-	t.Run("RUNNING shows no write action buttons", func(t *testing.T) {
+	t.Run("RUNNING shows Cancel button only when CanCancel is true", func(t *testing.T) {
 		c, err := BuildCardContent(serve.Notification{
-			TaskID: "t-3", TransitionSeq: 3, TaskStatus: "RUNNING", CandidateAvailable: true,
+			TaskID: "t-3", TransitionSeq: 3, TaskStatus: "RUNNING", CandidateAvailable: true, CanCancel: false,
 		})
 		if err != nil {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
 		if acts := extractActions(t, c); len(acts) != 0 {
-			t.Fatalf("RUNNING card must not render write buttons, got %+v", acts)
+			t.Fatalf("RUNNING card without CanCancel must not render buttons, got %+v", acts)
+		}
+		cCancel, err := BuildProgressCardContent(serve.Notification{
+			TaskID: "t-3", TaskTitle: "运行中任务", TransitionSeq: 3, Stage: state.StageDev,
+			TaskStatus: "RUNNING", CanCancel: true,
+			StageExecutor: "开发 Agent（codex / gpt-5.3-codex）",
+			DevModel:      "codex / gpt-5.3-codex",
+			ReviewModel:   "claude / claude-sonnet-4-6",
+			StageTimeline: []serve.StageTimelineItem{
+				{Stage: state.StageDev, Status: "running", Executor: "codex / gpt-5.3-codex"},
+				{Stage: state.StageReview, Status: "pending", Executor: "claude / claude-sonnet-4-6"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildProgressCardContent: %v", err)
+		}
+		acts := extractActions(t, cCancel)
+		if len(acts) != 1 || acts[0]["value"].(map[string]any)["fuga_action"] != "cancel" || acts[0]["confirm"] == nil {
+			t.Fatalf("expected Cancel button with confirm on managed RUNNING progress card, got %+v", acts)
+		}
+		if !strings.Contains(cCancel, "codex / gpt-5.3-codex") || !strings.Contains(cCancel, "claude / claude-sonnet-4-6") {
+			t.Errorf("progress card should render executing agent and model info: %s", cCancel)
 		}
 	})
 
@@ -335,7 +371,7 @@ func TestBuildCreateTaskCardFormStructure(t *testing.T) {
 				byName[name] = el
 			}
 		}
-		for _, want := range []string{"repo_alias", "mode", "goal", "target_files", "submit_create"} {
+		for _, want := range []string{"repo_alias", "mode", "title", "goal", "base_ref", "test_cmd", "target_files", "submit_create"} {
 			if _, ok := byName[want]; !ok {
 				t.Errorf("create form missing field %q", want)
 			}
@@ -348,7 +384,12 @@ func TestBuildCreateTaskCardFormStructure(t *testing.T) {
 		}
 		for _, option := range byName["mode"]["options"].([]any) {
 			entry := option.(map[string]any)
-			want := map[string]string{"feature": "功能开发", "feature_design": "功能开发（含设计评审）", "bug": "缺陷修复"}
+			want := map[string]string{
+				"feature":              "功能开发",
+				"feature_design":       "功能开发（含设计评审）",
+				"feature_design_pause": "功能开发（设计评审后暂停确认）",
+				"bug":                  "缺陷修复",
+			}
 			if entry["text"].(map[string]any)["content"] != want[entry["value"].(string)] {
 				t.Errorf("unexpected mode option: %+v", entry)
 			}
@@ -468,24 +509,24 @@ func TestBuildCardObjectIgnoreBlockingForm(t *testing.T) {
 	})
 }
 
-func TestCardUsesBranchDiagnosticAndKeepsLegacySummary(t *testing.T) {
+func TestCardUsesBranchDiagnosticAndSummaryDetail(t *testing.T) {
 	n := serve.Notification{
 		TaskID: "task-1", Event: "workspace_dirty", Stage: state.StageReview,
 		TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending,
-		ReasonCode: state.ReasonWorkspaceCheckpointMismatch, Summary: "old <workspace>",
+		ReasonCode: state.ReasonWorkspaceCheckpointMismatch, Summary: "diff <workspace>",
 	}
 	body := func() string {
 		card := BuildCardObject(n, "")
 		elements := card["elements"].([]map[string]any)
 		return elements[0]["text"].(map[string]any)["content"].(string)
 	}
-	if got := body(); !strings.Contains(got, "工作区与检查点不一致") || strings.Contains(got, "old ") {
-		t.Fatalf("expected branch diagnosis, got %q", got)
+	if got := body(); !strings.Contains(got, "工作区与检查点不一致") || !strings.Contains(got, "详情：diff \\<workspace\\>") {
+		t.Fatalf("expected branch diagnosis plus escaped summary detail, got %q", got)
 	}
 	for _, code := range []string{"", "unknown_reason"} {
 		n.ReasonCode = code
-		if got := body(); !strings.Contains(got, "old \\<workspace\\>") {
-			t.Fatalf("expected escaped legacy detail, got %q", got)
+		if got := body(); !strings.Contains(got, "diff \\<workspace\\>") {
+			t.Fatalf("expected escaped detail, got %q", got)
 		}
 	}
 }

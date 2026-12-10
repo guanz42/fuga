@@ -46,4 +46,8 @@ const (
 	ReasonFindingIgnored                    = "finding_ignored"
 	ReasonCandidateExported                 = "candidate_exported"
 	ReasonStateReconciled                   = "state_reconciled"
+	ReasonStageStarted                      = "stage_started"
+	ReasonTaskCancelled                     = "task_cancelled"
+	ReasonLocalCommitted                    = "local_committed"
+	ReasonBranchCommitted                   = "branch_committed"
 )

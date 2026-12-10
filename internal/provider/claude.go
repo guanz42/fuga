@@ -122,7 +122,7 @@ func (c *ClaudeReadOnlyAdapter) Probe(ctx context.Context, req ProbeRequest) (Mo
 		modelReq = c.requestedModel
 	}
 
-	args := buildClaudeArgs(c.disallowedTools, modelReq, AttemptBudget{})
+	args := buildClaudeArgs(c.disallowedTools, modelReq, "", AttemptBudget{})
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
@@ -186,7 +186,7 @@ func (c *ClaudeReadOnlyAdapter) Run(ctx context.Context, req RunRequest) (RunRes
 	}
 
 	budget := resolveAttemptBudget(c.defaultBudget, req.Budget)
-	args := buildClaudeArgs(c.disallowedTools, modelReq, budget)
+	args := buildClaudeArgs(c.disallowedTools, modelReq, req.OutputSchemaJSON, budget)
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
@@ -254,7 +254,7 @@ func (c *ClaudeReadOnlyAdapter) Run(ctx context.Context, req RunRequest) (RunRes
 	return result, nil
 }
 
-func buildClaudeArgs(disallowedTools, model string, budget AttemptBudget) []string {
+func buildClaudeArgs(disallowedTools, model, schemaJSON string, budget AttemptBudget) []string {
 	args := []string{
 		"-p",
 		"--no-session-persistence",
@@ -264,6 +264,9 @@ func buildClaudeArgs(disallowedTools, model string, budget AttemptBudget) []stri
 	}
 	if model != "" {
 		args = append(args, "--model", model)
+	}
+	if schema := strings.TrimSpace(schemaJSON); schema != "" {
+		args = append(args, "--json-schema", schema)
 	}
 	if budget.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(budget.MaxBudgetUSD, 'f', -1, 64))
@@ -286,12 +289,13 @@ func resolveAttemptBudget(base, override AttemptBudget) AttemptBudget {
 }
 
 type claudeEnvelope struct {
-	Type          string                 `json:"type"`
-	Result        *string                `json:"result"`
-	SessionID     string                 `json:"session_id"`
-	TotalCostUSD  *float64               `json:"total_cost_usd"`
-	Usage         *claudeUsage           `json:"usage"`
-	ModelUsage    map[string]json.RawMessage `json:"modelUsage"`
+	Type             string                     `json:"type"`
+	Result           *string                    `json:"result"`
+	StructuredOutput json.RawMessage            `json:"structured_output"`
+	SessionID        string                     `json:"session_id"`
+	TotalCostUSD     *float64                   `json:"total_cost_usd"`
+	Usage            *claudeUsage               `json:"usage"`
+	ModelUsage       map[string]json.RawMessage `json:"modelUsage"`
 }
 
 type claudeUsage struct {
@@ -334,7 +338,10 @@ func parseClaudeEnvelope(stdoutBytes []byte) parsedClaudeOutput {
 			sessionID: strings.TrimSpace(env.SessionID),
 			costUSD:   env.TotalCostUSD,
 		}
-		if env.Result != nil {
+		if structured := bytes.TrimSpace(env.StructuredOutput); len(structured) > 0 && string(structured) != "null" {
+			out.hasResult = true
+			out.resultText = string(structured)
+		} else if env.Result != nil {
 			out.hasResult = true
 			out.resultText = *env.Result
 		}

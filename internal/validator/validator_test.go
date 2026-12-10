@@ -539,3 +539,36 @@ func TestLocationUnmarshalAcceptsIntegerAndStringParagraph(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewSchemaJSONStrictShape(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		targetKey string
+		targetVal string
+	}{
+		{"design", DesignReviewSchemaJSON("deepseek-v4.1-flash", "hash-abc"), "design_hash", "hash-abc"},
+		{"code", CodeReviewSchemaJSON("deepseek-v4.1-flash", "sha-123"), "checkpoint_sha", "sha-123"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(tc.raw), &doc); err != nil {
+				t.Fatalf("schema is not valid JSON: %v", err)
+			}
+			if doc["additionalProperties"] != false {
+				t.Fatalf("root schema must set additionalProperties=false")
+			}
+			props := doc["properties"].(map[string]any)
+			targetProp := props[tc.targetKey].(map[string]any)
+			enumVals := targetProp["enum"].([]any)
+			if len(enumVals) != 1 || enumVals[0] != tc.targetVal {
+				t.Fatalf("%s enum = %v, want [%s]", tc.targetKey, enumVals, tc.targetVal)
+			}
+			modelProp := props["reviewer_model"].(map[string]any)
+			if modelProp["enum"].([]any)[0] != "deepseek-v4.1-flash" {
+				t.Fatalf("reviewer_model enum = %v", modelProp["enum"])
+			}
+		})
+	}
+}

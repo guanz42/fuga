@@ -36,6 +36,7 @@ const (
 	CodeValidationFailed   = "VALIDATION_FAILED"
 	CodeTestsFailed        = "TESTS_FAILED"
 	CodePatchVerifyFailed  = "PATCH_VERIFY_FAILED"
+	CodeCommitFailed       = "COMMIT_FAILED"
 )
 
 // EngineError carries a structured category and code so thin CLI/remote layers can map exit codes

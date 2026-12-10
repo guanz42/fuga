@@ -21,6 +21,30 @@ type ExportResult struct {
 	DeliveryPath string
 }
 
+const (
+	CommitModeMerge  = "local_commit"
+	CommitModeBranch = "local_branch"
+)
+
+// CommitOptions configures Engine.CommitLocal. Leaving NewBranch=false and Branch="" merges and
+// commits onto origRepo's current local branch (never pushing); setting NewBranch=true or Branch
+// creates a brand-new local branch without modifying origRepo's working tree.
+type CommitOptions struct {
+	Branch    string
+	Message   string
+	NewBranch bool
+}
+
+// CommitResult describes the outcome of Engine.CommitLocal.
+type CommitResult struct {
+	State            state.TaskState
+	Mode             string
+	Branch           string
+	CommitSHA        string
+	CommitMessage    string
+	AlreadyCommitted bool
+}
+
 // Status reads the last atomic state snapshot even while a writer holds task.lock.
 func (e *Engine) Status(taskID string) (state.TaskState, error) {
 	taskDir, err := e.resolveTaskDir(taskID)
@@ -236,6 +260,144 @@ func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 	result.PatchPath = filepath.Join(taskDir, st.Evidence.Patch.PatchPath)
 	result.DeliveryPath = filepath.Join(taskDir, "delivery.md")
 	return result, nil
+}
+
+// CommitLocal merges and commits the verified task patch into origRepo locally (never executing
+// git push). By default it applies and commits cleanly on origRepo's current local branch; when
+// opts.NewBranch or opts.Branch is set, it creates a new local branch without modifying origRepo's
+// working tree or HEAD.
+func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, error) {
+	taskDir, st, lock, err := e.openDeliveryTask(taskID, "commit")
+	result := CommitResult{State: st}
+	if err != nil {
+		return result, err
+	}
+	defer lock.Release()
+
+	if st.CheckpointSHA == "" || st.CheckpointTree == "" {
+		return result, newBlockedErr(CodeCommitFailed, "no checkpoint available for local commit", nil)
+	}
+	cfg, err := e.effectiveConfig(st)
+	if err != nil {
+		return result, err
+	}
+	cur, dirty, err := e.collectCurrentInputs(taskDir, st, cfg)
+	if err != nil {
+		return result, err
+	}
+	if cur != st.Hashes || dirty {
+		return result, newSafetyErr(CodeResumeRequired, "candidate inputs changed; resume before local commit", nil)
+	}
+	if st.TaskStatus != state.TaskCompleted || !canDeliver(st.QualityStatus) {
+		return result, newBlockedErr(CodeStageBlocked,
+			fmt.Sprintf("only COMPLETED tasks with PASSED or ACCEPTED_WITH_RISKS quality can be committed (current: %s / %s)", st.TaskStatus, st.QualityStatus), nil)
+	}
+	if _, err := state.ReconcileEvents(taskDir, st); err != nil {
+		return result, err
+	}
+
+	// Ensure candidate.patch exists and matches the verified checkpoint_tree.
+	patch := st.Evidence.Patch
+	patchValid := st.QualityEvidence().PatchVerified && patch != nil && patch.SHA256 != ""
+	var patchPath string
+	if patchValid {
+		patchPath = filepath.Join(taskDir, patch.PatchPath)
+		if digest, serr := state.SHA256File(patchPath); serr != nil || digest != patch.SHA256 {
+			patchValid = false
+		}
+	}
+	if !patchValid {
+		if err := rebuildPatch(taskDir, &st); err != nil {
+			_ = e.commitState(taskDir, &st, "patch_verify_failed", state.ReasonPatchVerifyFailed, "patch", err.Error())
+			result.State = st
+			return result, err
+		}
+		patchPath = filepath.Join(taskDir, st.Evidence.Patch.PatchPath)
+	}
+
+	mode := CommitModeMerge
+	branchName := strings.TrimSpace(opts.Branch)
+	if opts.NewBranch || branchName != "" {
+		mode = CommitModeBranch
+		if branchName == "" {
+			branchName = "fuga/" + st.TaskID
+		}
+	}
+
+	// Idempotency guard: if this exact checkpoint_tree was already committed in the same mode/branch,
+	// return the recorded commit without re-applying the patch.
+	if del := st.Evidence.Delivery; del != nil && del.CheckpointTree == st.CheckpointTree && del.Mode == mode {
+		if mode == CommitModeMerge || del.Branch == branchName {
+			return CommitResult{
+				State:            st,
+				Mode:             del.Mode,
+				Branch:           del.Branch,
+				CommitSHA:        del.CommitSHA,
+				CommitMessage:    del.CommitMessage,
+				AlreadyCommitted: true,
+			}, nil
+		}
+	}
+
+	message := strings.TrimSpace(opts.Message)
+	if message == "" {
+		if title := strings.TrimSpace(st.Title); title != "" {
+			message = fmt.Sprintf("%s (fuga: %s)", title, st.TaskID)
+		} else {
+			message = fmt.Sprintf("fuga: deliver %s", st.TaskID)
+		}
+	}
+
+	bootID, _ := e.opts.BootID()
+	repoLock, err := AcquireRepoDeliverLock(st.OrigRepo, "commit", bootID, e.opts.Now())
+	if err != nil {
+		return result, err
+	}
+	defer repoLock.Release()
+
+	var committedBranch, commitSHA string
+	var eventName, reasonCode string
+	if mode == CommitModeMerge {
+		committedBranch, commitSHA, err = gitops.ApplyPatchAndCommit(st.OrigRepo, st.BaseSHA, st.CheckpointTree, patchPath, message)
+		if err != nil {
+			return result, newBlockedErr(CodeCommitFailed, "local merge-commit failed", err)
+		}
+		eventName = "local_committed"
+		reasonCode = state.ReasonLocalCommitted
+	} else {
+		commitSHA, err = gitops.CommitToNewBranch(st.OrigRepo, st.BaseSHA, st.CheckpointTree, branchName, message)
+		if err != nil {
+			return result, newBlockedErr(CodeCommitFailed, "local branch commit failed", err)
+		}
+		committedBranch = branchName
+		eventName = "branch_committed"
+		reasonCode = state.ReasonBranchCommitted
+	}
+
+	st.Evidence.Delivery = &state.DeliveryEvidence{
+		Mode:           mode,
+		Branch:         committedBranch,
+		CommitSHA:      commitSHA,
+		CommitMessage:  message,
+		CheckpointTree: st.CheckpointTree,
+		CommittedAt:    e.opts.Now().Format(time.RFC3339),
+	}
+	if err := writeDelivery(taskDir, st); err != nil {
+		return result, err
+	}
+	summary := fmt.Sprintf("committed locally to branch %s (%s): %s", committedBranch, shortHash(commitSHA), message)
+	if err := e.commitState(taskDir, &st, eventName, reasonCode, "delivery", summary); err != nil {
+		result.State = st
+		return result, err
+	}
+
+	return CommitResult{
+		State:         st,
+		Mode:          mode,
+		Branch:        committedBranch,
+		CommitSHA:     commitSHA,
+		CommitMessage: message,
+	}, nil
 }
 
 func (e *Engine) openDeliveryTask(taskID, command string) (string, state.TaskState, *TaskLock, error) {

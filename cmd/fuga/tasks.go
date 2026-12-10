@@ -99,7 +99,7 @@ func writeTaskList(stdout io.Writer, tasks []serve.TaskSummary, status string, r
 	if raw {
 		fmt.Fprintln(w, "TASK_ID\tTASK_STATUS\tQUALITY_STATUS\tCURRENT_STAGE\tUPDATED_AT\tORIG_REPO")
 	} else {
-		fmt.Fprintln(w, "任务 ID\t任务状态\t质量状态\t当前阶段\t更新时间\t原仓库")
+		fmt.Fprintln(w, "任务 ID\t标题\t任务状态\t质量状态\t当前阶段\t更新时间\t原仓库")
 	}
 	var shown bool
 	for _, task := range tasks {
@@ -111,7 +111,7 @@ func writeTaskList(stdout io.Writer, tasks []serve.TaskSummary, status string, r
 			if raw {
 				fmt.Fprintf(w, "%s\tCORRUPT\t-\t-\t-\t%s\n", task.TaskID, task.Error)
 			} else {
-				fmt.Fprintf(w, "%s\t任务状态无法读取\t-\t-\t-\t-\n", task.TaskID)
+				fmt.Fprintf(w, "%s\t-\t任务状态无法读取\t-\t-\t-\t-\n", task.TaskID)
 			}
 			continue
 		}
@@ -120,6 +120,12 @@ func writeTaskList(stdout io.Writer, tasks []serve.TaskSummary, status string, r
 			taskStatus = presentation.WithRaw(presentation.TaskStatusLabel(taskStatus), taskStatus)
 			quality = presentation.WithRaw(presentation.QualityStatusLabel(quality), quality)
 			stage = presentation.WithRaw(presentation.StageLabel(stage), stage)
+			title := task.Title
+			if strings.TrimSpace(title) == "" {
+				title = "-"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", task.TaskID, title, taskStatus, quality, stage, task.UpdatedAt, task.OrigRepo)
+			continue
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", task.TaskID, taskStatus, quality, stage, task.UpdatedAt, task.OrigRepo)
 	}

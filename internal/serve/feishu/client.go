@@ -24,15 +24,16 @@ const (
 )
 
 // CardNotifier delivers Fuga transition notifications to a Feishu chat as interactive message
-// cards. It implements serve.Notifier.
+// cards. It implements both serve.Notifier and serve.ProgressNotifier.
 type CardNotifier struct {
 	client      *lark.Client
-	receiveID   string // notify_chat_id (group) or open_id
+	receiveID   string // default notify_chat_id (group) or open_id; may be empty if per-task routing is used
 	receiveType string // receiveIDTypeChatID / receiveIDTypeOpenID
 }
 
-// NewCardNotifier builds a CardNotifier from app credentials and a target chat id. The target is
-// treated as a chat_id when it starts with "oc_" (Feishu group convention), else as an open_id.
+// NewCardNotifier builds a CardNotifier from app credentials and an optional default target chat id.
+// When notifyChatID is empty, outbound cards rely on per-task originating chat routing.
+// Target IDs starting with "oc_" are treated as group chat_id, else as open_id.
 func NewCardNotifier(appID, appSecret, notifyChatID string) (*CardNotifier, error) {
 	appID = strings.TrimSpace(appID)
 	appSecret = strings.TrimSpace(appSecret)
@@ -40,18 +41,18 @@ func NewCardNotifier(appID, appSecret, notifyChatID string) (*CardNotifier, erro
 	if appID == "" || appSecret == "" {
 		return nil, fmt.Errorf("feishu: app_id and app_secret are required")
 	}
-	if notifyChatID == "" {
-		return nil, fmt.Errorf("feishu: notify_chat_id is required")
-	}
-	receiveType := receiveIDTypeOpenID
-	if strings.HasPrefix(notifyChatID, "oc_") {
-		receiveType = receiveIDTypeChatID
-	}
 	return &CardNotifier{
 		client:      newLarkClient(appID, appSecret),
 		receiveID:   notifyChatID,
-		receiveType: receiveType,
+		receiveType: receiveIDTypeFor(notifyChatID),
 	}, nil
+}
+
+func receiveIDTypeFor(id string) string {
+	if strings.HasPrefix(id, "oc_") {
+		return receiveIDTypeChatID
+	}
+	return receiveIDTypeOpenID
 }
 
 // Name implements serve.Notifier.
@@ -59,32 +60,86 @@ func (c *CardNotifier) Name() string { return "feishu" }
 
 // Notify sends an interactive card describing the notification.
 func (c *CardNotifier) Notify(ctx context.Context, n serve.Notification) error {
-	content, err := BuildCardContent(n)
+	_, err := c.SendAndTrack(ctx, n)
+	return err
+}
+
+// SendAndTrack implements serve.ProgressNotifier, sending either a progress or alert card and
+// returning the created Feishu message_id for subsequent in-place patching.
+func (c *CardNotifier) SendAndTrack(ctx context.Context, n serve.Notification) (string, error) {
+	targetID := strings.TrimSpace(n.TargetChatID)
+	if targetID == "" {
+		targetID = c.receiveID
+	}
+	if targetID == "" {
+		return "", fmt.Errorf("feishu: no target chat_id or default notify_chat_id configured")
+	}
+	var content string
+	var err error
+	if n.DeliveryMode == serve.DeliveryModeProgress {
+		content, err = BuildProgressCardContent(n)
+	} else {
+		content, err = BuildCardContent(n)
+	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	req := larkim.NewCreateMessageReqBuilder().
-		ReceiveIdType(c.receiveType).
+		ReceiveIdType(receiveIDTypeFor(targetID)).
 		Body(&larkim.CreateMessageReqBody{
-			ReceiveId: buildStrPtr(c.receiveID),
+			ReceiveId: buildStrPtr(targetID),
 			MsgType:   buildStrPtr(larkim.MsgTypeInteractive),
 			Content:   buildStrPtr(content),
 		}).
 		Build()
 	resp, err := c.client.Im.Message.Create(ctx, req)
 	if err != nil {
-		return fmt.Errorf("feishu: send card: %w", err)
+		return "", fmt.Errorf("feishu: send card: %w", err)
 	}
 	if !resp.Success() {
-		return fmt.Errorf("feishu: send card failed: code=%d msg=%s", resp.Code, resp.Msg)
+		return "", fmt.Errorf("feishu: send card failed: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	if resp.Data != nil && resp.Data.MessageId != nil {
+		return *resp.Data.MessageId, nil
+	}
+	return "", nil
+}
+
+// PatchProgress implements serve.ProgressNotifier by updating an existing progress card in place.
+func (c *CardNotifier) PatchProgress(ctx context.Context, messageID string, n serve.Notification) error {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return fmt.Errorf("feishu: progress message_id is empty")
+	}
+	content, err := BuildProgressCardContent(n)
+	if err != nil {
+		return err
+	}
+	req := larkim.NewPatchMessageReqBuilder().
+		MessageId(messageID).
+		Body(larkim.NewPatchMessageReqBodyBuilder().
+			Content(content).
+			Build()).
+		Build()
+	resp, err := c.client.Im.Message.Patch(ctx, req)
+	if err != nil {
+		return fmt.Errorf("feishu: patch progress card: %w", err)
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu: patch progress card failed: code=%d msg=%s", resp.Code, resp.Msg)
 	}
 	return nil
 }
 
-// BuildCardContent returns the JSON-encoded interactive card content (with state-aware action
-// buttons per docs/TECH_DESIGN.md §8.1). Exported for unit testing without network access.
+// BuildCardContent returns the JSON-encoded interactive alert/terminal card content (with
+// state-aware action buttons per docs/TECH_DESIGN.md §8.1). Exported for unit testing.
 func BuildCardContent(n serve.Notification) (string, error) {
 	return marshalCard(BuildCardObject(n, ""))
+}
+
+// BuildProgressCardContent returns the JSON-encoded live-updated task progress card content.
+func BuildProgressCardContent(n serve.Notification) (string, error) {
+	return marshalCard(BuildProgressCardObject(n, ""))
 }
 
 // BuildResolvedCardContent returns a JSON-encoded card with action buttons removed and an outcome
@@ -128,8 +183,17 @@ func BuildCreateTaskCardObject(aliases []string) map[string]any {
 		"options": []map[string]any{
 			{"text": map[string]any{"tag": "plain_text", "content": "功能开发"}, "value": "feature"},
 			{"text": map[string]any{"tag": "plain_text", "content": "功能开发（含设计评审）"}, "value": "feature_design"},
+			{"text": map[string]any{"tag": "plain_text", "content": "功能开发（设计评审后暂停确认）"}, "value": "feature_design_pause"},
 			{"text": map[string]any{"tag": "plain_text", "content": "缺陷修复"}, "value": "bug"},
 		},
+	}
+
+	titleInput := map[string]any{
+		"tag":         "input",
+		"name":        "title",
+		"required":    false,
+		"label":       map[string]any{"tag": "plain_text", "content": "任务标题（可选）"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "留空自动取任务目标首行"},
 	}
 
 	goalInput := map[string]any{
@@ -138,6 +202,22 @@ func BuildCreateTaskCardObject(aliases []string) map[string]any {
 		"required":    true,
 		"label":       map[string]any{"tag": "plain_text", "content": "任务目标"},
 		"placeholder": map[string]any{"tag": "plain_text", "content": "描述目标与验收条件（支持语音转文字）"},
+	}
+
+	baseRefInput := map[string]any{
+		"tag":         "input",
+		"name":        "base_ref",
+		"required":    false,
+		"label":       map[string]any{"tag": "plain_text", "content": "基线引用（可选）"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "留空默认 HEAD（支持本地分支或提交 SHA）"},
+	}
+
+	testCmdInput := map[string]any{
+		"tag":         "input",
+		"name":        "test_cmd",
+		"required":    false,
+		"label":       map[string]any{"tag": "plain_text", "content": "验证命令（可选）"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "留空使用仓库默认验证命令"},
 	}
 
 	targetFilesInput := map[string]any{
@@ -172,7 +252,10 @@ func BuildCreateTaskCardObject(aliases []string) map[string]any {
 				"elements": []map[string]any{
 					repoSelect,
 					modeSelect,
+					titleInput,
 					goalInput,
+					baseRefInput,
+					testCmdInput,
 					targetFilesInput,
 					submitBtn,
 				},
@@ -182,7 +265,7 @@ func BuildCreateTaskCardObject(aliases []string) map[string]any {
 }
 
 // BuildCreateTaskResultCard builds a static result card replacing the create-task form after
-// submission (either while cloning asynchronously or once task initialization finishes).
+// submission (either while initializing asynchronously or once task initialization finishes).
 func BuildCreateTaskResultCard(title, template, bodyMarkdown, note string) map[string]any {
 	if strings.TrimSpace(template) == "" {
 		template = "blue"
@@ -216,26 +299,126 @@ func marshalCard(card map[string]any) (string, error) {
 	return string(raw), nil
 }
 
-// BuildCardObject builds the Card JSON 1.0 object map. When actionNote is empty, state-aware
-// interactive action buttons (Resume / Export / Export --force with confirm modal) are attached;
-// when actionNote is non-empty, action buttons are omitted and a status note is rendered instead.
-func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
-	var b strings.Builder
+func cardHeaderTitle(n serve.Notification) string {
 	status := "任务更新"
 	if n.TaskStatus != "" {
 		status = presentation.TaskStatusLabel(n.TaskStatus)
 	}
-	title := fmt.Sprintf("%s · %s", n.TaskID, status)
-	b.WriteString("**" + escapeMarkdown(title) + "**\n")
+	if title := strings.TrimSpace(n.TaskTitle); title != "" {
+		return fmt.Sprintf("%s · %s", truncateRunes(title, 36), status)
+	}
+	return fmt.Sprintf("%s · %s", n.TaskID, status)
+}
+
+// BuildProgressCardObject renders the live-updated main task progress card (Scheme A) with stage
+// timeline, executing Agent/Model bindings, usage metrics, and an optional Cancel button while running.
+func BuildProgressCardObject(n serve.Notification, actionNote string) map[string]any {
+	headerTitle := cardHeaderTitle(n)
+	var b strings.Builder
+	b.WriteString("**" + escapeMarkdown(headerTitle) + "**\n")
+	if n.TaskID != "" {
+		fmt.Fprintf(&b, "任务 ID：`%s`\n", escapeMarkdown(n.TaskID))
+	}
+	if modelLine := formatModelLine(n); modelLine != "" {
+		fmt.Fprintf(&b, "Agent 模型：%s\n", escapeMarkdown(modelLine))
+	}
 	if n.Stage != "" {
-		fmt.Fprintf(&b, "阶段：%s\n", escapeMarkdown(presentation.StageLabel(n.Stage)))
+		stageLine := presentation.StageLabel(n.Stage)
+		if n.StageExecutor != "" {
+			stageLine += " · " + n.StageExecutor
+		}
+		fmt.Fprintf(&b, "当前阶段：%s\n", escapeMarkdown(stageLine))
+	}
+	if metrics := formatMetricsLine(n); metrics != "" {
+		fmt.Fprintf(&b, "%s\n", escapeMarkdown(metrics))
+	}
+	if len(n.StageTimeline) > 0 {
+		b.WriteString("\n**阶段进度**\n")
+		for _, item := range n.StageTimeline {
+			icon := timelineIcon(item.Status)
+			line := fmt.Sprintf("%s %s", icon, presentation.StageLabel(item.Stage))
+			if item.Executor != "" {
+				line += " · " + item.Executor
+			}
+			if item.DurationMS > 0 {
+				line += "（" + formatDurationMS(item.DurationMS) + "）"
+			}
+			b.WriteString("- " + escapeMarkdown(line) + "\n")
+		}
+	}
+	fmt.Fprintf(&b, "\n最新事件：%s · 序号 %d\n", escapeMarkdown(presentation.EventLabel(n.Event)), n.TransitionSeq)
+	appendDiagnosticAndSummary(&b, n)
+	if n.DeliveryBranch != "" {
+		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
+			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
+	}
+	if isAbsoluteURL(n.ConsoleURL) {
+		b.WriteString("\n[打开控制台](" + n.ConsoleURL + ")")
+	}
+
+	elements := []map[string]any{
+		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": b.String()}},
+	}
+	if note := strings.TrimSpace(actionNote); note != "" {
+		elements = append(elements, map[string]any{
+			"tag": "note",
+			"elements": []map[string]any{
+				{"tag": "plain_text", "content": note},
+			},
+		})
+	} else if n.TaskID != "" && n.TaskStatus == "RUNNING" && n.CanCancel && !n.Stale {
+		elements = append(elements, map[string]any{
+			"tag":     "action",
+			"actions": []map[string]any{buildCancelButton(n)},
+		})
+	}
+
+	return map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   map[string]any{"template": headerColor(n), "title": map[string]any{"tag": "plain_text", "content": headerTitle}},
+		"elements": elements,
+	}
+}
+
+// BuildCardObject builds the Card JSON 1.0 object map for alert/terminal notifications. When
+// actionNote is empty, state-aware interactive action buttons (Resume / Commit / Branch / Export /
+// Cancel) and inline ignore form are attached; when actionNote is non-empty, controls are removed.
+func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
+	var b strings.Builder
+	title := cardHeaderTitle(n)
+	b.WriteString("**" + escapeMarkdown(title) + "**\n")
+	if n.TaskID != "" {
+		fmt.Fprintf(&b, "任务 ID：`%s`\n", escapeMarkdown(n.TaskID))
+	}
+	if n.Stage != "" {
+		stageText := presentation.StageLabel(n.Stage)
+		if n.StageDurationMS > 0 {
+			stageText += "（耗时 " + formatDurationMS(n.StageDurationMS) + "）"
+		}
+		fmt.Fprintf(&b, "阶段：%s\n", escapeMarkdown(stageText))
+	}
+	if n.StageExecutor != "" {
+		fmt.Fprintf(&b, "执行者：%s\n", escapeMarkdown(n.StageExecutor))
+	}
+	if modelLine := formatModelLine(n); modelLine != "" {
+		fmt.Fprintf(&b, "Agent 模型：%s\n", escapeMarkdown(modelLine))
 	}
 	fmt.Fprintf(&b, "事件：%s · 序号 %d\n", escapeMarkdown(presentation.EventLabel(n.Event)), n.TransitionSeq)
 	if n.QualityStatus != "" {
 		fmt.Fprintf(&b, "质量结论：%s\n", escapeMarkdown(presentation.QualityStatusLabel(n.QualityStatus)))
 	}
-	if diagnosis := presentation.Diagnostic(n.ReasonCode, n.Summary); diagnosis != "" {
-		b.WriteString("\n" + escapeMarkdown(diagnosis) + "\n")
+	if metrics := formatMetricsLine(n); metrics != "" {
+		fmt.Fprintf(&b, "%s\n", escapeMarkdown(metrics))
+	}
+	appendDiagnosticAndSummary(&b, n)
+	if n.DeliveryBranch != "" {
+		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
+			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
+	}
+	if strings.TrimSpace(n.ChangeSummary) != "" {
+		b.WriteString("\n**变更统计**\n")
+		b.WriteString(escapeMarkdown(truncateRunesPreserveNewlines(n.ChangeSummary, 600)))
+		b.WriteString("\n")
 	}
 	if len(n.Blocking) > 0 {
 		b.WriteString("\n**阻塞项**\n")
@@ -248,7 +431,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		}
 	}
 	if isAbsoluteURL(n.ConsoleURL) {
-		b.WriteString("\n[" + "打开控制台" + "](" + n.ConsoleURL + ")")
+		b.WriteString("\n[打开控制台](" + n.ConsoleURL + ")")
 	}
 
 	elements := []map[string]any{
@@ -262,7 +445,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 				{"tag": "plain_text", "content": note},
 			},
 		})
-	} else {
+	} else if !n.Stale {
 		if actions := buildCardActions(n); len(actions) > 0 {
 			elements = append(elements, map[string]any{
 				"tag":     "action",
@@ -282,6 +465,79 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		"header":   map[string]any{"template": headerColor(n), "title": map[string]any{"tag": "plain_text", "content": title}},
 		"elements": elements,
 	}
+}
+
+func appendDiagnosticAndSummary(b *strings.Builder, n serve.Notification) {
+	diagnosis := strings.TrimSpace(presentation.Diagnostic(n.ReasonCode, n.Summary))
+	rawSummary := strings.TrimSpace(n.Summary)
+	if diagnosis != "" {
+		b.WriteString("\n" + escapeMarkdown(diagnosis) + "\n")
+	}
+	if rawSummary != "" && rawSummary != diagnosis {
+		b.WriteString("详情：" + escapeMarkdown(truncateRunes(rawSummary, 300)) + "\n")
+	}
+}
+
+func formatModelLine(n serve.Notification) string {
+	var parts []string
+	if n.DevModel != "" {
+		parts = append(parts, "开发 "+n.DevModel)
+	}
+	if n.ReviewModel != "" {
+		parts = append(parts, "评审 "+n.ReviewModel)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatMetricsLine(n serve.Notification) string {
+	var parts []string
+	if n.MaxRevisions > 0 || n.DesignRevision > 0 || n.CodeRevision > 0 {
+		parts = append(parts, fmt.Sprintf("修订：设计 %d/%d · 代码 %d/%d", n.DesignRevision, n.MaxRevisions, n.CodeRevision, n.MaxRevisions))
+	}
+	if n.MaxAgentCalls > 0 || n.AgentCallsUsed > 0 {
+		parts = append(parts, fmt.Sprintf("模型调用：%d/%d", n.AgentCallsUsed, n.MaxAgentCalls))
+	}
+	if n.TokensUsed != nil {
+		parts = append(parts, fmt.Sprintf("词元：%d", *n.TokensUsed))
+	}
+	if n.CostUSD != nil {
+		parts = append(parts, fmt.Sprintf("费用：$%.4f", *n.CostUSD))
+	}
+	return strings.Join(parts, " | ")
+}
+
+func timelineIcon(status string) string {
+	switch status {
+	case "done":
+		return "✅"
+	case "running":
+		return "🔄"
+	case "needs_fix":
+		return "🔁"
+	case "blocked":
+		return "⚠️"
+	default:
+		return "⏳"
+	}
+}
+
+func formatDurationMS(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	sec := ms / 1000
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	return fmt.Sprintf("%dm%ds", sec/60, sec%60)
+}
+
+func shortCommitSHA(sha string) string {
+	sha = strings.TrimSpace(sha)
+	if len(sha) <= 12 {
+		return sha
+	}
+	return sha[:12]
 }
 
 func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
@@ -336,6 +592,23 @@ func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
 	}
 }
 
+func buildCancelButton(n serve.Notification) map[string]any {
+	return map[string]any{
+		"tag":  "button",
+		"type": "danger",
+		"text": map[string]any{"tag": "plain_text", "content": "中止任务"},
+		"value": map[string]string{
+			"fuga_action":    "cancel",
+			"task_id":        n.TaskID,
+			"transition_seq": strconv.FormatInt(n.TransitionSeq, 10),
+		},
+		"confirm": map[string]any{
+			"title": map[string]any{"tag": "plain_text", "content": "确认中止正在运行的任务？"},
+			"text":  map[string]any{"tag": "plain_text", "content": "将安全停止当前阶段子进程组并暂停任务，后续可随时恢复继续。"},
+		},
+	}
+}
+
 func truncateRunes(s string, maxRunes int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	runes := []rune(s)
@@ -348,9 +621,27 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes-1]) + "…"
 }
 
-// buildCardActions builds interactive buttons matching docs/TECH_DESIGN.md §8.1 and Q-009.
+func truncateRunesPreserveNewlines(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+// buildCardActions builds interactive buttons matching docs/TECH_DESIGN.md §8.1, Q-009, and ADR-006.
 func buildCardActions(n serve.Notification) []map[string]any {
-	if n.TaskID == "" || n.TaskStatus == "RUNNING" {
+	if n.TaskID == "" {
+		return nil
+	}
+	if n.TaskStatus == "RUNNING" {
+		if n.CanCancel {
+			return []map[string]any{buildCancelButton(n)}
+		}
 		return nil
 	}
 	seqStr := strconv.FormatInt(n.TransitionSeq, 10)
@@ -374,6 +665,38 @@ func buildCardActions(n serve.Notification) []map[string]any {
 		cleanPass := n.TaskStatus == "COMPLETED" &&
 			(n.QualityStatus == "PASSED" || n.QualityStatus == "ACCEPTED_WITH_RISKS")
 		if cleanPass {
+			if n.DeliveryBranch == "" {
+				actions = append(actions, map[string]any{
+					"tag":  "button",
+					"type": "primary",
+					"text": map[string]any{"tag": "plain_text", "content": "本地合并提交"},
+					"value": map[string]string{
+						"fuga_action":    "commit_local",
+						"task_id":        n.TaskID,
+						"transition_seq": seqStr,
+						"mode":           "merge",
+					},
+					"confirm": map[string]any{
+						"title": map[string]any{"tag": "plain_text", "content": "确认本地合并提交？"},
+						"text":  map[string]any{"tag": "plain_text", "content": "将已校验补丁合入原仓库当前本地分支并执行 git commit（仅本地提交，不执行 push）。"},
+					},
+				})
+				actions = append(actions, map[string]any{
+					"tag":  "button",
+					"type": "default",
+					"text": map[string]any{"tag": "plain_text", "content": "新建本地分支"},
+					"value": map[string]string{
+						"fuga_action":    "commit_local",
+						"task_id":        n.TaskID,
+						"transition_seq": seqStr,
+						"mode":           "branch",
+					},
+					"confirm": map[string]any{
+						"title": map[string]any{"tag": "plain_text", "content": "确认新建本地分支？"},
+						"text":  map[string]any{"tag": "plain_text", "content": "将在原仓库零工作区触碰创建本地分支 fuga/" + n.TaskID + "（不执行 push）。"},
+					},
+				})
+			}
 			actions = append(actions, map[string]any{
 				"tag":  "button",
 				"type": "default",

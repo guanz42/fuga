@@ -44,6 +44,24 @@ func AcquireTaskLock(taskDir, command, bootID string, now time.Time) (*TaskLock,
 	})
 }
 
+// AcquireRepoDeliverLock acquires a non-blocking exclusive flock inside origRepo's git directory
+// to prevent concurrent local merge-commits against the same original repository.
+func AcquireRepoDeliverLock(origRepo, command, bootID string, now time.Time) (*TaskLock, error) {
+	gitDir := filepath.Join(origRepo, ".git")
+	info, err := os.Stat(gitDir)
+	if err != nil || !info.IsDir() {
+		// Fall back to locking inside origRepo if .git is a gitdir file (e.g. submodule/worktree).
+		gitDir = origRepo
+	}
+	lockPath := filepath.Join(gitDir, "fuga-deliver.lock")
+	return acquireFileLock(lockPath, &LockMetadata{
+		PID:       os.Getpid(),
+		Command:   command,
+		StartedAt: now.Format(time.RFC3339),
+		BootID:    bootID,
+	})
+}
+
 // A nil metadata pointer checks a lock for prune --dry-run without creating or changing it.
 func acquireTaskLock(taskDir string, meta *LockMetadata) (*TaskLock, error) {
 	if taskDir == "" {
@@ -54,8 +72,10 @@ func acquireTaskLock(taskDir string, meta *LockMetadata) (*TaskLock, error) {
 	} else if !info.IsDir() {
 		return nil, newUsageErr(CodeInvalidInput, fmt.Sprintf("task path %q is not a directory", taskDir), nil)
 	}
+	return acquireFileLock(LockPath(taskDir), meta)
+}
 
-	lockPath := LockPath(taskDir)
+func acquireFileLock(lockPath string, meta *LockMetadata) (*TaskLock, error) {
 	flags := os.O_CREATE | os.O_RDWR
 	if meta == nil {
 		flags = os.O_RDONLY

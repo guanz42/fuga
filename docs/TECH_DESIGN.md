@@ -280,7 +280,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `fuga init <repo> --base <sha> --template <bug\|feature> [--design] [--pause-after-design] [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...] [--goal "..." \| --goal-file <path>] [--decision-file <path>] [--env K=V ...]` | 初始化独立副本、`task.md`、`state.json`、`events.jsonl`（启用设计时 0 阻塞默认自动进入 `dev`，传 `--pause-after-design` 则暂停等待确认） |
+| `fuga init <repo> --base <sha> --template <bug\|feature> [--title "..."] [--design] [--pause-after-design] [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...] [--goal "..." \| --goal-file <path>] [--decision-file <path>] [--env K=V ...]` | 初始化独立副本、`task.md`、`state.json`、`events.jsonl`（支持可选 `--title`，留空取目标首行；启用设计时 0 阻塞默认自动进入 `dev`，传 `--pause-after-design` 则暂停等待确认） |
 | `fuga run <task-id>` | 按模板顺序运行全部阶段，直至 `COMPLETED` 或 `WAITING_USER` |
 | `fuga resume <task-id> [--from <stage>]` | 核验进程组退出 → 多变更哈希校验最早阶段 → 继续运行 |
 | `fuga ignore <task-id> <F-ID> [--report <attempt-id>] --reason "..."` | 将指定阻塞 Finding 标为 `IGNORED` 并记录原因 |
@@ -288,6 +288,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | `fuga list [--runs-root <path>] [--status <status>]` | 只读枚举任务目录中的合法任务与状态摘要 |
 | `fuga prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]` | 清理超过保留期且进程为 `IDLE` 的终态任务 |
 | `fuga export <task-id> [--force]` | 刷新 `delivery.md` 与经过 Tree SHA 校验的 `candidate.patch` |
+| `fuga commit <task-id> [--message "..."] [--branch <name> \| --new-branch]` | 将通过质量门禁与 Tree SHA 校验的补丁在原仓本地合并提交至当前分支，或零工作区触碰创建独立本地分支（严禁 `git push`） |
 | `fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]` | 启动按需前台 Web 控制台与飞书长连接服务 |
 
 **统一退出码**：`0` = 正常完成或质量通过；`1` = 质量未通过、阻塞暂停（`WAITING_USER`）或校验失败；`2` = 参数/配置错误、非回环缺 Token、锁冲突或安全拦截（进程未退、模型非异构、越级 `resume`）。
@@ -312,7 +313,9 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | `GET /api/tasks/{id}/events` | 非回环需认证 | `?after_seq=<N>` 返回 JSON 数组；`Accept: text/event-stream` 返回 SSE 流（支持 `Last-Event-ID`，30s `: ping` 心跳） |
 | `POST /api/tasks/{id}/ignore` | 非回环需认证 + 本机写 CSRF | `{finding_id, reason, report?}` → 同步调用 `engine.Ignore` |
 | `POST /api/tasks/{id}/export` | 非回环需认证 + 本机写 CSRF | `{force?}` → 同步调用 `engine.Export` |
-| `POST /api/tasks/{id}/resume` | 非回环需认证 + 本机写 CSRF | `{from?}` → 前置锁/守卫预检 → 异步派发 `engine.Resume`，返回 `202 Accepted` |
+| `POST /api/tasks/{id}/resume` | 非回环需认证 + 本机写 CSRF | `{from?, rebind_models?}` → 前置锁/守卫预检 → 异步派发 `engine.Resume`，返回 `202 Accepted` |
+| `POST /api/tasks/{id}/cancel` | 非回环需认证 + 本机写 CSRF | 中止当前 `serve` 进程托管运行中的任务并安全停止子进程组，返回 `202 Accepted` |
+| `POST /api/tasks/{id}/commit` | 非回环需认证 + 本机写 CSRF | `{message?, branch?, new_branch?}` → 同步调用 `engine.CommitLocal` 在原仓本地合并提交或创建本地分支（不 push） |
 
 ### 7.3 按 `orig_repo` 动态构造 Engine、异步执行与优雅停机
 - 长生命周期的 `fuga serve` 不持有静态 `Provider` 单例：写操作（含 `CreateAndStart` 与 `StartResume`）按仓库路径加载 `<origRepo>/.fuga.json`（强制锁定 `RunsRoot`、禁止项目覆盖 `remote`）构造专属 `Engine`；`CreateAndStart` 仅接受 `remote.allowed_repos` 已注册别名，自动生成 `<alias>-YYYYMMDD-HHMMSS`（同秒碰撞追 `-01`/`-02`）任务 ID，同步执行 `engine.Init` 后立即将 `engine.Run` 纳入 `JobManager` 异步执行。
@@ -335,15 +338,18 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 ## 8. 飞书自建应用长连接与交互卡片遥控（`internal/serve/feishu`）
 
 ### 8.1 出站通知触发规则与交互卡片按钮矩阵
-- **触发条件（仅真实跃迁）**：`TaskStatus` 变为 `WAITING_USER`/`COMPLETED`/`FAILED`（或阻塞/失败/篡改类事件）、`QualityStatus` 变化、或 `Event == "stage_completed"`。出站通知与飞书 SDK HTTP 客户端配置有界超时，失败旁路降级记日志不阻塞引擎与 Watcher。
+- **通知分层（方案 A，ADR-006）**：
+  - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、五阶段进度与耗时、修订/调用预算及 `Summary` 详情；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
+  - **告警/终态发新卡强提醒**：全部阻塞、失败、等待设计确认、取消与完成事件（含 `probe_failed`、`stage_failed`、`validation_failed`、`hook_blocked`、`verification_tamper`、`workspace_dirty`、`model_identity_violation`、`checkpoint_failed`、`rebind_rejected`、`task_waiting`、`task_cancelled`、`task_completed`、`local_committed`、`branch_committed` 等）新发独立告警卡并同步刷新主卡；抑制 `task_initialized`，同批次折叠紧邻终态/确认前的冗余 `stage_completed`。
+  - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`），任务通知优先回推发起会话，回退全局 `notify_chat_id`。
 - **按钮渲染矩阵（Card JSON 1.0 `action` 组件）**：
 
 | 任务状态条件 | 渲染按钮 | 样式与二次确认 |
 | :--- | :--- | :--- |
+| `TaskStatus == RUNNING && CanCancel` | **中止任务（Cancel）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
 | `TaskStatus ∈ {WAITING_USER, FAILED}` | **恢复任务（Resume）** | `primary`，无弹窗 |
-| `CandidateAvailable && TaskStatus == COMPLETED && QualityStatus ∈ {PASSED, ACCEPTED_WITH_RISKS}` | **导出补丁（Export）** | `default`，无弹窗 |
+| `CandidateAvailable && TaskStatus == COMPLETED && QualityStatus ∈ {PASSED, ACCEPTED_WITH_RISKS}` | **本地合并提交** + **新建本地分支** + **导出补丁** | 本地合并提交（`primary`）与新建本地分支（`default`）均附原生 `confirm` 弹窗（仅本地提交，严禁 `git push`）；已提交后自动隐藏提交按钮 |
 | `CandidateAvailable && (TaskStatus != COMPLETED \|\| QualityStatus ∈ {FAILED, PENDING})` | **强制导出（--force）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
-| `TaskStatus == RUNNING` | 不渲染写按钮 | — |
 
 - 所有按钮与表单提交按钮 `value` 使用扁平字符串 KV：
   - 任务按钮：`{"fuga_action":"resume|export","task_id":"...","transition_seq":"<N>","force":"true|false"}`；

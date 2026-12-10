@@ -1,7 +1,7 @@
 {{define "index"}}
 <table>
   <thead>
-    <tr><th>任务 ID</th><th>任务状态</th><th>质量结论</th><th>当前阶段</th><th>进程状态</th><th>模型调用</th><th>更新时间</th></tr>
+    <tr><th>任务</th><th>任务状态</th><th>质量结论</th><th>当前阶段</th><th>进程状态</th><th>模型调用</th><th>更新时间</th></tr>
   </thead>
   <tbody>
   {{range .Tasks}}
@@ -10,7 +10,8 @@
         {{if .Corrupt}}
           <span class="corrupt">{{.TaskID}}</span>
         {{else}}
-          <a href="/tasks/{{.TaskID}}">{{.TaskID}}</a>
+          <a href="/tasks/{{.TaskID}}">{{if .Title}}{{.Title}}{{else}}{{.TaskID}}{{end}}</a>
+          {{if .Title}}<div class="muted" style="font-size:.82em">{{.TaskID}}</div>{{end}}
         {{end}}
       </td>
       {{if .Corrupt}}

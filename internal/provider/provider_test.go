@@ -13,8 +13,8 @@ import (
 )
 
 func TestReviewAdaptersStartFreshSessions(t *testing.T) {
-	codex := buildCodexExecArgs("read-only", "", "findings.json", AttemptBudget{})
-	claude := buildClaudeArgs("Edit,Write,Bash", "", AttemptBudget{})
+	codex := buildCodexExecArgs("read-only", "", "findings.json", "", AttemptBudget{})
+	claude := buildClaudeArgs("Edit,Write,Bash", "", "", AttemptBudget{})
 	if !slices.Contains(codex, "--ephemeral") || !slices.Contains(claude, "--no-session-persistence") ||
 		slices.Contains(codex, "resume") || slices.Contains(claude, "--resume") || slices.Contains(claude, "--continue") {
 		t.Fatalf("review must start fresh: codex=%v claude=%v", codex, claude)
@@ -45,7 +45,10 @@ func TestAttemptBudgetAndCapabilities(t *testing.T) {
 		t.Fatalf("claude capabilities unexpected: %+v", revP.Capabilities())
 	}
 
-	claudeArgs := buildClaudeArgs("Edit,Write,Bash", "sonnet", AttemptBudget{MaxBudgetUSD: 1.75, Effort: "medium"})
+	claudeArgs := buildClaudeArgs("Edit,Write,Bash", "sonnet", `{"type":"object"}`, AttemptBudget{MaxBudgetUSD: 1.75, Effort: "medium"})
+	if !slices.Contains(claudeArgs, "--json-schema") || !slices.Contains(claudeArgs, `{"type":"object"}`) {
+		t.Fatalf("claude args missing --json-schema: %v", claudeArgs)
+	}
 	if !slices.Contains(claudeArgs, "--max-budget-usd") || !slices.Contains(claudeArgs, "1.75") {
 		t.Fatalf("claude args missing --max-budget-usd 1.75: %v", claudeArgs)
 	}
@@ -53,7 +56,10 @@ func TestAttemptBudgetAndCapabilities(t *testing.T) {
 		t.Fatalf("claude args missing --effort medium: %v", claudeArgs)
 	}
 
-	codexArgs := buildCodexExecArgs("workspace-write", "gpt-6.2-sol", "out.md", AttemptBudget{MaxBudgetUSD: 3.0, Effort: "low"})
+	codexArgs := buildCodexExecArgs("workspace-write", "gpt-6.2-sol", "out.md", "/tmp/schema.json", AttemptBudget{MaxBudgetUSD: 3.0, Effort: "low"})
+	if !slices.Contains(codexArgs, "--output-schema") || !slices.Contains(codexArgs, "/tmp/schema.json") {
+		t.Fatalf("codex args missing --output-schema: %v", codexArgs)
+	}
 	if !slices.Contains(codexArgs, "-c") || !slices.Contains(codexArgs, `model_reasoning_effort="low"`) {
 		t.Fatalf("codex args missing reasoning effort config: %v", codexArgs)
 	}
@@ -408,5 +414,19 @@ func TestParseClaudePartialStreamFallbackOnTimeout(t *testing.T) {
 	// msg-1 latest: 1000+50+200 = 1250; msg-2: 2000+100+50 = 2150; total = 3400.
 	if parsed.tokensUsed == nil || *parsed.tokensUsed != 3400 {
 		t.Fatalf("tokensUsed = %v, want 3400", parsed.tokensUsed)
+	}
+}
+
+func TestParseClaudeStructuredOutputEnvelope(t *testing.T) {
+	line := `{"type":"result","session_id":"sess-struct","result":"","structured_output":{"reviewer_model":"claude-sonnet-4-6","design_hash":"h1","summary":"ok","findings":[]},"total_cost_usd":0.02,"modelUsage":{"claude-sonnet-4-6":{"inputTokens":100}}}`
+	parsed := parseClaudeEnvelope([]byte(line))
+	if !parsed.ok || !parsed.hasResult {
+		t.Fatalf("expected ok & hasResult for structured_output envelope: %+v", parsed)
+	}
+	if !strings.Contains(parsed.resultText, `"design_hash":"h1"`) {
+		t.Fatalf("expected structured_output JSON as resultText, got %q", parsed.resultText)
+	}
+	if parsed.actualModel != "claude-sonnet-4-6" {
+		t.Fatalf("actualModel = %q, want claude-sonnet-4-6", parsed.actualModel)
 	}
 }

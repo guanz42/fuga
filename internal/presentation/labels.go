@@ -113,7 +113,9 @@ var eventLabels = map[string]string{
 	"probe_failed":                 "模型探测失败",
 	"state_reconciled":             "状态事件补记",
 	"card_action":                  "卡片操作",
-	"tests_failed":                 "测试失败",
+	"task_cancelled":               "任务已中止",
+	"local_committed":              "已本地合并提交",
+	"branch_committed":             "已创建本地分支",
 }
 
 func EventLabel(value string) string { return label(eventLabels, value) }
@@ -163,6 +165,10 @@ var reasonLabels = map[string]string{
 	state.ReasonFindingIgnored:                    "已记录评审问题的人工忽略处置。",
 	state.ReasonCandidateExported:                 "已重建并校验 candidate.patch，且已更新 delivery.md。",
 	state.ReasonStateReconciled:                   "已补记缺失的状态事件。",
+	state.ReasonStageStarted:                      "已开始执行当前阶段。",
+	state.ReasonTaskCancelled:                     "任务已按人工指令中止。",
+	state.ReasonLocalCommitted:                    "已在原仓库当前本地分支完成合并提交（未执行 push）。",
+	state.ReasonBranchCommitted:                   "已在原仓库创建独立本地交付分支（未执行 push）。",
 }
 
 func label(labels map[string]string, value string) string {

@@ -79,7 +79,7 @@ func TestFileLineTailerHandlesLongLinesAndTrailingFlush(t *testing.T) {
 }
 
 func TestClaudeStreamJSONStreamingEventsAndTimeoutRetention(t *testing.T) {
-	args := buildClaudeArgs("Edit,Write,Bash", "sonnet", AttemptBudget{Effort: "medium"})
+	args := buildClaudeArgs("Edit,Write,Bash", "sonnet", "", AttemptBudget{Effort: "medium"})
 	if !slices.Contains(args, "stream-json") || !slices.Contains(args, "--verbose") {
 		t.Fatalf("claude args must use --output-format stream-json --verbose, got %v", args)
 	}

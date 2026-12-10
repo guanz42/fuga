@@ -71,12 +71,18 @@ func New(opts Options) (*Server, error) {
 	}
 	if opts.Actions != nil {
 		srv.jobActive = opts.Actions.Jobs().IsActive
+		watcher.SetJobActive(opts.Actions.Jobs().IsActive)
 	}
 	return srv, nil
 }
 
 // SetJobActive wires the in-process resume liveness predicate.
-func (s *Server) SetJobActive(fn func(taskID string) bool) { s.jobActive = fn }
+func (s *Server) SetJobActive(fn func(taskID string) bool) {
+	s.jobActive = fn
+	if s.watcher != nil {
+		s.watcher.SetJobActive(fn)
+	}
+}
 
 // SetAuthorize wires a custom request authorization predicate.
 func (s *Server) SetAuthorize(fn func(r *http.Request) bool) { s.authorize = fn }
@@ -252,6 +258,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req CreateTaskRequest
 	if err := decodeActionPayload(r, &req, func(r *http.Request) {
 		req.RepoAlias = r.PostFormValue("repo_alias")
+		req.Title = r.PostFormValue("title")
 		req.BaseRef = r.PostFormValue("base_ref")
 		req.Template = r.PostFormValue("template")
 		req.Goal = r.PostFormValue("goal")
@@ -301,6 +308,10 @@ func (s *Server) handleAPITaskSubtree(w http.ResponseWriter, r *http.Request) {
 		s.handleExport(w, r, taskID)
 	case "resume":
 		s.handleResume(w, r, taskID)
+	case "cancel":
+		s.handleCancel(w, r, taskID)
+	case "commit":
+		s.handleCommit(w, r, taskID)
 	default:
 		if strings.HasPrefix(parts[1], "attempts/") {
 			s.handleAttemptSubtree(w, r, taskID, strings.TrimPrefix(parts[1], "attempts/"))
@@ -419,6 +430,72 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request, taskID str
 		"task_id":       taskID,
 		"from":          strings.TrimSpace(req.From),
 		"rebind_models": req.RebindModels,
+	})
+}
+
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
+		return
+	}
+	if err := s.actions.Cancel(taskID); err != nil {
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":  "cancelling",
+		"task_id": taskID,
+	})
+}
+
+func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
+		return
+	}
+	var req struct {
+		Branch    string `json:"branch"`
+		Message   string `json:"message"`
+		NewBranch bool   `json:"new_branch"`
+	}
+	if err := decodeActionPayload(r, &req, func(r *http.Request) {
+		req.Branch = r.PostFormValue("branch")
+		req.Message = r.PostFormValue("message")
+		nb := strings.ToLower(strings.TrimSpace(r.PostFormValue("new_branch")))
+		req.NewBranch = nb == "true" || nb == "1" || nb == "on" || nb == "yes"
+	}); err != nil {
+		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	res, err := s.actions.CommitLocal(taskID, engine.CommitOptions{
+		Branch:    req.Branch,
+		Message:   req.Message,
+		NewBranch: req.NewBranch,
+	})
+	if err != nil {
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id":           res.State.TaskID,
+		"mode":              res.Mode,
+		"branch":            res.Branch,
+		"commit_sha":        res.CommitSHA,
+		"commit_message":    res.CommitMessage,
+		"already_committed": res.AlreadyCommitted,
+		"state":             res.State,
 	})
 }
 

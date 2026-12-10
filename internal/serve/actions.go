@@ -25,6 +25,9 @@ var ErrAlreadyRunning = errors.New("resume already running for this task")
 // ErrShuttingDown is returned when a new resume is requested while serve is shutting down.
 var ErrShuttingDown = errors.New("server is shutting down")
 
+// ErrNotManaged is returned when cancel is requested for a task not actively run by this serve process.
+var ErrNotManaged = errors.New("task is not actively managed by this serve process")
+
 // EngineFactory builds a task-scoped workflow Engine from a resolved task config.
 type EngineFactory func(cfg config.Config) (*engine.Engine, error)
 
@@ -119,6 +122,22 @@ func (jm *JobManager) IsActive(taskID string) bool {
 	return ok
 }
 
+// Cancel requests cancellation of an active in-process run/resume job for taskID.
+// Returns true if an active job was found and cancelled.
+func (jm *JobManager) Cancel(taskID string) bool {
+	if jm == nil {
+		return false
+	}
+	jm.mu.Lock()
+	job, ok := jm.active[taskID]
+	jm.mu.Unlock()
+	if !ok || job == nil {
+		return false
+	}
+	job.cancel()
+	return true
+}
+
 // CancelAllAndWait cancels every active resume job and waits up to timeout for all goroutines
 // (including engine subprocess group termination and state persistence) to exit cleanly.
 func (jm *JobManager) CancelAllAndWait(timeout time.Duration) error {
@@ -160,6 +179,7 @@ func (jm *JobManager) CancelAllAndWait(timeout time.Duration) error {
 // accepted; arbitrary host paths are rejected (Fail-Closed).
 type CreateTaskRequest struct {
 	RepoAlias        string            `json:"repo_alias"`
+	Title            string            `json:"title,omitempty"`
 	BaseRef          string            `json:"base_ref,omitempty"`
 	Template         string            `json:"template,omitempty"`
 	EnableDesign     bool              `json:"enable_design,omitempty"`
@@ -174,10 +194,13 @@ type CreateTaskRequest struct {
 type CommandService interface {
 	ListTasks() ([]TaskSummary, error)
 	TaskDetail(taskID string) (TaskDetail, error)
+	TaskPreview(taskID, kind string) (string, error)
 	AllowedRepoAliases() []string
 	CreateAndStart(req CreateTaskRequest) (state.TaskState, error)
+	Cancel(taskID string) error
 	Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error)
 	Export(taskID string, force bool) (engine.ExportResult, error)
+	CommitLocal(taskID string, opts engine.CommitOptions) (engine.CommitResult, error)
 	StartResume(taskID, fromStage string) error
 	StartResumeWithOptions(taskID string, opts engine.ResumeOptions) error
 }
@@ -227,6 +250,11 @@ func (a *ActionService) ListTasks() ([]TaskSummary, error) {
 // TaskDetail implements CommandService.
 func (a *ActionService) TaskDetail(taskID string) (TaskDetail, error) {
 	return LoadTaskDetail(a.runsRoot, taskID, a.jobs.IsActive)
+}
+
+// TaskPreview implements CommandService.
+func (a *ActionService) TaskPreview(taskID, kind string) (string, error) {
+	return BuildTaskPreview(a.runsRoot, taskID, kind)
 }
 
 // AllowedRepoAliases returns the sorted list of repository aliases configured in global
@@ -348,6 +376,7 @@ func (a *ActionService) CreateAndStart(req CreateTaskRequest) (state.TaskState, 
 		}
 		st, initErr = eng.Init(engine.InitRequest{
 			TaskID:            taskID,
+			Title:             req.Title,
 			OrigRepo:          repoPath,
 			BaseSHA:           baseRef,
 			Template:          template,
@@ -443,6 +472,26 @@ func (a *ActionService) Export(taskID string, force bool) (engine.ExportResult, 
 	}
 	eng := engine.New(a.baseCfg, nil, nil)
 	return eng.Export(taskID, force)
+}
+
+// CommitLocal merges and commits a completed verified task locally in orig_repo (never pushing).
+func (a *ActionService) CommitLocal(taskID string, opts engine.CommitOptions) (engine.CommitResult, error) {
+	if _, err := resolveTaskDir(a.runsRoot, taskID); err != nil {
+		return engine.CommitResult{}, err
+	}
+	eng := engine.New(a.baseCfg, nil, nil)
+	return eng.CommitLocal(taskID, opts)
+}
+
+// Cancel stops an actively running in-process run/resume job managed by this serve process.
+func (a *ActionService) Cancel(taskID string) error {
+	if _, err := resolveTaskDir(a.runsRoot, taskID); err != nil {
+		return err
+	}
+	if !a.jobs.Cancel(taskID) {
+		return ErrNotManaged
+	}
+	return nil
 }
 
 // StartResume validates task state, constructs a task-scoped Engine from st.OrigRepo, checks lock
@@ -576,6 +625,9 @@ func mapActionError(err error) (status int, code string, message string) {
 	if errors.Is(err, ErrShuttingDown) {
 		return http.StatusServiceUnavailable, "SHUTTING_DOWN", err.Error()
 	}
+	if errors.Is(err, ErrNotManaged) {
+		return http.StatusConflict, "NOT_MANAGED", err.Error()
+	}
 	var ee *engine.EngineError
 	if errors.As(err, &ee) {
 		switch ee.Code {
@@ -593,6 +645,7 @@ func mapActionError(err error) (status int, code string, message string) {
 			engine.CodeStageBlocked,
 			engine.CodeTestsFailed,
 			engine.CodePatchVerifyFailed,
+			engine.CodeCommitFailed,
 			engine.CodeTamperDetected,
 			engine.CodeValidationFailed:
 			return http.StatusUnprocessableEntity, ee.Code, ee.Error()

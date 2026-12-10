@@ -18,7 +18,10 @@ import (
 	"fuga/internal/validator"
 )
 
-const maxPromptDiffBytes = 128 * 1024
+const (
+	maxPromptDiffBytes         = 128 * 1024
+	maxReviewValidationRetries = 1
+)
 
 func (e *Engine) executeFromStage(
 	ctx context.Context,
@@ -127,10 +130,16 @@ func (e *Engine) runDesignStage(
 		}
 	}
 
+	startSummary := fmt.Sprintf("starting design (v%d)", st.Version)
+	if revRound > 0 {
+		startSummary = fmt.Sprintf("starting design revision %d/%d", revRound, st.MaxRevisions)
+	}
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageDesign,
 		consumeAgentBudget: true,
 		allocateDesignRev:  allocateRevision,
+		emitStageStarted:   true,
+		startSummary:       startSummary,
 		cfg:                &cfg,
 	})
 	if err != nil {
@@ -194,6 +203,15 @@ func (e *Engine) runDesignStage(
 
 	rec := buildStageRecord(st, attemptID, state.StageDesign, startedAt, e.opts.Now(), e.devProv.Name(), res)
 	if runErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			rec.Result = state.StageResultBlocked
+			rec.Summary = "design stage cancelled by user"
+			rec.ReasonCode = state.ReasonTaskCancelled
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "task_cancelled", rec.ReasonCode, state.StageDesign, rec.Summary)
+			return "", newBlockedErr(CodeStageBlocked, rec.Summary, ctx.Err())
+		}
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
 		rec.ReasonCode = state.ReasonStageExecutionFailed
@@ -309,154 +327,186 @@ func (e *Engine) runDesignReviewStage(
 	if err != nil {
 		return "", fmt.Errorf("snapshot repo before design-review: %w", err)
 	}
-
-	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
-		stage:              state.StageDesignReview,
-		consumeAgentBudget: true,
-		cfg:                &cfg,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	attemptDir := filepath.Join(taskDir, fmt.Sprintf("v%d", st.Version), "attempts", attemptID)
-	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
-		clearActiveProcess(st)
-		_ = e.saveStateOnly(taskDir, st)
-		return "", err
-	}
-	backupDesignPath := filepath.Join(attemptDir, "design.before.md")
-	if err := os.WriteFile(backupDesignPath, designBytes, 0o644); err != nil {
-		clearActiveProcess(st)
-		_ = e.saveStateOnly(taskDir, st)
-		return "", err
-	}
-
 	taskSpec, decisionMD, err := readTaskSpecAndDecision(taskDir)
 	if err != nil {
-		clearActiveProcess(st)
-		_ = e.saveStateOnly(taskDir, st)
 		return "", err
 	}
-
 	priorOpen, priorOpenJSON, _ := loadPriorReviewContext(taskDir, st, state.StageDesignReview)
+	schemaJSON := validator.DesignReviewSchemaJSON(st.Models.Review.ActualModel, beforeHash)
 
-	renderedPrompt, err := prompt.RenderDesignReview(prompt.DesignReviewInput{
-		TaskID:                st.TaskID,
-		TaskSpec:              taskSpec,
-		DecisionMD:            decisionMD,
-		ExternalContext:       loadPreContextPrompt(taskDir, *st),
-		DesignPath:            st.ActiveDesignPath,
-		DesignHash:            beforeHash,
-		DesignContent:         string(designBytes),
-		ExpectedReviewerModel: st.Models.Review.ActualModel,
-		PriorOpenFindingIDs:   priorOpen,
-		PriorOpenFindingsJSON: priorOpenJSON,
-		RevisionRound:         st.DesignRevisionCount,
-	})
-	if err != nil {
-		clearActiveProcess(st)
-		_ = e.saveStateOnly(taskDir, st)
-		return "", err
-	}
-
-	reportAbsPath := filepath.Join(attemptDir, "design-review.json")
-	reportRelPath, _ := filepath.Rel(taskDir, reportAbsPath)
-
-	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageDesignReview))
-	defer cancel()
-
-	startedAt := e.opts.Now()
-	onEvent, closeStream := e.makeAttemptEventSink(state.StageDesignReview, attemptDir, attemptID)
-	res, runErr := e.revProv.Run(sctx, provider.RunRequest{
-		Role:           provider.RoleReview,
-		WorkDir:        repoDir,
-		AttemptDir:     attemptDir,
-		OutputPath:     reportAbsPath,
-		AttemptID:      attemptID,
-		Prompt:         renderedPrompt,
-		RequestedModel: cfg.ReviewProvider.Model,
-		Budget:         stageAttemptBudget(cfg, state.StageDesignReview, cfg.ReviewProvider),
-		IdleTimeout:    cfg.StageIdleTimeout(),
-		OnStart:        e.makeOnStart(taskDir, st),
-		OnEvent:        onEvent,
-	})
-	closeStream()
-	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
-		return "", finishErr
-	}
-
-	// Bidirectional anti-tamper check: check BOTH design.md hash AND repo snapshot (AC-05).
-	afterHash, hashErr := state.SHA256File(designAbsPath)
-	afterRepoSnap, snapErr := gitops.WorkspaceSnapshot(repoDir, cfg.IgnoreBuildGlobs)
-	designTampered := hashErr != nil || afterHash != beforeHash
-	repoTampered := snapErr != nil || afterRepoSnap != beforeRepoSnap
-
-	rec := buildStageRecord(st, attemptID, state.StageDesignReview, startedAt, e.opts.Now(), e.revProv.Name(), res)
-
-	if designTampered || repoTampered {
-		if designTampered {
-			_ = os.WriteFile(designAbsPath, designBytes, 0o644)
+	var (
+		attemptID          string
+		reportRelPath      string
+		cleanedJSON        string
+		report             validator.ReviewReport
+		rec                state.StageRecord
+		validationFeedback string
+	)
+	for valRetry := 0; ; valRetry++ {
+		renderedPrompt, err := prompt.RenderDesignReview(prompt.DesignReviewInput{
+			TaskID:                st.TaskID,
+			TaskSpec:              taskSpec,
+			DecisionMD:            decisionMD,
+			ExternalContext:       loadPreContextPrompt(taskDir, *st),
+			DesignPath:            st.ActiveDesignPath,
+			DesignHash:            beforeHash,
+			DesignContent:         string(designBytes),
+			ExpectedReviewerModel: st.Models.Review.ActualModel,
+			PriorOpenFindingIDs:   priorOpen,
+			PriorOpenFindingsJSON: priorOpenJSON,
+			RevisionRound:         st.DesignRevisionCount,
+			ValidationFeedback:    validationFeedback,
+		})
+		if err != nil {
+			return "", err
 		}
-		if repoTampered {
-			e.isolateAndRestoreRepo(repoDir, st, attemptDir, "tamper.diff")
+
+		startSummary := fmt.Sprintf("starting design-review (v%d)", st.Version)
+		if valRetry > 0 {
+			startSummary = fmt.Sprintf("retrying design-review after format validation failure (v%d)", st.Version)
 		}
-		rec.Result = state.StageResultBlocked
-		rec.Summary = fmt.Sprintf("design reviewer tamper detected (design_tampered=%t, repo_tampered=%t); clean state restored", designTampered, repoTampered)
-		rec.ReasonCode = state.ReasonReviewWorkspaceChanged
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "tamper_detected", rec.ReasonCode, state.StageDesignReview, rec.Summary)
-		return "", newBlockedErr(CodeTamperDetected, rec.Summary, nil)
-	}
+		attemptID, err = e.beginTrackedAttempt(taskDir, st, attemptPrep{
+			stage:              state.StageDesignReview,
+			consumeAgentBudget: true,
+			emitStageStarted:   true,
+			startSummary:       startSummary,
+			cfg:                &cfg,
+		})
+		if err != nil {
+			return "", err
+		}
 
-	if runErr != nil {
-		rec.Result = state.StageResultFailed
-		rec.Summary = runErr.Error()
-		rec.ReasonCode = state.ReasonStageExecutionFailed
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageDesignReview, runErr.Error())
-		return "", newBlockedErr(CodeStageBlocked, "design-review execution failed", runErr)
-	}
+		attemptDir := filepath.Join(taskDir, fmt.Sprintf("v%d", st.Version), "attempts", attemptID)
+		if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+			clearActiveProcess(st)
+			_ = e.saveStateOnly(taskDir, st)
+			return "", err
+		}
+		backupDesignPath := filepath.Join(attemptDir, "design.before.md")
+		if err := os.WriteFile(backupDesignPath, designBytes, 0o644); err != nil {
+			clearActiveProcess(st)
+			_ = e.saveStateOnly(taskDir, st)
+			return "", err
+		}
 
-	if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
-		rec.Result = state.StageResultBlocked
-		rec.Summary = idErr.Error()
-		rec.ReasonCode = state.ReasonModelIdentityViolation
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageDesignReview, idErr.Error())
-		return "", identityBlockedErr(idErr)
-	}
+		reportAbsPath := filepath.Join(attemptDir, "design-review.json")
+		reportRelPath, _ = filepath.Rel(taskDir, reportAbsPath)
 
-	// Ensure report JSON is persisted in attempt dir before validation.
-	cleanedJSON := validator.ExtractJSONText(res.OutputText)
-	if err := os.WriteFile(reportAbsPath, []byte(cleanedJSON+"\n"), 0o644); err != nil {
-		return "", fmt.Errorf("write design-review.json: %w", err)
-	}
+		sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageDesignReview))
+		startedAt := e.opts.Now()
+		onEvent, closeStream := e.makeAttemptEventSink(state.StageDesignReview, attemptDir, attemptID)
+		res, runErr := e.revProv.Run(sctx, provider.RunRequest{
+			Role:             provider.RoleReview,
+			WorkDir:          repoDir,
+			AttemptDir:       attemptDir,
+			OutputPath:       reportAbsPath,
+			AttemptID:        attemptID,
+			Prompt:           renderedPrompt,
+			OutputSchemaJSON: schemaJSON,
+			RequestedModel:   cfg.ReviewProvider.Model,
+			Budget:           stageAttemptBudget(cfg, state.StageDesignReview, cfg.ReviewProvider),
+			IdleTimeout:      cfg.StageIdleTimeout(),
+			OnStart:          e.makeOnStart(taskDir, st),
+			OnEvent:          onEvent,
+		})
+		cancel()
+		closeStream()
+		if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
+			return "", finishErr
+		}
 
-	report, issues, valErr := validator.ValidateReviewReport(reportAbsPath, beforeHash, validator.ModeDesign, "")
-	if valErr != nil || len(issues) > 0 {
-		msg := formatValidationErr("design-review.json", valErr, issues)
-		rec.Result = state.StageResultFailed
-		rec.ReportPath = reportRelPath
-		rec.Summary = msg
-		rec.ReasonCode = state.ReasonReviewValidationFailed
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, msg)
-		return "", newBlockedErr(CodeValidationFailed, msg, valErr)
-	}
-	if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
-		rec.Result = state.StageResultFailed
-		rec.ReportPath = reportRelPath
-		rec.Summary = err.Error()
-		rec.ReasonCode = state.ReasonReviewerModelMismatch
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, err.Error())
-		return "", newBlockedErr(CodeValidationFailed, err.Error(), err)
+		// Bidirectional anti-tamper check: check BOTH design.md hash AND repo snapshot (AC-05).
+		afterHash, hashErr := state.SHA256File(designAbsPath)
+		afterRepoSnap, snapErr := gitops.WorkspaceSnapshot(repoDir, cfg.IgnoreBuildGlobs)
+		designTampered := hashErr != nil || afterHash != beforeHash
+		repoTampered := snapErr != nil || afterRepoSnap != beforeRepoSnap
+
+		rec = buildStageRecord(st, attemptID, state.StageDesignReview, startedAt, e.opts.Now(), e.revProv.Name(), res)
+
+		if designTampered || repoTampered {
+			if designTampered {
+				_ = os.WriteFile(designAbsPath, designBytes, 0o644)
+			}
+			if repoTampered {
+				e.isolateAndRestoreRepo(repoDir, st, attemptDir, "tamper.diff")
+			}
+			rec.Result = state.StageResultBlocked
+			rec.Summary = fmt.Sprintf("design reviewer tamper detected (design_tampered=%t, repo_tampered=%t); clean state restored", designTampered, repoTampered)
+			rec.ReasonCode = state.ReasonReviewWorkspaceChanged
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "tamper_detected", rec.ReasonCode, state.StageDesignReview, rec.Summary)
+			return "", newBlockedErr(CodeTamperDetected, rec.Summary, nil)
+		}
+
+		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				rec.Result = state.StageResultBlocked
+				rec.Summary = "design-review stage cancelled by user"
+				rec.ReasonCode = state.ReasonTaskCancelled
+				st.StageHistory = append(st.StageHistory, rec)
+				st.TaskStatus = state.TaskWaitingUser
+				_ = e.commitState(taskDir, st, "task_cancelled", rec.ReasonCode, state.StageDesignReview, rec.Summary)
+				return "", newBlockedErr(CodeStageBlocked, rec.Summary, ctx.Err())
+			}
+			rec.Result = state.StageResultFailed
+			rec.Summary = runErr.Error()
+			rec.ReasonCode = state.ReasonStageExecutionFailed
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageDesignReview, runErr.Error())
+			return "", newBlockedErr(CodeStageBlocked, "design-review execution failed", runErr)
+		}
+
+		if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
+			rec.Result = state.StageResultBlocked
+			rec.Summary = idErr.Error()
+			rec.ReasonCode = state.ReasonModelIdentityViolation
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageDesignReview, idErr.Error())
+			return "", identityBlockedErr(idErr)
+		}
+
+		// Ensure report JSON is persisted in attempt dir before validation.
+		cleanedJSON = validator.ExtractJSONText(res.OutputText)
+		if err := os.WriteFile(reportAbsPath, []byte(cleanedJSON+"\n"), 0o644); err != nil {
+			return "", fmt.Errorf("write design-review.json: %w", err)
+		}
+
+		var issues []string
+		var valErr error
+		report, issues, valErr = validator.ValidateReviewReport(reportAbsPath, beforeHash, validator.ModeDesign, "")
+		if valErr != nil || len(issues) > 0 {
+			msg := formatValidationErr("design-review.json", valErr, issues)
+			rec.Result = state.StageResultFailed
+			rec.ReportPath = reportRelPath
+			rec.Summary = msg
+			rec.ReasonCode = state.ReasonReviewValidationFailed
+			st.StageHistory = append(st.StageHistory, rec)
+			if valRetry < maxReviewValidationRetries && checkTaskBudget(cfg, st) == "" && ctx.Err() == nil {
+				validationFeedback = msg
+				continue
+			}
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, msg)
+			return "", newBlockedErr(CodeValidationFailed, msg, valErr)
+		}
+		if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
+			rec.Result = state.StageResultFailed
+			rec.ReportPath = reportRelPath
+			rec.Summary = err.Error()
+			rec.ReasonCode = state.ReasonReviewerModelMismatch
+			st.StageHistory = append(st.StageHistory, rec)
+			if valRetry < maxReviewValidationRetries && checkTaskBudget(cfg, st) == "" && ctx.Err() == nil {
+				validationFeedback = err.Error()
+				continue
+			}
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, err.Error())
+			return "", newBlockedErr(CodeValidationFailed, err.Error(), err)
+		}
+		break
 	}
 
 	// Also write convenience copy at v<N>/design-review.json; state binds unique attempt path.
@@ -563,10 +613,16 @@ func (e *Engine) runDevOrFixStage(
 		}
 	}
 	externalContext := loadPreContextPrompt(taskDir, *st)
+	devStartSummary := fmt.Sprintf("starting dev (v%d)", st.Version)
+	if revRound > 0 {
+		devStartSummary = fmt.Sprintf("starting code revision %d/%d", revRound, st.MaxRevisions)
+	}
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageDev,
 		consumeAgentBudget: true,
 		allocateCodeRev:    allocateRevision,
+		emitStageStarted:   true,
+		startSummary:       devStartSummary,
 		cfg:                &cfg,
 	})
 	if err != nil {
@@ -652,6 +708,15 @@ func (e *Engine) runDevOrFixStage(
 
 	rec := buildStageRecord(st, attemptID, state.StageDev, startedAt, e.opts.Now(), e.devProv.Name(), res)
 	if runErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			rec.Result = state.StageResultBlocked
+			rec.Summary = "dev stage cancelled by user"
+			rec.ReasonCode = state.ReasonTaskCancelled
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "task_cancelled", rec.ReasonCode, state.StageDev, rec.Summary)
+			return "", newBlockedErr(CodeStageBlocked, rec.Summary, ctx.Err())
+		}
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
 		rec.ReasonCode = state.ReasonStageExecutionFailed
@@ -788,129 +853,168 @@ func (e *Engine) runCodeReviewStage(
 
 	priorOpen, priorOpenJSON, _ := loadPriorReviewContext(taskDir, st, state.StageReview)
 
-	renderedPrompt, err := prompt.RenderCodeReview(prompt.CodeReviewInput{
-		TaskID:                st.TaskID,
-		TaskSpec:              taskSpec,
-		DecisionMD:            decisionMD,
-		DesignMD:              designMD,
-		HandoffMD:             handoffMD,
-		CheckpointSHA:         st.CheckpointSHA,
-		DiffText:              diffText,
-		DiffTruncated:         diffTruncated,
-		ExternalEvidence:      externalEvidence,
-		ExpectedReviewerModel: st.Models.Review.ActualModel,
-		PriorOpenFindingIDs:   priorOpen,
-		PriorOpenFindingsJSON: priorOpenJSON,
-		RevisionRound:         st.CodeRevisionCount,
-	})
-	if err != nil {
-		return "", err
-	}
+	schemaJSON := validator.CodeReviewSchemaJSON(st.Models.Review.ActualModel, st.CheckpointSHA)
 
-	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
-		stage:              state.StageReview,
-		consumeAgentBudget: true,
-		cfg:                &cfg,
-	})
-	if err != nil {
-		return "", err
-	}
+	var (
+		attemptID          string
+		reportRelPath      string
+		cleanedJSON        string
+		report             validator.ReviewReport
+		rec                state.StageRecord
+		validationFeedback string
+	)
+	for valRetry := 0; ; valRetry++ {
+		renderedPrompt, err := prompt.RenderCodeReview(prompt.CodeReviewInput{
+			TaskID:                st.TaskID,
+			TaskSpec:              taskSpec,
+			DecisionMD:            decisionMD,
+			DesignMD:              designMD,
+			HandoffMD:             handoffMD,
+			CheckpointSHA:         st.CheckpointSHA,
+			DiffText:              diffText,
+			DiffTruncated:         diffTruncated,
+			ExternalEvidence:      externalEvidence,
+			ExpectedReviewerModel: st.Models.Review.ActualModel,
+			PriorOpenFindingIDs:   priorOpen,
+			PriorOpenFindingsJSON: priorOpenJSON,
+			RevisionRound:         st.CodeRevisionCount,
+			ValidationFeedback:    validationFeedback,
+		})
+		if err != nil {
+			return "", err
+		}
 
-	attemptDir := filepath.Join(taskDir, fmt.Sprintf("v%d", st.Version), "attempts", attemptID)
-	reportAbsPath := filepath.Join(attemptDir, "findings.json")
-	reportRelPath, _ := filepath.Rel(taskDir, reportAbsPath)
+		startSummary := fmt.Sprintf("starting code review (v%d)", st.Version)
+		if valRetry > 0 {
+			startSummary = fmt.Sprintf("retrying code review after format validation failure (v%d)", st.Version)
+		}
+		attemptID, err = e.beginTrackedAttempt(taskDir, st, attemptPrep{
+			stage:              state.StageReview,
+			consumeAgentBudget: true,
+			emitStageStarted:   true,
+			startSummary:       startSummary,
+			cfg:                &cfg,
+		})
+		if err != nil {
+			return "", err
+		}
 
-	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageReview))
-	defer cancel()
+		attemptDir := filepath.Join(taskDir, fmt.Sprintf("v%d", st.Version), "attempts", attemptID)
+		reportAbsPath := filepath.Join(attemptDir, "findings.json")
+		reportRelPath, _ = filepath.Rel(taskDir, reportAbsPath)
 
-	startedAt := e.opts.Now()
-	onEvent, closeStream := e.makeAttemptEventSink(state.StageReview, attemptDir, attemptID)
-	res, runErr := e.revProv.Run(sctx, provider.RunRequest{
-		Role:           provider.RoleReview,
-		WorkDir:        repoDir,
-		AttemptDir:     attemptDir,
-		OutputPath:     reportAbsPath,
-		AttemptID:      attemptID,
-		Prompt:         renderedPrompt,
-		RequestedModel: cfg.ReviewProvider.Model,
-		Budget:         stageAttemptBudget(cfg, state.StageReview, cfg.ReviewProvider),
-		IdleTimeout:    cfg.StageIdleTimeout(),
-		OnStart:        e.makeOnStart(taskDir, st),
-		OnEvent:        onEvent,
-	})
-	closeStream()
-	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
-		return "", finishErr
-	}
+		sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageReview))
+		startedAt := e.opts.Now()
+		onEvent, closeStream := e.makeAttemptEventSink(state.StageReview, attemptDir, attemptID)
+		res, runErr := e.revProv.Run(sctx, provider.RunRequest{
+			Role:             provider.RoleReview,
+			WorkDir:          repoDir,
+			AttemptDir:       attemptDir,
+			OutputPath:       reportAbsPath,
+			AttemptID:        attemptID,
+			Prompt:           renderedPrompt,
+			OutputSchemaJSON: schemaJSON,
+			RequestedModel:   cfg.ReviewProvider.Model,
+			Budget:           stageAttemptBudget(cfg, state.StageReview, cfg.ReviewProvider),
+			IdleTimeout:      cfg.StageIdleTimeout(),
+			OnStart:          e.makeOnStart(taskDir, st),
+			OnEvent:          onEvent,
+		})
+		cancel()
+		closeStream()
+		if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
+			return "", finishErr
+		}
 
-	rec := buildStageRecord(st, attemptID, state.StageReview, startedAt, e.opts.Now(), e.revProv.Name(), res)
+		rec = buildStageRecord(st, attemptID, state.StageReview, startedAt, e.opts.Now(), e.revProv.Name(), res)
 
-	// Post-review anti-tamper consistency check (AC-05).
-	cleanAfter, tamperDiff, consErr := gitops.CheckWorkspaceConsistency(repoDir, st.CheckpointSHA, cfg.IgnoreBuildGlobs)
-	if consErr != nil || !cleanAfter {
-		_ = os.MkdirAll(attemptDir, 0o755)
-		_ = os.WriteFile(filepath.Join(attemptDir, "tamper.diff"), []byte(tamperDiff), 0o644)
-		_ = os.WriteFile(filepath.Join(taskDir, fmt.Sprintf("v%d", st.Version), "tamper.diff"), []byte(tamperDiff), 0o644)
-		_ = gitops.RestoreCheckpointClean(repoDir, st.CheckpointSHA)
+		// Post-review anti-tamper consistency check (AC-05).
+		cleanAfter, tamperDiff, consErr := gitops.CheckWorkspaceConsistency(repoDir, st.CheckpointSHA, cfg.IgnoreBuildGlobs)
+		if consErr != nil || !cleanAfter {
+			_ = os.MkdirAll(attemptDir, 0o755)
+			_ = os.WriteFile(filepath.Join(attemptDir, "tamper.diff"), []byte(tamperDiff), 0o644)
+			_ = os.WriteFile(filepath.Join(taskDir, fmt.Sprintf("v%d", st.Version), "tamper.diff"), []byte(tamperDiff), 0o644)
+			_ = gitops.RestoreCheckpointClean(repoDir, st.CheckpointSHA)
 
-		rec.Result = state.StageResultBlocked
-		rec.Summary = "code reviewer modified workspace; saved tamper.diff and restored clean checkpoint"
-		rec.ReasonCode = state.ReasonReviewWorkspaceChanged
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "tamper_detected", rec.ReasonCode, state.StageReview, rec.Summary)
-		return "", newBlockedErr(CodeTamperDetected, rec.Summary, consErr)
-	}
+			rec.Result = state.StageResultBlocked
+			rec.Summary = "code reviewer modified workspace; saved tamper.diff and restored clean checkpoint"
+			rec.ReasonCode = state.ReasonReviewWorkspaceChanged
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "tamper_detected", rec.ReasonCode, state.StageReview, rec.Summary)
+			return "", newBlockedErr(CodeTamperDetected, rec.Summary, consErr)
+		}
 
-	if runErr != nil {
-		rec.Result = state.StageResultFailed
-		rec.Summary = runErr.Error()
-		rec.ReasonCode = state.ReasonStageExecutionFailed
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageReview, runErr.Error())
-		return "", newBlockedErr(CodeStageBlocked, "code review execution failed", runErr)
-	}
+		if runErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				rec.Result = state.StageResultBlocked
+				rec.Summary = "code review stage cancelled by user"
+				rec.ReasonCode = state.ReasonTaskCancelled
+				st.StageHistory = append(st.StageHistory, rec)
+				st.TaskStatus = state.TaskWaitingUser
+				_ = e.commitState(taskDir, st, "task_cancelled", rec.ReasonCode, state.StageReview, rec.Summary)
+				return "", newBlockedErr(CodeStageBlocked, rec.Summary, ctx.Err())
+			}
+			rec.Result = state.StageResultFailed
+			rec.Summary = runErr.Error()
+			rec.ReasonCode = state.ReasonStageExecutionFailed
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageReview, runErr.Error())
+			return "", newBlockedErr(CodeStageBlocked, "code review execution failed", runErr)
+		}
 
-	if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
-		rec.Result = state.StageResultBlocked
-		rec.Summary = idErr.Error()
-		rec.ReasonCode = state.ReasonModelIdentityViolation
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageReview, idErr.Error())
-		return "", identityBlockedErr(idErr)
-	}
+		if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
+			rec.Result = state.StageResultBlocked
+			rec.Summary = idErr.Error()
+			rec.ReasonCode = state.ReasonModelIdentityViolation
+			st.StageHistory = append(st.StageHistory, rec)
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageReview, idErr.Error())
+			return "", identityBlockedErr(idErr)
+		}
 
-	cleanedJSON := validator.ExtractJSONText(res.OutputText)
-	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(reportAbsPath, []byte(cleanedJSON+"\n"), 0o644); err != nil {
-		return "", fmt.Errorf("write findings.json: %w", err)
-	}
+		cleanedJSON = validator.ExtractJSONText(res.OutputText)
+		if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(reportAbsPath, []byte(cleanedJSON+"\n"), 0o644); err != nil {
+			return "", fmt.Errorf("write findings.json: %w", err)
+		}
 
-	report, issues, valErr := validator.ValidateReviewReport(reportAbsPath, st.CheckpointSHA, validator.ModeCode, repoDir)
-	if valErr != nil || len(issues) > 0 {
-		msg := formatValidationErr("findings.json", valErr, issues)
-		rec.Result = state.StageResultFailed
-		rec.ReportPath = reportRelPath
-		rec.Summary = msg
-		rec.ReasonCode = state.ReasonReviewValidationFailed
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageReview, msg)
-		return "", newBlockedErr(CodeValidationFailed, msg, valErr)
-	}
-	if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
-		rec.Result = state.StageResultFailed
-		rec.ReportPath = reportRelPath
-		rec.Summary = err.Error()
-		rec.ReasonCode = state.ReasonReviewerModelMismatch
-		st.StageHistory = append(st.StageHistory, rec)
-		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageReview, err.Error())
-		return "", newBlockedErr(CodeValidationFailed, err.Error(), err)
+		var issues []string
+		var valErr error
+		report, issues, valErr = validator.ValidateReviewReport(reportAbsPath, st.CheckpointSHA, validator.ModeCode, repoDir)
+		if valErr != nil || len(issues) > 0 {
+			msg := formatValidationErr("findings.json", valErr, issues)
+			rec.Result = state.StageResultFailed
+			rec.ReportPath = reportRelPath
+			rec.Summary = msg
+			rec.ReasonCode = state.ReasonReviewValidationFailed
+			st.StageHistory = append(st.StageHistory, rec)
+			if valRetry < maxReviewValidationRetries && checkTaskBudget(cfg, st) == "" && ctx.Err() == nil {
+				validationFeedback = msg
+				continue
+			}
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageReview, msg)
+			return "", newBlockedErr(CodeValidationFailed, msg, valErr)
+		}
+		if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
+			rec.Result = state.StageResultFailed
+			rec.ReportPath = reportRelPath
+			rec.Summary = err.Error()
+			rec.ReasonCode = state.ReasonReviewerModelMismatch
+			st.StageHistory = append(st.StageHistory, rec)
+			if valRetry < maxReviewValidationRetries && checkTaskBudget(cfg, st) == "" && ctx.Err() == nil {
+				validationFeedback = err.Error()
+				continue
+			}
+			st.TaskStatus = state.TaskWaitingUser
+			_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageReview, err.Error())
+			return "", newBlockedErr(CodeValidationFailed, err.Error(), err)
+		}
+		break
 	}
 
 	// Copy to v<N>/findings.json for human readability while binding state to unique attempt path.
@@ -1015,6 +1119,8 @@ func (e *Engine) runTestStage(
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageTest,
 		consumeAgentBudget: false,
+		emitStageStarted:   true,
+		startSummary:       fmt.Sprintf("starting verification command (v%d)", st.Version),
 	})
 	if err != nil {
 		return "", err
@@ -1037,6 +1143,26 @@ func (e *Engine) runTestStage(
 	}, e.makeOnStart(taskDir, st))
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
 		return "", finishErr
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		rec := state.StageRecord{
+			TransitionSeq: st.TransitionSeq + 1,
+			AttemptID:     attemptID,
+			Version:       st.Version,
+			Stage:         state.StageTest,
+			Result:        state.StageResultBlocked,
+			StartedAt:     startedAt.Format(time.RFC3339),
+			FinishedAt:    e.opts.Now().Format(time.RFC3339),
+			DurationMS:    procRes.DurationMS,
+			ReasonCode:    state.ReasonTaskCancelled,
+			Summary:       "verification stage cancelled by user",
+			TokensUsed:    nil,
+			CostUSD:       nil,
+		}
+		st.StageHistory = append(st.StageHistory, rec)
+		st.TaskStatus = state.TaskWaitingUser
+		_ = e.commitState(taskDir, st, "task_cancelled", rec.ReasonCode, state.StageTest, rec.Summary)
+		return "", newBlockedErr(CodeStageBlocked, rec.Summary, ctx.Err())
 	}
 
 	stdoutBytes, _ := os.ReadFile(stdoutPath)

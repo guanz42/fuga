@@ -109,7 +109,7 @@ func (c *CodexAdapter) Probe(ctx context.Context, req ProbeRequest) (ModelIdenti
 	}
 
 	outPath := filepath.Join(attemptDir, "probe-output.txt")
-	args := buildCodexExecArgs("read-only", modelReq, outPath, AttemptBudget{})
+	args := buildCodexExecArgs("read-only", modelReq, outPath, "", AttemptBudget{})
 	stdoutPath := filepath.Join(attemptDir, "stdout.log")
 	stderrPath := filepath.Join(attemptDir, "stderr.log")
 
@@ -180,8 +180,16 @@ func (c *CodexAdapter) Run(ctx context.Context, req RunRequest) (RunResult, erro
 		return RunResult{}, fmt.Errorf("codex run: create output dir: %w", err)
 	}
 
+	var schemaPath string
+	if schema := strings.TrimSpace(req.OutputSchemaJSON); schema != "" {
+		schemaPath = filepath.Join(req.AttemptDir, "output-schema.json")
+		if err := os.WriteFile(schemaPath, []byte(schema+"\n"), 0o644); err != nil {
+			return RunResult{}, fmt.Errorf("codex run: write output schema: %w", err)
+		}
+	}
+
 	budget := resolveAttemptBudget(c.defaultBudget, req.Budget)
-	args := buildCodexExecArgs(c.sandbox, modelReq, outPath, budget)
+	args := buildCodexExecArgs(c.sandbox, modelReq, outPath, schemaPath, budget)
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
@@ -241,13 +249,16 @@ func (c *CodexAdapter) Run(ctx context.Context, req RunRequest) (RunResult, erro
 	return result, nil
 }
 
-func buildCodexExecArgs(sandbox, model, outPath string, budget AttemptBudget) []string {
+func buildCodexExecArgs(sandbox, model, outPath, schemaPath string, budget AttemptBudget) []string {
 	args := []string{"exec", "-s", sandbox, "--ephemeral"}
 	if model != "" {
 		args = append(args, "-m", model)
 	}
 	if effort := strings.ToLower(strings.TrimSpace(budget.Effort)); effort != "" {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
+	}
+	if strings.TrimSpace(schemaPath) != "" {
+		args = append(args, "--output-schema", strings.TrimSpace(schemaPath))
 	}
 	args = append(args, "-o", outPath, "-")
 	return args

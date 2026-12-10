@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"fuga/internal/config"
+	"fuga/internal/gitops"
 	"fuga/internal/report"
 	"fuga/internal/state"
 	"fuga/internal/validator"
@@ -25,6 +26,7 @@ var safeTaskIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // are zero.
 type TaskSummary struct {
 	TaskID         string `json:"task_id"`
+	Title          string `json:"title,omitempty"`
 	Corrupt        bool   `json:"corrupt,omitempty"`
 	Error          string `json:"error,omitempty"`
 	TaskStatus     string `json:"task_status,omitempty"`
@@ -124,6 +126,7 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 
 		out = append(out, TaskSummary{
 			TaskID:         st.TaskID,
+			Title:          st.Title,
 			TaskStatus:     st.TaskStatus,
 			QualityStatus:  st.QualityStatus,
 			CurrentStage:   st.CurrentStage,
@@ -282,4 +285,127 @@ func isNotFound(err error) bool { return errors.Is(err, errNotFound) }
 // trimTaskID normalizes a path suffix into a task id candidate.
 func trimTaskID(raw string) string {
 	return strings.TrimSpace(strings.TrimSuffix(raw, "/"))
+}
+
+const maxPreviewRunes = 2800
+
+// BuildTaskPreview returns a read-only truncated text preview of task artifacts ("diff", "design",
+// "delivery", or "logs") for mobile inspection without exposing arbitrary host paths.
+func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
+	taskDir, err := resolveTaskDir(runsRoot, taskID)
+	if err != nil {
+		return "", err
+	}
+	st, err := state.Load(taskDir)
+	if err != nil {
+		return "", fmt.Errorf("load state: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "diff":
+		if st.CheckpointSHA == "" {
+			return "当前任务尚无代码检查点，暂无 diff。", nil
+		}
+		repoDir := filepath.Join(taskDir, "repo")
+		summary, serr := gitops.ChangeSummary(repoDir, st.BaseSHA, st.CheckpointSHA)
+		diffText, derr := gitops.DiffRange(repoDir, st.BaseSHA, st.CheckpointSHA)
+		if serr != nil && derr != nil {
+			return "", fmt.Errorf("read diff: %w", derr)
+		}
+		var b strings.Builder
+		if strings.TrimSpace(summary) != "" {
+			b.WriteString("变更统计：\n")
+			b.WriteString(strings.TrimSpace(summary))
+			b.WriteString("\n\n")
+		}
+		if strings.TrimSpace(diffText) != "" {
+			b.WriteString("补丁摘录：\n")
+			b.WriteString(truncatePreviewHead(diffText, maxPreviewRunes))
+		}
+		if b.Len() == 0 {
+			return "基线与当前检查点之间无代码变更。", nil
+		}
+		return strings.TrimSpace(b.String()), nil
+
+	case "design":
+		if st.ActiveDesignPath == "" || !filepath.IsLocal(st.ActiveDesignPath) {
+			return "当前任务暂无设计稿（design.md）。", nil
+		}
+		text, err := readLocalRegularFile(taskDir, st.ActiveDesignPath)
+		if err != nil {
+			return "", err
+		}
+		return truncatePreviewHead(text, maxPreviewRunes), nil
+
+	case "delivery":
+		text, err := readLocalRegularFile(taskDir, "delivery.md")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "当前任务尚未生成交付报告（delivery.md）。", nil
+			}
+			return "", err
+		}
+		return truncatePreviewHead(text, maxPreviewRunes), nil
+
+	case "logs":
+		rel := ""
+		if st.Evidence.Test != nil && st.Evidence.Test.LogPath != "" {
+			rel = st.Evidence.Test.LogPath
+		}
+		if rel == "" {
+			for i := len(st.StageHistory) - 1; i >= 0; i-- {
+				if st.StageHistory[i].ReportPath != "" {
+					rel = st.StageHistory[i].ReportPath
+					break
+				}
+			}
+		}
+		if rel == "" || !filepath.IsLocal(rel) {
+			return "当前任务暂无可查看的验证或尝试日志。", nil
+		}
+		text, err := readLocalRegularFile(taskDir, rel)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("文件：%s\n\n%s", rel, truncatePreviewTail(text, maxPreviewRunes)), nil
+
+	default:
+		return "", fmt.Errorf("不支持的查看类型 %q（支持 diff / design / delivery / logs）", kind)
+	}
+}
+
+func readLocalRegularFile(taskDir, rel string) (string, error) {
+	if !filepath.IsLocal(rel) {
+		return "", errNotFound
+	}
+	abs := filepath.Join(taskDir, rel)
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", errNotFound
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func truncatePreviewHead(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "\n\n...（内容已截断，完整内容请查看控制台或本地产物）"
+}
+
+func truncatePreviewTail(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return "...（前文已截断）\n\n" + string(runes[len(runes)-maxRunes:])
 }

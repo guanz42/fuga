@@ -64,17 +64,18 @@ type ProbeRequest struct {
 
 // RunRequest configures a single stage provider invocation.
 type RunRequest struct {
-	Role           Role
-	WorkDir        string
-	AttemptDir     string
-	OutputPath     string
-	AttemptID      string
-	Prompt         string
-	RequestedModel string
-	Budget         AttemptBudget
-	IdleTimeout    time.Duration
-	OnStart        func(pid, pgid int) error
-	OnEvent        func(ev StreamEvent)
+	Role             Role
+	WorkDir          string
+	AttemptDir       string
+	OutputPath       string
+	AttemptID        string
+	Prompt           string
+	OutputSchemaJSON string // optional strict JSON Schema enforced by CLI adapters that support it (codex/claude)
+	RequestedModel   string
+	Budget           AttemptBudget
+	IdleTimeout      time.Duration
+	OnStart          func(pid, pgid int) error
+	OnEvent          func(ev StreamEvent)
 }
 
 // RunResult returns normalized provider output, runtime model identity, and nullable usage.

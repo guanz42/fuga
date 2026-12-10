@@ -575,3 +575,78 @@ func TestCardActionIgnoreFormLifecycle(t *testing.T) {
 		t.Errorf("card after clearing all blocking findings must retain Resume button with transition_seq=7")
 	}
 }
+
+func TestCardActionCommitLocalAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	w := serve.NewWatcher(filepath.Join(dir, "runs"), filepath.Join(dir, "serve-state.json"), time.Hour, nil, nil)
+	svc := &fakeCommandService{
+		aliases: []string{"fuga"},
+		detail: serve.TaskDetail{
+			TaskID:    "t-done",
+			ActiveJob: true,
+			State: state.TaskState{
+				TaskID:             "t-done",
+				Title:              "完成任务",
+				TransitionSeq:      8,
+				TaskStatus:         state.TaskCompleted,
+				QualityStatus:      state.QualityPassed,
+				CurrentStage:       state.StageTest,
+				CandidateAvailable: true,
+				CheckpointSHA:      "cp1",
+			},
+		},
+	}
+	h := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, CardActionOptions{
+		TaskChats: w,
+	})
+
+	// Create task with new optional fields registers originating chat & message ID.
+	createRes := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-create-new",
+		OpenMessageID:  "om_create_1",
+		OpenChatID:     "oc_mobile",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "create_task"},
+		FormValue: map[string]string{
+			"repo_alias": "fuga",
+			"mode":       "feature_design_pause",
+			"title":      "新需求标题",
+			"goal":       "详细需求",
+			"base_ref":   "fuga/prev",
+			"test_cmd":   "go test ./...",
+		},
+	})
+	if createRes.Toast == nil || createRes.Toast.Type != "success" {
+		t.Fatalf("create failed: %+v", createRes.Toast)
+	}
+	if svc.lastCreate.Title != "新需求标题" || !svc.lastCreate.PauseAfterDesign || svc.lastCreate.BaseRef != "fuga/prev" || svc.lastCreate.TestCmd != "go test ./..." {
+		t.Fatalf("create request missing new fields: %+v", svc.lastCreate)
+	}
+
+	// Commit locally (merge mode).
+	commitRes := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-commit-1",
+		OpenMessageID:  "om_done_1",
+		OpenChatID:     "oc_mobile",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "commit_local", "task_id": "t-done", "transition_seq": "8", "mode": "merge"},
+	})
+	if commitRes.Toast == nil || commitRes.Toast.Type != "success" || !strings.Contains(commitRes.Toast.Content, "未 push") {
+		t.Fatalf("commit_local toast unexpected: %+v", commitRes.Toast)
+	}
+	if svc.commitCalls != 1 || svc.lastCommit.opts.NewBranch {
+		t.Fatalf("unexpected commit call: %d %+v", svc.commitCalls, svc.lastCommit)
+	}
+
+	// Cancel running task.
+	cancelRes := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-cancel-1",
+		OpenMessageID:  "om_run_1",
+		OpenChatID:     "oc_mobile",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "cancel", "task_id": "t-done", "transition_seq": "8"},
+	})
+	if cancelRes.Toast == nil || cancelRes.Toast.Type != "warning" || svc.cancelCalls != 1 {
+		t.Fatalf("cancel action unexpected: toast=%+v calls=%d", cancelRes.Toast, svc.cancelCalls)
+	}
+}

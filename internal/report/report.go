@@ -82,8 +82,13 @@ func writeStatus(out *strings.Builder, taskDir string, st state.TaskState, raw b
 		}
 		return presentation.WithRaw(label(value), value)
 	}
-	fmt.Fprintf(out, "task_id = %s\ntask_status = %s\nquality_status = %s\ncurrent_stage = %s\nprocess_state = %s\n",
-		st.TaskID,
+	fmt.Fprintf(out, "task_id = %s\n", st.TaskID)
+	if !raw {
+		if title := strings.TrimSpace(st.Title); title != "" {
+			fmt.Fprintf(out, "title = %s\n", title)
+		}
+	}
+	fmt.Fprintf(out, "task_status = %s\nquality_status = %s\ncurrent_stage = %s\nprocess_state = %s\n",
 		enum(st.TaskStatus, presentation.TaskStatusLabel),
 		enum(st.QualityStatus, presentation.QualityStatusLabel),
 		enum(st.CurrentStage, presentation.StageLabel),
@@ -197,8 +202,7 @@ func pendingEvent(taskDir string, st state.TaskState) (state.Event, bool) {
 		case "stage_blocked", "revision_exhausted", "stage_needs_fix":
 			if st.QualityEvidence().OpenBlocking == 0 && (ev.ReasonCode == state.ReasonReviewNeedsFix ||
 				ev.ReasonCode == state.ReasonReviewRevisionLimitReached ||
-				ev.ReasonCode == state.ReasonRevisionExhausted ||
-				(ev.ReasonCode == "" && ev.Event == "revision_exhausted")) {
+				ev.ReasonCode == state.ReasonRevisionExhausted) {
 				continue
 			}
 		}
@@ -231,6 +235,9 @@ func WriteDelivery(taskDir string, st state.TaskState, changes string) error {
 		}
 	} else {
 		out.WriteString("- 缺少当前快照的补丁证据。\n")
+	}
+	if del := st.Evidence.Delivery; del != nil && del.CommitSHA != "" {
+		fmt.Fprintf(&out, "- 本地交付分支：%s（提交 %s，模式 %s，未 push）\n", del.Branch, del.CommitSHA, del.Mode)
 	}
 	if changes == "" {
 		out.WriteString("\n没有文件变更。\n")

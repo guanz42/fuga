@@ -103,13 +103,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				errors.New("已启用 remote.feishu.enabled，但缺少 app_id 或 app_secret。请检查 ~/.fuga/config.json 或 FUGA_FEISHU_*，也可使用 --no-feishu"),
 				exitUsageOrBl)
 		}
-		if notifyChat := strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID); notifyChat != "" {
-			cn, cerr := feishu.NewCardNotifier(appID, appSecret, notifyChat)
-			if cerr != nil {
-				return cliError(stderr, "serve", cerr, exitUsageOrBl)
-			}
-			notifier = cn
+		notifyChat := strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID)
+		cn, cerr := feishu.NewCardNotifier(appID, appSecret, notifyChat)
+		if cerr != nil {
+			return cliError(stderr, "serve", cerr, exitUsageOrBl)
 		}
+		notifier = cn
 		lc, lerr := feishu.NewLongConn(appID, appSecret)
 		if lerr != nil {
 			return cliError(stderr, "serve", lerr, exitUsageOrBl)
@@ -156,6 +155,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			feishu.CardActionOptions{
 				ConsoleBaseURL: cfg.Remote.Feishu.ConsoleBaseURL,
 				Tracker:        actions.Jobs(),
+				TaskChats:      srv.Watcher(),
+				HasNotifyChat:  strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID) != "",
 				PatchCard:      feishu.NewSDKPatchCardFunc(sdkClient),
 				SendText:       feishu.NewSDKSendTextFunc(sdkClient),
 			},

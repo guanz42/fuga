@@ -31,6 +31,8 @@ var actionErrors = map[string]string{
 	engine.CodeValidationFailed:  "阶段产物或评审报告校验失败。请查看本次尝试的证据。",
 	engine.CodeTestsFailed:       "工程验证未通过。请查看任务时间线和验证日志。",
 	engine.CodePatchVerifyFailed: "无法重建并校验补丁。请查看检查点和补丁证据。",
+	engine.CodeCommitFailed:      "本地提交失败。请确认原仓库无未提交改动、未处于游离 HEAD，或改用新建本地分支。",
+	"NOT_MANAGED":                "当前任务未由本服务托管运行，无法远程中止。",
 	"NOT_FOUND":                  "找不到任务。",
 	"SHUTTING_DOWN":              "服务正在关闭。请稍后重试。",
 	"INTERNAL_ERROR":             "操作失败。请查看服务日志。",

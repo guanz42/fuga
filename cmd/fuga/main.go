@@ -41,7 +41,7 @@ func usage(w io.Writer) {
 
 命令
   init <repo> --base <sha> --template <bug|feature> (--goal <text> | --goal-file <path>)
-      [--decision-file <path>] [--env KEY=VAL ...] [--design] [--pause-after-design]
+      [--title <text>] [--decision-file <path>] [--env KEY=VAL ...] [--design] [--pause-after-design]
       [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
   run <task-id>
   resume <task-id> [--from <stage>] [--rebind-models]
@@ -50,6 +50,7 @@ func usage(w io.Writer) {
   list [--raw] [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
   prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]
   export <task-id> [--force]
+  commit <task-id> [--message <text>] [--branch <name>] [--new-branch]
   serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]
   version
 
@@ -73,7 +74,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	case "-v", "--version", "version":
 		fmt.Fprintf(stdout, "fuga %s\n", version)
 		return exitOK
-	case "init", "run", "resume", "ignore", "status", "export":
+	case "init", "run", "resume", "ignore", "status", "export", "commit":
 		return runCommand(args, stdout, stderr)
 	case "list", "prune":
 		return runTaskMaintenance(args, stdout, stderr)
@@ -95,11 +96,13 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	var initReq engine.InitRequest
 	var goalFile, decisionFile string
 	var from, reason, reportID string
-	var force, raw, rebindModels bool
+	var commitBranch, commitMessage string
+	var force, raw, rebindModels, newBranch bool
 	switch command {
 	case "init":
 		flags.StringVar(&initReq.BaseSHA, "base", "", "基线 Git 提交或引用")
 		flags.StringVar(&initReq.Template, "template", "", "流程模板（bug 或 feature）")
+		flags.StringVar(&initReq.Title, "title", "", "任务标题（可选，留空自动取任务目标首行）")
 		flags.StringVar(&initReq.Goal, "goal", "", "任务目标")
 		flags.StringVar(&goalFile, "goal-file", "", "从文件读取任务目标")
 		flags.StringVar(&decisionFile, "decision-file", "", "将文件复制为 decision.md")
@@ -135,6 +138,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		flags.BoolVar(&raw, "raw", false, "保留原有的脚本输出格式")
 	case "export":
 		flags.BoolVar(&force, "force", false, "强制重建和校验补丁，并导出交付报告")
+	case "commit":
+		flags.StringVar(&commitMessage, "message", "", "本地提交说明（可选，默认使用任务标题）")
+		flags.StringVar(&commitBranch, "branch", "", "在原仓库创建指定名称的独立本地分支（不修改原仓工作区，不 push）")
+		flags.BoolVar(&newBranch, "new-branch", false, "在原仓库创建 fuga/<task-id> 独立本地分支（不修改原仓工作区，不 push）")
 	}
 
 	if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
@@ -256,6 +263,18 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		if err == nil {
 			fmt.Fprintf(stdout, "candidate.patch = %s\ndelivery.md = %s\ntask_status = %s\nquality_status = %s\n",
 				result.PatchPath, result.DeliveryPath, st.TaskStatus, st.QualityStatus)
+		}
+	case "commit":
+		var result engine.CommitResult
+		result, err = e.CommitLocal(operand, engine.CommitOptions{
+			Branch:    commitBranch,
+			Message:   commitMessage,
+			NewBranch: newBranch,
+		})
+		st = result.State
+		if err == nil {
+			fmt.Fprintf(stdout, "mode = %s\nbranch = %s\ncommit_sha = %s\ncommit_message = %s\nalready_committed = %t\n",
+				result.Mode, result.Branch, result.CommitSHA, result.CommitMessage, result.AlreadyCommitted)
 		}
 	}
 
