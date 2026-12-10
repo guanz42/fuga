@@ -47,7 +47,7 @@ func NewCardNotifier(appID, appSecret, notifyChatID string) (*CardNotifier, erro
 		receiveType = receiveIDTypeChatID
 	}
 	return &CardNotifier{
-		client:      lark.NewClient(appID, appSecret, lark.WithReqTimeout(sdkReqTimeout)),
+		client:      newLarkClient(appID, appSecret),
 		receiveID:   notifyChatID,
 		receiveType: receiveType,
 	}, nil

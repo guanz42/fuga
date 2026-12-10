@@ -75,5 +75,5 @@ func (c *LongConn) Start(ctx context.Context) error {
 // NewSDKClient returns a plain lark.Client for REST calls (e.g. command replies) sharing the same
 // credentials, with a bounded request timeout. Exposed for the T4.8 command layer.
 func (c *LongConn) NewSDKClient() *lark.Client {
-	return lark.NewClient(c.appID, c.appSecret, lark.WithReqTimeout(sdkReqTimeout))
+	return newLarkClient(c.appID, c.appSecret)
 }
