@@ -1,9 +1,13 @@
 package serve
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -297,6 +301,10 @@ func (s *Server) handleAPITaskSubtree(w http.ResponseWriter, r *http.Request) {
 	case "resume":
 		s.handleResume(w, r, taskID)
 	default:
+		if strings.HasPrefix(parts[1], "attempts/") {
+			s.handleAttemptSubtree(w, r, taskID, strings.TrimPrefix(parts[1], "attempts/"))
+			return
+		}
 		http.NotFound(w, r)
 	}
 }
@@ -583,6 +591,178 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) handleAttemptSubtree(w http.ResponseWriter, r *http.Request, taskID, rest string) {
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[1] != "stream" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	attemptID := strings.TrimSpace(parts[0])
+	if !safeTaskIDRe.MatchString(taskID) || !safeTaskIDRe.MatchString(attemptID) {
+		writeJSONError(w, http.StatusNotFound, "attempt not found")
+		return
+	}
+	taskDir, err := resolveTaskDir(s.RunsRoot, taskID)
+	if err != nil {
+		if isNotFound(err) {
+			writeJSONError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	streamPath, err := resolveAttemptStreamPath(taskDir, attemptID)
+	if err != nil {
+		if isNotFound(err) {
+			writeJSONError(w, http.StatusNotFound, "attempt stream not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if wantsSSE(r) {
+		s.streamAttemptSSE(w, r, streamPath)
+		return
+	}
+	raw, err := os.ReadFile(streamPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusOK, []json.RawMessage{})
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	items := parseStreamLines(raw)
+	writeJSON(w, http.StatusOK, items)
+}
+
+func resolveAttemptStreamPath(taskDir, attemptID string) (string, error) {
+	entries, err := os.ReadDir(taskDir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || len(name) < 2 || name[0] != 'v' {
+			continue
+		}
+		if _, err := strconv.Atoi(name[1:]); err != nil {
+			continue
+		}
+		vDir := filepath.Join(taskDir, name)
+		if info, err := os.Lstat(vDir); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		attemptDir := filepath.Join(vDir, "attempts", attemptID)
+		info, err := os.Lstat(attemptDir)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		streamPath := filepath.Join(attemptDir, "stream.jsonl")
+		if fi, err := os.Lstat(streamPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", os.ErrNotExist
+		}
+		return streamPath, nil
+	}
+	return "", os.ErrNotExist
+}
+
+func parseStreamLines(raw []byte) []json.RawMessage {
+	lines := bytes.Split(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")), []byte("\n"))
+	out := make([]json.RawMessage, 0, len(lines))
+	for _, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			continue
+		}
+		cp := make([]byte, len(trimmed))
+		copy(cp, trimmed)
+		out = append(out, json.RawMessage(cp))
+	}
+	return out
+}
+
+func (s *Server) streamAttemptSSE(w http.ResponseWriter, r *http.Request, streamPath string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	var offset int64
+	var seq int64
+	var pending []byte
+
+	drain := func() {
+		f, err := os.Open(streamPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		if _, err := f.Seek(offset, 0); err != nil {
+			return
+		}
+		buf := make([]byte, 32*1024)
+		for {
+			n, rerr := f.Read(buf)
+			if n > 0 {
+				offset += int64(n)
+				pending = append(pending, buf[:n]...)
+				for {
+					idx := bytes.IndexByte(pending, '\n')
+					if idx < 0 {
+						break
+					}
+					line := bytes.TrimSpace(pending[:idx])
+					pending = pending[idx+1:]
+					if len(line) == 0 || !json.Valid(line) {
+						continue
+					}
+					seq++
+					_, _ = w.Write([]byte("id: " + strconv.FormatInt(seq, 10) + "\n"))
+					_, _ = w.Write([]byte("event: stream\n"))
+					_, _ = w.Write([]byte("data: " + string(line) + "\n\n"))
+					flusher.Flush()
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+	}
+
+	drain()
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+	ping := time.NewTicker(30 * time.Second)
+	defer ping.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-poll.C:
+			drain()
+		case <-ping.C:
+			_, _ = w.Write([]byte(": ping\n\n"))
+			flusher.Flush()
+		}
+	}
 }
 
 func writeJSONErrorCode(w http.ResponseWriter, status int, code, msg string) {

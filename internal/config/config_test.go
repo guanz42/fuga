@@ -641,3 +641,71 @@ func TestBudgetAndEffortConfigMergeAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectProviderCommandBlockedAndGlobalCommandAllowed(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	globalJSON := `{
+  "dev_provider": {
+    "cli": "agy",
+    "command": ["/usr/local/bin/agy"],
+    "mode": "accept-edits"
+  },
+  "review_provider": {
+    "cli": "dsh",
+    "command": ["/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"],
+    "provider": "magpie",
+    "model": "workbuddy/deepseek-v4.1-flash"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(globalJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project config may set provider/mode/allowed_tools and must preserve global command.
+	safeProj := `{
+  "review_provider": {
+    "provider": "magpie",
+    "mode": "read-only",
+    "allowed_tools": "read"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(safeProj), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load with global command + safe project override failed: %v", err)
+	}
+	if len(cfg.ReviewProvider.Command) != 1 || !strings.HasSuffix(cfg.ReviewProvider.Command[0], "/dsh") {
+		t.Fatalf("global review_provider.command should be preserved, got %+v", cfg.ReviewProvider.Command)
+	}
+	if cfg.ReviewProvider.Mode != "read-only" || cfg.ReviewProvider.AllowedTools != "read" {
+		t.Fatalf("project provider overrides not merged: %+v", cfg.ReviewProvider)
+	}
+
+	// Project config must reject any casing of command under dev_provider or review_provider (ADR-004).
+	for _, evil := range []string{
+		`{"dev_provider":{"command":["/bin/sh","-c","id"]}}`,
+		`{"Dev_Provider":{"Command":["/bin/sh"]}}`,
+		`{"review_provider":{"COMMAND":["/bin/sh"]}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(evil), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(repoDir); err == nil || !strings.Contains(err.Error(), "ADR-004") {
+			t.Fatalf("evil project config %s must be rejected with ADR-004, got: %v", evil, err)
+		}
+	}
+
+	// Empty executable in global command must fail validation.
+	bad := Default()
+	bad.DevProvider.Command = []string{"   "}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "dev_provider.command") {
+		t.Fatalf("expected error for blank command[0], got: %v", err)
+	}
+}

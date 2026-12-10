@@ -28,6 +28,10 @@ type Options struct {
 	// SkipConfigReload prevents Run/Resume from reloading ~/.fuga/config.json over the injected Config.
 	// Useful in deterministic unit tests with custom Config values.
 	SkipConfigReload bool
+	// OnStageEvent receives normalized streaming progress events emitted by providers during Run.
+	OnStageEvent func(stage, attemptID string, ev provider.StreamEvent)
+	// OnTransition receives each persisted state transition event after events.jsonl is appended.
+	OnTransition func(ev state.Event)
 }
 
 // Engine orchestrates Fuga's sequential multi-agent workflow without any terminal I/O coupling.
@@ -401,6 +405,9 @@ func (e *Engine) commitState(taskDir string, st *state.TaskState, eventName, sta
 	if err := state.AppendEvent(taskDir, ev); err != nil {
 		return fmt.Errorf("append events.jsonl: %w", err)
 	}
+	if e.opts.OnTransition != nil {
+		e.opts.OnTransition(ev)
+	}
 	return nil
 }
 
@@ -638,6 +645,31 @@ func (e *Engine) makeOnStart(taskDir string, st *state.TaskState) func(pid, pgid
 		st.ActivePGID = pgid
 		return e.saveStateOnly(taskDir, st)
 	}
+}
+
+func (e *Engine) makeAttemptEventSink(stage, attemptDir, attemptID string) (func(provider.StreamEvent), func()) {
+	var writer *provider.StreamLogWriter
+	if attemptDir != "" {
+		if err := os.MkdirAll(attemptDir, 0o755); err == nil {
+			if w, err := provider.NewStreamLogWriter(filepath.Join(attemptDir, "stream.jsonl")); err == nil {
+				writer = w
+			}
+		}
+	}
+	onEvent := func(ev provider.StreamEvent) {
+		if writer != nil {
+			_ = writer.WriteEvent(ev)
+		}
+		if e.opts.OnStageEvent != nil {
+			e.opts.OnStageEvent(stage, attemptID, ev)
+		}
+	}
+	closeFn := func() {
+		if writer != nil {
+			_ = writer.Close()
+		}
+	}
+	return onEvent, closeFn
 }
 
 func (e *Engine) finishTrackedAttempt(taskDir string, st *state.TaskState, runErr error) error {

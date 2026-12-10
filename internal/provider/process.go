@@ -67,11 +67,13 @@ type ProcessSpec struct {
 	Dir         string
 	Env         []string
 	StdinBytes  []byte
-	StdinPath   string
-	StdoutPath  string
-	StderrPath  string
-	GracePeriod time.Duration
-	VerifyWait  time.Duration
+	StdinPath    string
+	StdoutPath   string
+	StderrPath   string
+	OnStdoutLine func(line []byte)
+	OnStderrLine func(line []byte)
+	GracePeriod  time.Duration
+	VerifyWait   time.Duration
 }
 
 // ProcessResult reports subprocess execution timing, exit status, and verified group cleanup state.
@@ -261,6 +263,20 @@ func RunProcessGroup(ctx context.Context, spec ProcessSpec, onStart func(pid, pg
 		return ProcessResult{}, &StartError{Err: err}
 	}
 
+	stdoutTailer := startFileLineTailer(spec.StdoutPath, spec.OnStdoutLine)
+	stderrTailer := startFileLineTailer(spec.StderrPath, spec.OnStderrLine)
+	stopTailers := func() {
+		if stdoutTailer != nil {
+			stdoutTailer.Stop()
+			stdoutTailer = nil
+		}
+		if stderrTailer != nil {
+			stderrTailer.Stop()
+			stderrTailer = nil
+		}
+	}
+	defer stopTailers()
+
 	pid := cmd.Process.Pid
 	pgid := pid
 	res := ProcessResult{
@@ -319,6 +335,9 @@ func RunProcessGroup(ctx context.Context, spec ProcessSpec, onStart func(pid, pg
 
 	res.DurationMS = time.Since(startedAt).Milliseconds()
 	res.ExitCode = exitCodeFromErr(waitErr)
+
+	// Drain any remaining streamed output lines now that the direct child has exited.
+	stopTailers()
 
 	// Always verify the entire process group exited — catches background grandchildren that outlived
 	// the direct child even when the direct child returned exit code 0.

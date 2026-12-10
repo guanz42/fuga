@@ -5,14 +5,14 @@ paths:
 verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
 tags:
   - provider-governance
-summary: "Codex/Claude 适配、模型身份准入与复核、进程组生命周期与 Agent 调用预算"
+summary: "多 Agent（Codex/Claude/Agy/Pi/DSH）流式适配、模型身份准入与复核、进程组生命周期与调用预算"
 ---
 
 # 能力规则 — provider-governance
 
 ## 适用范围与状态流转
 
-覆盖 `Provider` 接口、Codex/Claude 适配、角色准入、模型身份冻结与复核、进程组启动/终止，以及持久化调用预算。
+覆盖 `Provider` 接口、多 Agent 原生流式适配器（`codex`、`claude`、`agy`、`pi`、`dsh`）、角色准入、模型身份冻结与复核、进程组启动/终止，以及持久化调用预算。
 
 引擎只依赖角色能力与标准化结果，不依赖具体 CLI。后端在编译期注册，适配器负责命令、权限映射、产物提取与身份归一化；引擎负责选择角色、预占额度、复核身份与准入。
 
@@ -33,11 +33,11 @@ summary: "Codex/Claude 适配、模型身份准入与复核、进程组生命周
 
 - **进程组生命周期：** 启动前原子记录 `attempt_id`、系统启动标识与 `LAUNCHING`；使用 `SysProcAttr{Setpgid: true}` 启动，成功登记 `pid/pgid` 为 `RUNNING`。终止时向整组发送 `TERM`，宽限期后仍存活则 `KILL` 并限时复核；仅 `ESRCH` 表示组不存在，权限错误等归入 `UNKNOWN`。
 - **启动登记失败：** `Start` 成功后若持久化登记失败，立即终止新组、回收子进程并复核退出；无法持久化结果时保留预登记，恢复按未知处理。
-- **调用预算与 Provider 无关护栏：** 每次探测、生成、评审与重试都占一次额度；在同一次启动预登记中持久增加计数。已预占额度在启动失败或中断后保留，不自动返还。引擎层支持可选 `max_task_tokens`、`max_task_cost_usd`（仅汇总已知非 `null` 用量，达上限在预占前拦截并置 `WAITING_USER`）与分阶段 `stage_timeouts`；单次调用通过统一 `RunRequest.Budget`（`MaxBudgetUSD`、`Effort`）与 `RoleCapabilities`（`SupportsMaxBudgetUSD`、`SupportsEffort`）做适配器按能力映射（Claude 映射 `--max-budget-usd`/`--effort`，Codex 映射 `-c model_reasoning_effort=...`，`Probe` 不附带额外预算或高推理强度）。
-- **用量诚实：** 未知 Token 或费用记 `null`/`unknown`；不得从提示正文、模型自述或 hooks 同名字段推断可信身份。
-- **适配器输出：** Codex 产物读取 `-o` 文件，严禁从可能混入 hooks 日志的 stdout 解析 JSON；Claude 解析末行 JSON envelope（模型身份仅取 `modelUsage` 唯一归一化模型）。
-- **CLI 版本准入粒度：** 后端准入采用经验证的最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`）+ 必需权限参数组合 + 首次探测可信元数据可解析校验，实测版本号原样冻结写入 `state.json`；不锁死 patch 版本，若升级破坏元数据格式则按 `unknown` Fail-Closed 拦截（见 [Q-004](../questions/Q-004.md)）。
-- **评审模型字段对齐：** Prompt 向 Reviewer 明确注入冻结的归一化 `ActualModel`，报告校验保持精确字符串匹配，避免路由前缀或上下文后缀导致误拒。
+- **调用预算与 Provider 无关护栏：** 每次探测、生成、评审与重试都占一次额度；在同一次启动预登记中持久增加计数。已预占额度在启动失败或中断后保留，不自动返还。引擎层支持可选 `max_task_tokens`、`max_task_cost_usd`（仅汇总已知非 `null` 用量，达上限在预占前拦截并置 `WAITING_USER`）与分阶段 `stage_timeouts`；单次调用通过统一 `RunRequest.Budget`（`MaxBudgetUSD`、`Effort`）与 `RoleCapabilities`（`SupportsMaxBudgetUSD`、`SupportsEffort`）做适配器按能力映射（Claude 映射 `--max-budget-usd`/`--effort`，Codex 映射 `-c model_reasoning_effort=...`，Agy 映射 `--effort`，Pi 映射 `--thinking`，DSH 暂由引擎守卫兜底；`Probe` 不附带额外预算或高推理强度）。
+- **用量诚实与流式落盘：** 未知 Token 或费用记 `null`/`unknown`（如 Pi 仅当 `totalFromProvider=true` 才计入 `cost_usd`）；不得从提示正文、模型自述或 hooks 同名字段推断可信身份。执行过程采用 File-Backed 增量行尾随输出 `stream.jsonl`（保持不引入 OS 管道防孙进程挂死），并实时反馈到 CLI `stderr` 与 Web SSE。
+- **适配器输出与可信身份来源：** Codex 产物读取 `-o` 文件（身份取 `codex_header`）；Claude 使用 `--output-format stream-json --verbose` 并解析末条 `result` 信封（身份仅取 `modelUsage` 唯一归一化模型）；Agy 使用 `--output-format stream-json --log-file`（身份取 `agy-cli.log` 的 `agy_cli_log`）；Pi 使用 `-p --mode json --no-session`（身份取 `turn_end` 唯一归一化模型 `pi_json_stream`）；DSH 使用 `--profile headless --json --permission-mode <preset> --approval-policy never -`（身份取 `$DSH_HOME/storages/session_projcache/sessions/<id>.json` 的 `dsh_session_projcache`）。自定义 `command` 仅允许全局 `~/.fuga/config.json`，项目级 `.fuga.json` 严禁声明（见 [ADR-004](../decisions/004-provider-dependencies-and-adapters.md)）。
+- **CLI 版本准入粒度：** 后端准入采用经验证的最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`、`agy >= 1.5.0`、`pi >= 1.0.0`、`dsh >= 0.2.2`）+ 必需权限参数组合 + 首次探测可信元数据可解析校验，实测版本号原样冻结写入 `state.json`；不锁死 patch 版本，若升级破坏元数据格式则按 `unknown` Fail-Closed 拦截（见 [Q-004](../questions/Q-004.md)）。
+- **评审模型字段对齐：** `NormalizeModelID` 统一剥离路由前缀、`[1m]` 上下文后缀、`:high` / `(High)` 推理后缀并将空格归一为连字符；Prompt 向 Reviewer 明确注入冻结的归一化 `ActualModel`，报告校验保持精确字符串匹配。
 
 ## 跨能力约束
 

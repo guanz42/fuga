@@ -72,6 +72,7 @@ type RunRequest struct {
 	RequestedModel string
 	Budget         AttemptBudget
 	OnStart        func(pid, pgid int) error
+	OnEvent        func(ev StreamEvent)
 }
 
 // RunResult returns normalized provider output, runtime model identity, and nullable usage.
@@ -225,3 +226,18 @@ func checkMinVersion(cliName, rawVersion string, min semver) error {
 }
 
 const probePromptText = "Reply with OK only. Do not modify any files or run any commands."
+
+// resolveProviderCommand returns the executable and optional fixed prefix arguments, preferring
+// global cfg.Command over defaultBin.
+func resolveProviderCommand(defaultBin string, cmd []string) (string, []string) {
+	if len(cmd) > 0 && strings.TrimSpace(cmd[0]) != "" {
+		bin := strings.TrimSpace(cmd[0])
+		if len(cmd) > 1 {
+			prefix := make([]string, len(cmd)-1)
+			copy(prefix, cmd[1:])
+			return bin, prefix
+		}
+		return bin, nil
+	}
+	return defaultBin, nil
+}

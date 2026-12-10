@@ -317,3 +317,67 @@ func TestAPICreateTaskAuthCSRFAndResponse(t *testing.T) {
 		t.Fatalf("non-loopback Host on loopback POST /api/tasks = %d, want 403", rec.Code)
 	}
 }
+
+func TestServerAttemptStreamJSONAndSSE(t *testing.T) {
+	runsRoot := t.TempDir()
+	taskDir := filepath.Join(runsRoot, "task-stream-1")
+	attemptDir := filepath.Join(taskDir, "v1", "attempts", "review-001")
+	if err := os.MkdirAll(attemptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SaveAtomic(taskDir, state.TaskState{
+		TaskID:        "task-stream-1",
+		TaskStatus:    state.TaskRunning,
+		QualityStatus: state.QualityPending,
+		CurrentStage:  state.StageReview,
+		Version:       1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	streamPath := filepath.Join(attemptDir, "stream.jsonl")
+	if err := os.WriteFile(streamPath, []byte(
+		`{"ts":"2026-12-10T08:00:00Z","type":"turn_started","summary":"init"}`+"\n"+
+			`{"ts":"2026-12-10T08:00:01Z","type":"tool_start","tool_name":"Read","summary":"Read: a.go"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := New(Options{
+		RunsRoot:       runsRoot,
+		ServeStatePath: filepath.Join(t.TempDir(), "serve-state.json"),
+		PollInterval:   time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// JSON mode returns parsed stream events.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/task-stream-1/attempts/review-001/stream", nil)
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET attempt stream JSON = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil || len(items) != 2 {
+		t.Fatalf("expected 2 stream items, got err=%v items=%+v", err, items)
+	}
+
+	// Path traversal attempt_id must be rejected with 404.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/tasks/task-stream-1/attempts/..%2F..%2Fetc/stream", nil)
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("traversal attempt_id = %d, want 404", rec.Code)
+	}
+
+	// SSE mode replays existing lines cleanly until context cancellation.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/tasks/task-stream-1/attempts/review-001/stream?stream=1", nil).WithContext(ctx)
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "event: stream") || !strings.Contains(rec.Body.String(), "Read: a.go") {
+		t.Fatalf("unexpected SSE response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}

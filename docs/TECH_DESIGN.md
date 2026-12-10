@@ -140,10 +140,13 @@ internal/
 
 ### 3.1 角色、实测安全命令映射与模型身份准入（AC-02）
 
-| 角色 | 默认后端 | 实际执行命令 | 产物与用量提取 |
+| 后端 | 角色支持 | 实际执行命令 | 产物、流式与可信身份提取 |
 | :--- | :--- | :--- | :--- |
-| **Developer / Designer (Agent A)** | `codex` | `codex exec -s workspace-write --ephemeral [-m <model>] [-c model_reasoning_effort="<effort>"] -o <out_file> -`（Prompt 走 stdin，`Dir=repo/`） | 读 `<out_file>`；从运行头/输出提取 `model:` 与 `tokens used` |
-| **Code / Design Reviewer (Agent B)** | `claude`（默认）或 `codex`（备选） | **Claude**：`claude -p --no-session-persistence --disallowedTools "Edit,Write,Bash" --output-format json [--model <model>] [--max-budget-usd <usd>] [--effort <effort>]`（Prompt 走 stdin）<br>**Codex**：`codex exec -s read-only --ephemeral [-m <model>] [-c model_reasoning_effort="<effort>"] -o <out_file> -` | **Claude**：解析末行 JSON envelope 提取 `result`、`total_cost_usd`、`usage`、`session_id`；<br>**Codex**：从 `<out_file>` 提取 JSON 块 |
+| `codex`（默认 Dev） | Dev / Review | `codex exec -s <workspace-write\|read-only> --ephemeral [-m <model>] [-c model_reasoning_effort="<effort>"] -o <out_file> -`（Prompt 走 stdin，`Dir=repo/`） | 读 `<out_file>`；`stderr` 增量尾随流式进度；身份取 `codex_header`、`tokens used` |
+| `claude`（默认 Review） | 仅 Review | `claude -p --no-session-persistence --disallowedTools "Edit,Write,Bash" --output-format stream-json --verbose [--model <model>] [--max-budget-usd <usd>] [--effort <effort>]`（Prompt 走 stdin） | 实时流式落盘 `stream.jsonl`；末条 `result` 信封提取 `result`、`total_cost_usd`、`usage`、`session_id` 与唯一 `modelUsage`（`claude_json_modelUsage`） |
+| `agy` | Dev / Review | `agy --mode <accept-edits\|auto\|plan> [--sandbox] --output-format stream-json --log-file <attempt>/agy-cli.log [--model <model>] [--effort <effort>] -p=<prompt>` | 实时流式落盘 `stream.jsonl`；`result` 提取 `response` / `usage.total_tokens`；身份取 `agy-cli.log`（`agy_cli_log`） |
+| `pi` | Dev / Review | `pi -p --mode json --no-session [--provider <p>] [--model <m>] [--tools read,grep,find,ls] [--exclude-tools bash,powershell,edit,write] [--thinking <effort>]`（Prompt 走 stdin） | 实时流式落盘 `stream.jsonl`；`turn_end` 汇总 `totalTokens`（仅 `totalFromProvider=true` 计费用）；身份取唯一 `model`（`pi_json_stream`） |
+| `dsh`（DeepSeek Harness） | Dev / Review | `dsh --profile headless [--patch <attempt>/dsh-model.patch.yml] --json --permission-mode <workspace-write\|read-only> --approval-policy never -`（Prompt 走 stdin，`Dir=repo/`） | 实时流式落盘 `stream.jsonl`；`step_end` 汇总 `totalTokens`、`final` 提取正文；身份取 `$DSH_HOME/storages/session_projcache/sessions/<id>.json`（`dsh_session_projcache`） |
 
 **实测锁定的 CLI 工程铁律**：
 1. 严禁把任务目录放在 `/tmp` 或 `$TMPDIR`（Codex `workspace-write` 实测沙箱放行 `[workdir, /tmp, $TMPDIR]`，仅对外部真实目录硬拦截）。
@@ -151,7 +154,7 @@ internal/
 3. 若未来切换 Claude Code 担任可写 Dev，须先在临时仓单独补测目录写入拦截边界。
 
 **模型身份预检与复核协议**：
-1. 首次业务调用前分别只读 `Probe` 开发与评审后端（允许默认模型留空）。版本准入采用最低兼容基线（`codex >= 0.171.0`、`claude >= 2.1.332`）+ 必需权限参数组合 + 可信元数据实测可解析校验（不锁死 patch 版本，实测版本号冻结到 `state.json`）。
+1. 首次业务调用前分别只读 `Probe` 开发与评审后端（允许默认模型留空）。版本准入采用最低兼容基线（`codex >= 0.171.0`、`claude >= 2.1.332`、`agy >= 1.5.0`、`pi >= 1.0.0`、`dsh >= 0.2.2`）+ 必需权限参数组合 + 可信元数据实测可解析校验（不锁死 patch 版本，实测版本号冻结到 `state.json`）。项目级 `.fuga.json` 严禁配置 `dev_provider.command` / `review_provider.command`（仅全局 `~/.fuga/config.json` 允许覆盖可执行路径，见 ADR-004）。
 2. 每个适配器须标明经样本核验的可信身份来源（运行头或按模型列出的结构化用量元数据），忽略提示正文、模型自述和 hooks 同名字段；别名仅按已验证映射归一；无法排除同一模型或出现多个不可唯一归属模型即视为 `unknown`。
 3. 双方身份明确且不同后冻结到任务。每次调用复核实际身份与冻结值；未知、相同、漂移或缺少可信元数据则保留原始日志、暂停当前阶段，相关产物不入账为有效证据（可写调用已改动副本时隔离并恢复阶段前候选）。改变模型组合须新建任务。评审 Prompt 明确注入冻结后的归一化 `ActualModel`，评审报告中 `reviewer_model` 须与其精确一致。
 

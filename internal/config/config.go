@@ -17,12 +17,16 @@ import (
 
 // ProviderConfig configures an agent CLI backend for a role.
 type ProviderConfig struct {
-	CLI             string  `json:"cli"`
-	Model           string  `json:"model"`
-	Sandbox         string  `json:"sandbox,omitempty"`
-	DisallowedTools string  `json:"disallowed_tools,omitempty"`
-	MaxBudgetUSD    float64 `json:"max_budget_usd,omitempty"`
-	Effort          string  `json:"effort,omitempty"`
+	CLI             string   `json:"cli"`
+	Command         []string `json:"command,omitempty"` // global-only: custom executable path and fixed prefix args
+	Provider        string   `json:"provider,omitempty"`
+	Model           string   `json:"model"`
+	Sandbox         string   `json:"sandbox,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	AllowedTools    string   `json:"allowed_tools,omitempty"`
+	DisallowedTools string   `json:"disallowed_tools,omitempty"`
+	MaxBudgetUSD    float64  `json:"max_budget_usd,omitempty"`
+	Effort          string   `json:"effort,omitempty"`
 }
 
 // FeishuConfig configures the Feishu (Lark) self-built app adapter for outbound notifications
@@ -230,9 +234,14 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		if err := json.Unmarshal(data, &probe); err != nil {
 			return fmt.Errorf("parse config %s: %w", path, err)
 		}
-		for k := range probe {
+		for k, rawVal := range probe {
 			if strings.EqualFold(k, "remote") {
 				return fmt.Errorf("parse config %s: project-level .fuga.json must not declare a %q section (remote config is global-only; see Q-008)", path, k)
+			}
+			if strings.EqualFold(k, "dev_provider") || strings.EqualFold(k, "review_provider") {
+				if err := rejectProjectProviderCommand(path, k, rawVal); err != nil {
+					return err
+				}
 			}
 		}
 		// Defense in depth: decode the project file into a view that structurally omits Remote,
@@ -336,10 +345,14 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 
 // partialProviderView captures only the provider fields actually present in a project file, so
 // unset fields keep the merged (default/global) values instead of being zeroed.
+// Command is structurally omitted so a project-level .fuga.json can never override executables (ADR-004).
 type partialProviderView struct {
 	CLI             *string  `json:"cli"`
+	Provider        *string  `json:"provider"`
 	Model           *string  `json:"model"`
 	Sandbox         *string  `json:"sandbox"`
+	Mode            *string  `json:"mode"`
+	AllowedTools    *string  `json:"allowed_tools"`
 	DisallowedTools *string  `json:"disallowed_tools"`
 	MaxBudgetUSD    *float64 `json:"max_budget_usd"`
 	Effort          *string  `json:"effort"`
@@ -349,11 +362,20 @@ func (p partialProviderView) mergeInto(dst *ProviderConfig) {
 	if p.CLI != nil {
 		dst.CLI = *p.CLI
 	}
+	if p.Provider != nil {
+		dst.Provider = *p.Provider
+	}
 	if p.Model != nil {
 		dst.Model = *p.Model
 	}
 	if p.Sandbox != nil {
 		dst.Sandbox = *p.Sandbox
+	}
+	if p.Mode != nil {
+		dst.Mode = *p.Mode
+	}
+	if p.AllowedTools != nil {
+		dst.AllowedTools = *p.AllowedTools
 	}
 	if p.DisallowedTools != nil {
 		dst.DisallowedTools = *p.DisallowedTools
@@ -364,6 +386,19 @@ func (p partialProviderView) mergeInto(dst *ProviderConfig) {
 	if p.Effort != nil {
 		dst.Effort = *p.Effort
 	}
+}
+
+func rejectProjectProviderCommand(path, section string, raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil // let the strict decoder report malformed JSON
+	}
+	for k := range fields {
+		if strings.EqualFold(k, "command") {
+			return fmt.Errorf("parse config %s: project-level .fuga.json must not declare %s.%s (custom executable commands are global-only; see ADR-004)", path, section, k)
+		}
+	}
+	return nil
 }
 
 // applyRemoteEnvOverrides applies FUGA_FEISHU_APP_ID/APP_SECRET/NOTIFY_CHAT_ID environment variables
@@ -481,6 +516,9 @@ func validateStageEfforts(m map[string]string) error {
 }
 
 func validateProviderBudget(name string, p ProviderConfig) error {
+	if len(p.Command) > 0 && strings.TrimSpace(p.Command[0]) == "" {
+		return fmt.Errorf("invalid %s.command: executable path must not be empty", name)
+	}
 	if math.IsNaN(p.MaxBudgetUSD) || math.IsInf(p.MaxBudgetUSD, 0) || p.MaxBudgetUSD < 0 {
 		return fmt.Errorf("invalid %s.max_budget_usd %v: must be finite and >= 0", name, p.MaxBudgetUSD)
 	}

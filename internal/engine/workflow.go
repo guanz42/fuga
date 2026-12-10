@@ -169,6 +169,7 @@ func (e *Engine) runDesignStage(
 	defer cancel()
 
 	startedAt := e.opts.Now()
+	onEvent, closeStream := e.makeAttemptEventSink(state.StageDesign, attemptDir, attemptID)
 	res, runErr := e.devProv.Run(sctx, provider.RunRequest{
 		Role:           provider.RoleDev,
 		WorkDir:        repoDir,
@@ -179,7 +180,9 @@ func (e *Engine) runDesignStage(
 		RequestedModel: cfg.DevProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageDesign, cfg.DevProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
+		OnEvent:        onEvent,
 	})
+	closeStream()
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
 		return "", finishErr
 	}
@@ -358,6 +361,7 @@ func (e *Engine) runDesignReviewStage(
 	defer cancel()
 
 	startedAt := e.opts.Now()
+	onEvent, closeStream := e.makeAttemptEventSink(state.StageDesignReview, attemptDir, attemptID)
 	res, runErr := e.revProv.Run(sctx, provider.RunRequest{
 		Role:           provider.RoleReview,
 		WorkDir:        repoDir,
@@ -368,7 +372,9 @@ func (e *Engine) runDesignReviewStage(
 		RequestedModel: cfg.ReviewProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageDesignReview, cfg.ReviewProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
+		OnEvent:        onEvent,
 	})
+	closeStream()
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
 		return "", finishErr
 	}
@@ -611,6 +617,7 @@ func (e *Engine) runDevOrFixStage(
 	defer cancel()
 
 	startedAt := e.opts.Now()
+	onEvent, closeStream := e.makeAttemptEventSink(state.StageDev, attemptDir, attemptID)
 	res, runErr := e.devProv.Run(sctx, provider.RunRequest{
 		Role:           provider.RoleDev,
 		WorkDir:        repoDir,
@@ -621,7 +628,9 @@ func (e *Engine) runDevOrFixStage(
 		RequestedModel: cfg.DevProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageDev, cfg.DevProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
+		OnEvent:        onEvent,
 	})
+	closeStream()
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
 		return "", finishErr
 	}
@@ -795,6 +804,7 @@ func (e *Engine) runCodeReviewStage(
 	defer cancel()
 
 	startedAt := e.opts.Now()
+	onEvent, closeStream := e.makeAttemptEventSink(state.StageReview, attemptDir, attemptID)
 	res, runErr := e.revProv.Run(sctx, provider.RunRequest{
 		Role:           provider.RoleReview,
 		WorkDir:        repoDir,
@@ -805,7 +815,9 @@ func (e *Engine) runCodeReviewStage(
 		RequestedModel: cfg.ReviewProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageReview, cfg.ReviewProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
+		OnEvent:        onEvent,
 	})
+	closeStream()
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
 		return "", finishErr
 	}

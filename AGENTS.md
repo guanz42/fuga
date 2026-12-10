@@ -13,7 +13,7 @@
 
 ## 2. 架构与安全红线
 
-- **依赖克制（ADR-002）**：核心包（`internal/{config,state,gitops,provider,validator,prompt,engine,report}`）与 `internal/serve` 严守 Go 1.22+ 标准库零第三方依赖；仅边缘适配层（如 `internal/serve/feishu` 飞书长连接与卡片回调）在标准库缺失时可克制引入官方/成熟依赖；仍严禁引入数据库、常驻守护进程、桌面 GUI、自研沙箱或通用动态 DAG。
+- **依赖克制（ADR-004）**：按需克制引入权威、轻量的第三方 Go 依赖并严格封装在适配层/子包内（如 `internal/serve/feishu`、`internal/provider`），严禁将第三方类型泄漏至 `internal/engine`/`internal/state`/`internal/validator` 公开接口；仍严禁引入数据库、常驻守护进程、桌面 GUI、自研沙箱、通用动态 DAG 或前端构建链。项目级 `.fuga.json` 严禁声明 `remote` 或 `dev_provider.command` / `review_provider.command`（仅全局 `~/.fuga/config.json` 可配）。
 - **单向依赖与无终端耦合**：`cmd/fuga` → `{internal/serve, internal/engine}`，`internal/serve` → `internal/engine` → `{config, state, gitops, provider, validator, prompt, report}`；`internal/engine` 严禁反向依赖 `internal/serve`，二者均严禁读取 `os.Stdin` 或调用 `os.Exit`。
 - **隔离与路径底线**：`runs_root` 默认 `~/.fuga/runs`，强制拒绝 `/tmp`、`/private/tmp`、`$TMPDIR` 或原仓库内部；隔离副本须 `git clone --local --no-hardlinks`、移除 `origin` 并校验对象硬链接数为 `1`。
 - **状态、锁与进程组**：`state.json` 走 `.tmp → Sync → os.Rename` 原子落盘并同步追加 `events.jsonl`；写入命令持有 `<task-dir>/task.lock` 非阻塞 `flock`；子进程必须 `Setpgid: true` 并在启动前登记 `LAUNCHING`，恢复前确认整组已退出。

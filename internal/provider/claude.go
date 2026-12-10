@@ -40,7 +40,8 @@ func init() {
 
 // NewClaudeReadOnlyAdapter validates read-only role admission and disallowedTools boundaries.
 func NewClaudeReadOnlyAdapter(role Role, cfg config.ProviderConfig) (*ClaudeReadOnlyAdapter, error) {
-	return newClaudeReadOnlyAdapterWithBinary("claude", role, cfg)
+	bin, _ := resolveProviderCommand("claude", cfg.Command)
+	return newClaudeReadOnlyAdapterWithBinary(bin, role, cfg)
 }
 
 func newClaudeReadOnlyAdapterWithBinary(binary string, role Role, cfg config.ProviderConfig) (*ClaudeReadOnlyAdapter, error) {
@@ -189,14 +190,20 @@ func (c *ClaudeReadOnlyAdapter) Run(ctx context.Context, req RunRequest) (RunRes
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
+	var onStdoutLine func([]byte)
+	if req.OnEvent != nil {
+		onStdoutLine = newClaudeStreamHandler(req.OnEvent)
+	}
+
 	procRes, runErr := RunProcessGroup(ctx, ProcessSpec{
-		Name:       c.binary,
-		Args:       args,
-		Dir:        req.WorkDir,
-		StdinBytes: []byte(req.Prompt),
-		StdinPath:  filepath.Join(req.AttemptDir, "stdin.txt"),
-		StdoutPath: stdoutPath,
-		StderrPath: stderrPath,
+		Name:         c.binary,
+		Args:         args,
+		Dir:          req.WorkDir,
+		StdinBytes:   []byte(req.Prompt),
+		StdinPath:    filepath.Join(req.AttemptDir, "stdin.txt"),
+		StdoutPath:   stdoutPath,
+		StderrPath:   stderrPath,
+		OnStdoutLine: onStdoutLine,
 	}, req.OnStart)
 
 	rawLogPath := filepath.Join(req.AttemptDir, "raw.log")
@@ -251,7 +258,8 @@ func buildClaudeArgs(disallowedTools, model string, budget AttemptBudget) []stri
 		"-p",
 		"--no-session-persistence",
 		"--disallowedTools", disallowedTools,
-		"--output-format", "json",
+		"--output-format", "stream-json",
+		"--verbose",
 	}
 	if model != "" {
 		args = append(args, "--model", model)
@@ -386,4 +394,102 @@ func resolveUniqueClaudeModel(modelUsage map[string]json.RawMessage) (rawModel, 
 		}
 	}
 	return chosenRaw, uniqueNorm
+}
+
+type claudeStreamMessage struct {
+	Type         string                     `json:"type"`
+	Subtype      string                     `json:"subtype"`
+	Model        string                     `json:"model"`
+	Result       *string                    `json:"result"`
+	TotalCostUSD *float64                   `json:"total_cost_usd"`
+	Usage        *claudeUsage               `json:"usage"`
+	ModelUsage   map[string]json.RawMessage `json:"modelUsage"`
+	Message      *struct {
+		Model   string `json:"model"`
+		Content []struct {
+			Type  string          `json:"type"`
+			Text  string          `json:"text"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+		} `json:"content"`
+	} `json:"message"`
+}
+
+func newClaudeStreamHandler(emit func(StreamEvent)) func(line []byte) {
+	return func(line []byte) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) < 2 || trimmed[0] != '{' {
+			return
+		}
+		var msg claudeStreamMessage
+		if err := json.Unmarshal(trimmed, &msg); err != nil {
+			return
+		}
+		switch msg.Type {
+		case "system":
+			if msg.Subtype == "init" {
+				emitEvent(emit, StreamEvent{
+					Type:     EventTurnStarted,
+					RawModel: strings.TrimSpace(msg.Model),
+					Summary:  "claude session initialized",
+				})
+			}
+		case "assistant":
+			if msg.Message == nil {
+				return
+			}
+			for _, block := range msg.Message.Content {
+				switch block.Type {
+				case "tool_use":
+					emitEvent(emit, StreamEvent{
+						Type:     EventToolStart,
+						ToolName: strings.TrimSpace(block.Name),
+						Summary:  compactToolInputSummary(block.Name, block.Input),
+					})
+				case "text":
+					if text := strings.TrimSpace(block.Text); text != "" {
+						emitEvent(emit, StreamEvent{
+							Type:    EventTextDelta,
+							Summary: text,
+						})
+					}
+				}
+			}
+		case "result":
+			rawModel, _ := resolveUniqueClaudeModel(msg.ModelUsage)
+			var tokens *int64
+			if msg.Usage != nil {
+				tokens = sumClaudeTokens(msg.Usage)
+			}
+			summary := "completed"
+			if msg.Result != nil && strings.TrimSpace(*msg.Result) != "" {
+				summary = *msg.Result
+			}
+			emitEvent(emit, StreamEvent{
+				Type:       EventResult,
+				RawModel:   rawModel,
+				TokensUsed: tokens,
+				CostUSD:    msg.TotalCostUSD,
+				Summary:    summary,
+			})
+		}
+	}
+}
+
+func compactToolInputSummary(toolName string, raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return toolName
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return toolName
+	}
+	for _, key := range []string{"file_path", "path", "pattern", "command", "query", "url"} {
+		if v, ok := fields[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return toolName + ": " + s
+			}
+		}
+	}
+	return toolName
 }

@@ -183,8 +183,8 @@ fuga resume <task-id>
 | `ignore_build_globs` | 见上 | 验证阶段允许忽略的**未跟踪（`??`）**构建产物模式；**已跟踪文件或暂存区改动永不豁免** |
 | `default_test_cmd` | `""` | 默认验证命令（未在 `fuga init --test-cmd` 指定时生效） |
 | `test_evidence_regex` | `""` | 自定义验证命令时用于证明“至少执行了有效用例”的正则表达式 |
-| `dev_provider` | `codex` | 开发/设计后端配置；`model` 留空时自动探测并冻结实际模型 |
-| `review_provider` | `claude` | 只读评审后端配置；默认禁用 `Edit,Write,Bash` |
+| `dev_provider` | `codex` | 开发/设计后端配置（支持 `codex` / `agy` / `pi` / `dsh`）；`model` 留空时自动探测并冻结实际模型；自定义 `command` 仅全局允许 |
+| `review_provider` | `claude` | 只读评审后端配置（支持 `claude` / `codex` / `agy` / `pi` / `dsh`）；各后端均强制只读权限；自定义 `command` 仅全局允许 |
 | `hooks` | `{}` | 只读命令钩子配置（`pre_context` / `pre_code_review`），详见 §3.3 |
 | `remote` | 见上 | `fuga serve` 与飞书配置（含 `remote.allowed_repos` 可信仓库别名白名单），**仅允许在全局 `~/.fuga/config.json` 中配置** |
 
@@ -199,7 +199,7 @@ fuga resume <task-id>
 }
 ```
 
-> **安全限制**：项目级 `.fuga.json` **严禁包含 `remote` 字段**（否则报错拒绝加载），防止第三方仓库篡改你的飞书凭据或白名单。此外，若项目设置了自定义 `runs_root`，请在该项目目录下执行 `run` / `resume` / `status` 等任务命令。
+> **安全限制**：项目级 `.fuga.json` **严禁包含 `remote` 字段以及 `dev_provider.command` / `review_provider.command`**（否则报错拒绝加载），防止第三方仓库篡改你的飞书凭据、白名单或劫持本机可执行命令（Q-008 / ADR-004）。此外，若项目设置了自定义 `runs_root`，请在该项目目录下执行 `run` / `resume` / `status` 等任务命令。
 
 #### 只读命令钩子
 

@@ -37,7 +37,8 @@ func init() {
 
 // NewCodexAdapter validates role permissions and builds a CodexAdapter.
 func NewCodexAdapter(role Role, cfg config.ProviderConfig) (*CodexAdapter, error) {
-	return newCodexAdapterWithBinary("codex", role, cfg)
+	bin, _ := resolveProviderCommand("codex", cfg.Command)
+	return newCodexAdapterWithBinary(bin, role, cfg)
 }
 
 func newCodexAdapterWithBinary(binary string, role Role, cfg config.ProviderConfig) (*CodexAdapter, error) {
@@ -184,14 +185,20 @@ func (c *CodexAdapter) Run(ctx context.Context, req RunRequest) (RunResult, erro
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
+	var onStderrLine func([]byte)
+	if req.OnEvent != nil {
+		onStderrLine = newCodexStreamHandler(req.OnEvent)
+	}
+
 	procRes, runErr := RunProcessGroup(ctx, ProcessSpec{
-		Name:       c.binary,
-		Args:       args,
-		Dir:        req.WorkDir,
-		StdinBytes: []byte(req.Prompt),
-		StdinPath:  filepath.Join(req.AttemptDir, "stdin.txt"),
-		StdoutPath: stdoutPath,
-		StderrPath: stderrPath,
+		Name:         c.binary,
+		Args:         args,
+		Dir:          req.WorkDir,
+		StdinBytes:   []byte(req.Prompt),
+		StdinPath:    filepath.Join(req.AttemptDir, "stdin.txt"),
+		StdoutPath:   stdoutPath,
+		StderrPath:   stderrPath,
+		OnStderrLine: onStderrLine,
 	}, req.OnStart)
 
 	rawLogPath := filepath.Join(req.AttemptDir, "raw.log")
@@ -357,14 +364,21 @@ func parseCodexTokensUsed(stderrBytes, stdoutBytes []byte) *int64 {
 }
 
 func probeCLIVersion(ctx context.Context, binary, dir string) (string, error) {
+	return probeCLIVersionWithPrefix(ctx, binary, nil, dir)
+}
+
+func probeCLIVersionWithPrefix(ctx context.Context, binary string, prefixArgs []string, dir string) (string, error) {
 	vctx, cancel := context.WithTimeout(ctx, versionProbeTimeout)
 	defer cancel()
 
 	stdoutPath := filepath.Join(dir, "version-stdout.log")
 	stderrPath := filepath.Join(dir, "version-stderr.log")
+	args := make([]string, 0, len(prefixArgs)+1)
+	args = append(args, prefixArgs...)
+	args = append(args, "--version")
 	_, err := RunProcessGroup(vctx, ProcessSpec{
 		Name:       binary,
-		Args:       []string{"--version"},
+		Args:       args,
 		StdoutPath: stdoutPath,
 		StderrPath: stderrPath,
 	}, nil)
@@ -396,4 +410,57 @@ func writeCombinedLog(path string, stdoutBytes, stderrBytes []byte) error {
 		sb.WriteByte('\n')
 	}
 	return os.WriteFile(path, []byte(sb.String()), 0o644)
+}
+
+func newCodexStreamHandler(emit func(StreamEvent)) func(line []byte) {
+	seenBanner := false
+	inHeader := false
+	expectTokens := false
+	return func(line []byte) {
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed == "" {
+			return
+		}
+		if expectTokens {
+			expectTokens = false
+			cleaned := strings.ReplaceAll(trimmed, ",", "")
+			if n, err := strconv.ParseInt(cleaned, 10, 64); err == nil && n >= 0 {
+				emitEvent(emit, StreamEvent{
+					Type:       EventUsageUpdate,
+					TokensUsed: &n,
+					Summary:    fmt.Sprintf("tokens used: %d", n),
+				})
+				return
+			}
+		}
+		if !seenBanner && strings.HasPrefix(trimmed, "OpenAI Codex v") {
+			seenBanner = true
+			emitEvent(emit, StreamEvent{Type: EventTurnStarted, Summary: trimmed})
+			return
+		}
+		if seenBanner && !inHeader && isCodexDivider(trimmed) {
+			inHeader = true
+			return
+		}
+		if inHeader {
+			if isCodexDivider(trimmed) {
+				inHeader = false
+				return
+			}
+			if key, val, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "model") {
+				if v := strings.TrimSpace(val); v != "" {
+					emitEvent(emit, StreamEvent{Type: EventModelResolved, RawModel: v, Summary: "model: " + v})
+				}
+			}
+			return
+		}
+		if strings.EqualFold(trimmed, "tokens used") {
+			expectTokens = true
+			return
+		}
+		if strings.HasPrefix(trimmed, "exec ") {
+			emitEvent(emit, StreamEvent{Type: EventToolStart, ToolName: "exec", Summary: trimmed})
+			return
+		}
+	}
 }

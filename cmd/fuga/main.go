@@ -12,7 +12,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"fuga/internal/config"
 	"fuga/internal/engine"
@@ -184,8 +186,12 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		cfg = taskConfig
 	}
 	if command == "init" || command == "run" || command == "resume" {
+		var optFns []func(*engine.Options)
+		if command == "run" || command == "resume" {
+			optFns = append(optFns, cliProgressOptions(stderr))
+		}
 		var err error
-		e, err = workflowEngine(cfg)
+		e, err = workflowEngine(cfg, optFns...)
 		if err != nil {
 			return cliError(stderr, command, err, exitUsageOrBl)
 		}
@@ -280,7 +286,7 @@ func loadTaskConfig() (config.Config, error) {
 	return config.Load("")
 }
 
-func workflowEngine(cfg config.Config) (*engine.Engine, error) {
+func workflowEngine(cfg config.Config, extraOpts ...func(*engine.Options)) (*engine.Engine, error) {
 	dev, err := provider.NewFromConfig(provider.RoleDev, cfg.DevProvider)
 	if err != nil {
 		return nil, err
@@ -290,9 +296,62 @@ func workflowEngine(cfg config.Config) (*engine.Engine, error) {
 		return nil, err
 	}
 	// The CLI has already resolved the original repository's configuration for this invocation.
-	return engine.New(cfg, dev, reviewer, func(opts *engine.Options) {
-		opts.SkipConfigReload = true
-	}), nil
+	opts := make([]func(*engine.Options), 0, 1+len(extraOpts))
+	opts = append(opts, func(o *engine.Options) {
+		o.SkipConfigReload = true
+	})
+	opts = append(opts, extraOpts...)
+	return engine.New(cfg, dev, reviewer, opts...), nil
+}
+
+func cliProgressOptions(w io.Writer) func(*engine.Options) {
+	var mu sync.Mutex
+	var lastDeltaAt time.Time
+	return func(o *engine.Options) {
+		o.OnTransition = func(ev state.Event) {
+			if w == nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			ts := time.Now().Format("15:04:05")
+			fmt.Fprintf(w, "[%s] %s · %s: %s\n", ts, ev.Stage, ev.Event, ev.Summary)
+		}
+		o.OnStageEvent = func(stage, _ string, ev provider.StreamEvent) {
+			if w == nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if ev.Type == provider.EventTextDelta {
+				if time.Since(lastDeltaAt) < 3*time.Second {
+					return
+				}
+				lastDeltaAt = time.Now()
+			}
+			ts := time.Now().Format("15:04:05")
+			switch ev.Type {
+			case provider.EventToolStart:
+				fmt.Fprintf(w, "[%s]   %s · tool %s\n", ts, stage, ev.Summary)
+			case provider.EventModelResolved:
+				fmt.Fprintf(w, "[%s]   %s · model %s\n", ts, stage, ev.RawModel)
+			case provider.EventUsageUpdate:
+				if ev.TokensUsed != nil {
+					fmt.Fprintf(w, "[%s]   %s · tokens=%d\n", ts, stage, *ev.TokensUsed)
+				}
+			case provider.EventResult:
+				if ev.TokensUsed != nil && ev.CostUSD != nil {
+					fmt.Fprintf(w, "[%s]   %s · done (tokens=%d, cost=$%.4f)\n", ts, stage, *ev.TokensUsed, *ev.CostUSD)
+				} else if ev.TokensUsed != nil {
+					fmt.Fprintf(w, "[%s]   %s · done (tokens=%d)\n", ts, stage, *ev.TokensUsed)
+				}
+			case provider.EventTurnStarted, provider.EventTextDelta, provider.EventWarning, provider.EventError:
+				if strings.TrimSpace(ev.Summary) != "" {
+					fmt.Fprintf(w, "[%s]   %s · %s\n", ts, stage, ev.Summary)
+				}
+			}
+		}
+	}
 }
 
 func cliError(stderr io.Writer, command string, err error, code int) int {
