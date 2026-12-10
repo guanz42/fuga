@@ -877,3 +877,272 @@ func TestLockMetadataJSON(t *testing.T) {
 		t.Fatalf("unexpected LockMetadata JSON: %s err=%v", string(b), err)
 	}
 }
+
+func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) {
+	origRepo, baseSHA, cfg := setupEngineEnv(t)
+	cfg.StageTimeouts = map[string]int{
+		state.StageDesignReview: 12,
+		state.StageDev:          25,
+	}
+	cfg.StageEfforts = map[string]string{
+		state.StageDesignReview: "low",
+		state.StageReview:       "medium",
+	}
+	cfg.DevProvider.Effort = "high"
+	cfg.ReviewProvider.MaxBudgetUSD = 1.25
+
+	var (
+		mu                    sync.Mutex
+		designV2Prompt        string
+		designReviewV2Prompt  string
+		designReviewV2Budget  provider.AttemptBudget
+		designReviewDeadline  time.Duration
+		devV2Prompt           string
+		devV2Budget           provider.AttemptBudget
+		codeReviewV3Prompt    string
+		codeReviewV3Budget    provider.AttemptBudget
+	)
+
+	devProv := &fakeProvider{
+		name: "codex",
+		caps: provider.RoleCapabilities{CanWriteWorkspace: true, CanReadOnlyReview: true, SupportsEffort: true},
+		runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+			id := provider.ModelIdentity{CLI: "codex", Version: "1.0.0", ActualModel: "codex-model", RawModel: "codex-model", MetadataSource: "fake_meta"}
+			switch call {
+			case 1:
+				return provider.RunResult{Identity: id, OutputText: "# Design v1\n"}, nil
+			case 2:
+				mu.Lock()
+				designV2Prompt = req.Prompt
+				mu.Unlock()
+				return provider.RunResult{Identity: id, OutputText: "# Design v2\nFixed D-001.\n"}, nil
+			case 3:
+				mu.Lock()
+				devV2Prompt = req.Prompt
+				devV2Budget = req.Budget
+				mu.Unlock()
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "calc.go"), []byte("package sample\n\nfunc Div(a, b int) int {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\treturn a / b\n}\n"), 0o644); err != nil {
+					return provider.RunResult{}, err
+				}
+				return provider.RunResult{Identity: id, OutputText: "## 1. 实现目标及对应验收项\nv1\n## 2. 变更文件清单与修改意图\ncalc.go\n## 3. 关键实现假设及适用约束\nnone\n## 4. 待核查的边界条件\nb==0\n## 5. 已知问题及未解决风险\nnone\n"}, nil
+			default:
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "calc.go"), []byte("package sample\n\n// Div divides a by b safely.\nfunc Div(a, b int) int {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\treturn a / b\n}\n"), 0o644); err != nil {
+					return provider.RunResult{}, err
+				}
+				return provider.RunResult{Identity: id, OutputText: "## 1. 实现目标及对应验收项\nv2\n## 2. 变更文件清单与修改意图\ncalc.go\n## 3. 关键实现假设及适用约束\nnone\n## 4. 待核查的边界条件\nb==0\n## 5. 已知问题及未解决风险\nnone\n"}, nil
+			}
+		},
+	}
+
+	revProv := &fakeProvider{
+		name: "claude",
+		caps: provider.RoleCapabilities{CanReadOnlyReview: true, SupportsMaxBudgetUSD: true, SupportsEffort: true},
+		runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+			id := provider.ModelIdentity{CLI: "claude", Version: "1.0.0", ActualModel: "claude-model", RawModel: "claude-model", MetadataSource: "fake_meta"}
+			switch call {
+			case 1:
+				// Design review v1: 1 HIGH + 1 MEDIUM
+				hash := extractPromptHash(t, req.Prompt, "目标 Design Hash")
+				out := fmt.Sprintf(`{"reviewer_model":"claude-model","design_hash":%q,"summary":"needs fix","findings":[`+
+					`{"id":"D-001","severity":"HIGH","location":{"file":"v1/design.md","section":"## 接口契约与状态变更","paragraph":"1"},"claim":"design-v1-blocking-claim","evidence":"missing contract","suggestion":"add contract","status":"OPEN"},`+
+					`{"id":"D-002","severity":"MEDIUM","location":{"file":"v1/design.md","section":"## 总体架构与数据流","paragraph":"1"},"claim":"design-v1-medium-advisory","evidence":"boundary test","suggestion":"update boundary test","status":"OPEN"}`+
+					`]}`, hash)
+				return provider.RunResult{Identity: id, OutputText: out}, nil
+			case 2:
+				// Design review v2: must see D-001 prior context; pass with 1 MEDIUM for dev stage
+				dl, _ := ctx.Deadline()
+				mu.Lock()
+				designReviewV2Prompt = req.Prompt
+				designReviewV2Budget = req.Budget
+				designReviewDeadline = time.Until(dl)
+				mu.Unlock()
+				hash := extractPromptHash(t, req.Prompt, "目标 Design Hash")
+				out := fmt.Sprintf(`{"reviewer_model":"claude-model","design_hash":%q,"summary":"passed with advisory","findings":[`+
+					`{"id":"D-003","severity":"MEDIUM","location":{"file":"v2/design.md","section":"## 验收映射与测试策略","paragraph":"1"},"claim":"dev-stage-medium-advisory","evidence":"note for dev","suggestion":"remember test","status":"OPEN"}`+
+					`]}`, hash)
+				return provider.RunResult{Identity: id, OutputText: out}, nil
+			case 3:
+				// Code review v2: 1 HIGH
+				sha := extractPromptHash(t, req.Prompt, "目标 Checkpoint SHA")
+				out := fmt.Sprintf(`{"reviewer_model":"claude-model","checkpoint_sha":%q,"summary":"code needs fix","findings":[`+
+					`{"id":"F-001","severity":"HIGH","location":{"file":"calc.go","line":3},"claim":"code-v2-blocking-claim","evidence":"missing doc","suggestion":"add comment","status":"OPEN"}`+
+					`]}`, sha)
+				return provider.RunResult{Identity: id, OutputText: out}, nil
+			default:
+				// Code review v3: must see F-001 prior context
+				mu.Lock()
+				codeReviewV3Prompt = req.Prompt
+				codeReviewV3Budget = req.Budget
+				mu.Unlock()
+				sha := extractPromptHash(t, req.Prompt, "目标 Checkpoint SHA")
+				out := fmt.Sprintf(`{"reviewer_model":"claude-model","checkpoint_sha":%q,"summary":"passed","findings":[]}`, sha)
+				return provider.RunResult{Identity: id, OutputText: out}, nil
+			}
+		},
+	}
+
+	eng := New(cfg, devProv, revProv, func(o *Options) { o.SkipConfigReload = true })
+	st, err := eng.Init(InitRequest{
+		TaskID:            "task-delta-rereview",
+		OrigRepo:          origRepo,
+		BaseSHA:           baseSHA,
+		Template:          "feature",
+		EnableDesignStage: true,
+		Goal:              "Add safe division",
+		TestCmd:           "go test -v ./...",
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	st, err = eng.Run(context.Background(), st.TaskID)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if st.TaskStatus != state.TaskCompleted || st.QualityStatus != state.QualityPassed {
+		t.Fatalf("unexpected final status: task=%s quality=%s", st.TaskStatus, st.QualityStatus)
+	}
+
+	if !strings.Contains(designV2Prompt, "design-v1-blocking-claim") || !strings.Contains(designV2Prompt, "design-v1-medium-advisory") {
+		t.Fatalf("design v2 prompt should include prior HIGH and MEDIUM findings:\n%s", designV2Prompt)
+	}
+	if !strings.Contains(designReviewV2Prompt, "design-v1-blocking-claim") || !strings.Contains(designReviewV2Prompt, "收敛复审纪律") {
+		t.Fatalf("design-review v2 prompt lost prior blocking findings after version bump:\n%s", designReviewV2Prompt)
+	}
+	if designReviewV2Budget.Effort != "low" || designReviewV2Budget.MaxBudgetUSD != 1.25 {
+		t.Fatalf("design-review v2 budget mismatch: %+v", designReviewV2Budget)
+	}
+	if designReviewDeadline <= 0 || designReviewDeadline > 13*time.Second {
+		t.Fatalf("design-review stage timeout not applied, remaining=%v", designReviewDeadline)
+	}
+	if !strings.Contains(devV2Prompt, "dev-stage-medium-advisory") {
+		t.Fatalf("dev prompt should carry design review MEDIUM advisories:\n%s", devV2Prompt)
+	}
+	if devV2Budget.Effort != "high" {
+		t.Fatalf("dev budget effort = %q, want high", devV2Budget.Effort)
+	}
+	if !strings.Contains(codeReviewV3Prompt, "code-v2-blocking-claim") || !strings.Contains(codeReviewV3Prompt, "收敛复审纪律") {
+		t.Fatalf("code-review v3 prompt lost prior blocking findings after version bump:\n%s", codeReviewV3Prompt)
+	}
+	if codeReviewV3Budget.Effort != "medium" || codeReviewV3Budget.MaxBudgetUSD != 1.25 {
+		t.Fatalf("code-review v3 budget mismatch: %+v", codeReviewV3Budget)
+	}
+}
+
+func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
+	t.Run("token budget exhausted", func(t *testing.T) {
+		origRepo, baseSHA, cfg := setupEngineEnv(t)
+		cfg.MaxTaskTokens = 1000
+
+		tok := int64(1200)
+		devProv := &fakeProvider{
+			name: "codex",
+			caps: provider.RoleCapabilities{CanWriteWorkspace: true, CanReadOnlyReview: true},
+			runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+				id := provider.ModelIdentity{CLI: "codex", Version: "1.0.0", ActualModel: "codex-model", RawModel: "codex-model", MetadataSource: "fake_meta"}
+				return provider.RunResult{
+					Identity:   id,
+					OutputText: "# Design v1\n",
+					Usage:      provider.Usage{TokensUsed: &tok},
+				}, nil
+			},
+		}
+		revProv := &fakeProvider{
+			name: "claude",
+			caps: provider.RoleCapabilities{CanReadOnlyReview: true},
+			runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+				t.Fatalf("reviewer must not be invoked after token budget is exhausted")
+				return provider.RunResult{}, nil
+			},
+		}
+
+		eng := New(cfg, devProv, revProv, func(o *Options) { o.SkipConfigReload = true })
+		st, err := eng.Init(InitRequest{
+			TaskID:            "task-token-cap",
+			OrigRepo:          origRepo,
+			BaseSHA:           baseSHA,
+			Template:          "feature",
+			EnableDesignStage: true,
+			Goal:              "Check token cap",
+			TestCmd:           "go test -v ./...",
+		})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		st, err = eng.Run(context.Background(), st.TaskID)
+		var ee *EngineError
+		if !errors.As(err, &ee) || ee.Code != CodeBudgetExhausted {
+			t.Fatalf("expected CodeBudgetExhausted on token budget exhaustion, got %v", err)
+		}
+		if st.TaskStatus != state.TaskWaitingUser {
+			t.Fatalf("TaskStatus = %s, want WAITING_USER", st.TaskStatus)
+		}
+		// 2 probes + 1 design = 3 calls; design-review must be blocked before consuming call #4.
+		if st.AgentCallsUsed != 3 {
+			t.Fatalf("AgentCallsUsed = %d, want 3 (no call consumed on budget block)", st.AgentCallsUsed)
+		}
+	})
+
+	t.Run("cost budget exhausted before revision", func(t *testing.T) {
+		origRepo, baseSHA, cfg := setupEngineEnv(t)
+		cfg.MaxTaskCostUSD = 1.0
+
+		cost := 1.25
+		devProv := &fakeProvider{
+			name: "codex",
+			caps: provider.RoleCapabilities{CanWriteWorkspace: true, CanReadOnlyReview: true},
+			runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+				if call > 1 {
+					t.Fatalf("design revision must not run after cost budget is exhausted")
+				}
+				id := provider.ModelIdentity{CLI: "codex", Version: "1.0.0", ActualModel: "codex-model", RawModel: "codex-model", MetadataSource: "fake_meta"}
+				return provider.RunResult{Identity: id, OutputText: "# Design v1\n"}, nil
+			},
+		}
+		revProv := &fakeProvider{
+			name: "claude",
+			caps: provider.RoleCapabilities{CanReadOnlyReview: true},
+			runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+				id := provider.ModelIdentity{CLI: "claude", Version: "1.0.0", ActualModel: "claude-model", RawModel: "claude-model", MetadataSource: "fake_meta"}
+				hash := extractPromptHash(t, req.Prompt, "目标 Design Hash")
+				out := fmt.Sprintf(`{"reviewer_model":"claude-model","design_hash":%q,"summary":"needs fix","findings":[{"id":"D-001","severity":"HIGH","location":{"file":"v1/design.md","section":"## 目标与非目标","paragraph":"1"},"claim":"gap","evidence":"e","suggestion":"s","status":"OPEN"}]}`, hash)
+				return provider.RunResult{
+					Identity:   id,
+					OutputText: out,
+					Usage:      provider.Usage{CostUSD: &cost},
+				}, nil
+			},
+		}
+
+		eng := New(cfg, devProv, revProv, func(o *Options) { o.SkipConfigReload = true })
+		st, err := eng.Init(InitRequest{
+			TaskID:            "task-cost-cap",
+			OrigRepo:          origRepo,
+			BaseSHA:           baseSHA,
+			Template:          "feature",
+			EnableDesignStage: true,
+			Goal:              "Check cost cap",
+			TestCmd:           "go test -v ./...",
+		})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		st, err = eng.Run(context.Background(), st.TaskID)
+		var ee *EngineError
+		if !errors.As(err, &ee) || ee.Code != CodeBudgetExhausted {
+			t.Fatalf("expected CodeBudgetExhausted on cost budget exhaustion, got %v", err)
+		}
+		if st.TaskStatus != state.TaskWaitingUser || st.DesignRevisionCount != 0 {
+			t.Fatalf("unexpected state after cost block: status=%s design_revisions=%d", st.TaskStatus, st.DesignRevisionCount)
+		}
+	})
+}
+
+func extractPromptHash(t *testing.T, promptText, label string) string {
+	t.Helper()
+	re := regexp.MustCompile(regexp.QuoteMeta(label) + `[^` + "`" + `]*` + "`([0-9a-f]+)`")
+	m := re.FindStringSubmatch(promptText)
+	if len(m) != 2 {
+		t.Fatalf("failed to extract %q from prompt:\n%s", label, promptText)
+	}
+	return m[1]
+}

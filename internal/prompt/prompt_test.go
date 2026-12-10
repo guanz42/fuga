@@ -263,3 +263,75 @@ func TestExternalHookPromptSections(t *testing.T) {
 		})
 	}
 }
+
+func TestDesignReviewSeverityAndDeltaGuidance(t *testing.T) {
+	first, err := prompt.RenderDesignReview(prompt.DesignReviewInput{
+		TaskID:                "T-10",
+		TaskSpec:              "Goal",
+		DesignPath:            "v1/design.md",
+		DesignHash:            "hash1",
+		DesignContent:         "# Design",
+		ExpectedReviewerModel: "model-b",
+	})
+	if err != nil {
+		t.Fatalf("RenderDesignReview initial: %v", err)
+	}
+	for _, want := range []string{"严重度定义（设计粒度）", "不阻塞设计进入开发"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("initial design review missing %q", want)
+		}
+	}
+	if strings.Contains(first, "收敛复审纪律") {
+		t.Errorf("initial design review should not include re-review convergence clause")
+	}
+
+	rereview, err := prompt.RenderDesignReview(prompt.DesignReviewInput{
+		TaskID:                "T-10",
+		TaskSpec:              "Goal",
+		DesignPath:            "v2/design.md",
+		DesignHash:            "hash2",
+		DesignContent:         "# Design v2",
+		ExpectedReviewerModel: "model-b",
+		PriorOpenFindingIDs:   []string{"D-001"},
+		PriorOpenFindingsJSON: `[{"id":"D-001","severity":"HIGH","claim":"missing contract"}]`,
+		RevisionRound:         1,
+	})
+	if err != nil {
+		t.Fatalf("RenderDesignReview rereview: %v", err)
+	}
+	for _, want := range []string{"第 1 轮复审", "D-001", "missing contract", "收敛复审纪律"} {
+		if !strings.Contains(rereview, want) {
+			t.Errorf("re-review prompt missing %q", want)
+		}
+	}
+}
+
+func TestAdvisoryFindingsPassThrough(t *testing.T) {
+	revDesign, err := prompt.RenderDesign(prompt.DesignInput{
+		TaskID:                  "T-11",
+		TaskSpec:                "Goal",
+		PreviousDesign:          "# v1",
+		OpenFindingsJSON:        `[{"id":"D-001","severity":"HIGH"}]`,
+		NonBlockingFindingsJSON: `[{"id":"D-002","severity":"MEDIUM","claim":"add boundary_test"}]`,
+		RevisionRound:           1,
+	})
+	if err != nil {
+		t.Fatalf("RenderDesign: %v", err)
+	}
+	if !strings.Contains(revDesign, "上一轮非阻塞改进参考") || !strings.Contains(revDesign, "add boundary_test") {
+		t.Errorf("RenderDesign missing medium advisory section")
+	}
+
+	devPrompt, err := prompt.RenderDev(prompt.DevInput{
+		TaskID:             "T-11",
+		TaskSpec:           "Goal",
+		DesignMD:           "# v2",
+		DesignAdvisoryJSON: `[{"id":"D-003","severity":"MEDIUM","claim":"keep boundary_test synced"}]`,
+	})
+	if err != nil {
+		t.Fatalf("RenderDev: %v", err)
+	}
+	if !strings.Contains(devPrompt, "设计评审非阻塞建议") || !strings.Contains(devPrompt, "keep boundary_test synced") {
+		t.Errorf("RenderDev missing design advisory section")
+	}
+}

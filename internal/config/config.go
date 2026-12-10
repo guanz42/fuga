@@ -6,19 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ProviderConfig configures an agent CLI backend for a role.
 type ProviderConfig struct {
-	CLI             string `json:"cli"`
-	Model           string `json:"model"`
-	Sandbox         string `json:"sandbox,omitempty"`
-	DisallowedTools string `json:"disallowed_tools,omitempty"`
+	CLI             string  `json:"cli"`
+	Model           string  `json:"model"`
+	Sandbox         string  `json:"sandbox,omitempty"`
+	DisallowedTools string  `json:"disallowed_tools,omitempty"`
+	MaxBudgetUSD    float64 `json:"max_budget_usd,omitempty"`
+	Effort          string  `json:"effort,omitempty"`
 }
 
 // FeishuConfig configures the Feishu (Lark) self-built app adapter for outbound notifications
@@ -86,17 +90,40 @@ var (
 
 // Config holds merged Fuga settings from defaults, ~/.fuga/config.json, and <repo>/.fuga.json.
 type Config struct {
-	RunsRoot          string         `json:"runs_root"`
-	MaxRevisions      int            `json:"max_revisions"`
-	MaxAgentCalls     int            `json:"max_agent_calls"`
-	StageTimeoutSec   int            `json:"stage_timeout_sec"`
-	IgnoreBuildGlobs  []string       `json:"ignore_build_globs"`
-	DefaultTestCmd    string         `json:"default_test_cmd"`
-	TestEvidenceRegex string         `json:"test_evidence_regex"`
-	DevProvider       ProviderConfig `json:"dev_provider"`
-	ReviewProvider    ProviderConfig `json:"review_provider"`
-	Remote            RemoteConfig   `json:"remote,omitempty"`
-	Hooks             HooksConfig    `json:"hooks,omitempty"`
+	RunsRoot          string            `json:"runs_root"`
+	MaxRevisions      int               `json:"max_revisions"`
+	MaxAgentCalls     int               `json:"max_agent_calls"`
+	MaxTaskTokens     int64             `json:"max_task_tokens,omitempty"`
+	MaxTaskCostUSD    float64           `json:"max_task_cost_usd,omitempty"`
+	StageTimeoutSec   int               `json:"stage_timeout_sec"`
+	StageTimeouts     map[string]int    `json:"stage_timeouts,omitempty"`
+	StageEfforts      map[string]string `json:"stage_efforts,omitempty"`
+	IgnoreBuildGlobs  []string          `json:"ignore_build_globs"`
+	DefaultTestCmd    string            `json:"default_test_cmd"`
+	TestEvidenceRegex string            `json:"test_evidence_regex"`
+	DevProvider       ProviderConfig    `json:"dev_provider"`
+	ReviewProvider    ProviderConfig    `json:"review_provider"`
+	Remote            RemoteConfig      `json:"remote,omitempty"`
+	Hooks             HooksConfig       `json:"hooks,omitempty"`
+}
+
+// StageTimeout returns the effective timeout for stage, falling back to StageTimeoutSec.
+func (c Config) StageTimeout(stage string) time.Duration {
+	if sec, ok := c.StageTimeouts[stage]; ok && sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
+	return time.Duration(c.StageTimeoutSec) * time.Second
+}
+
+// StageEffort returns the effective normalized reasoning effort for stage,
+// preferring stage_efforts[stage] over the role provider default.
+func (c Config) StageEffort(stage string, providerDefault string) string {
+	if eff, ok := c.StageEfforts[stage]; ok {
+		if normalized := strings.ToLower(strings.TrimSpace(eff)); normalized != "" {
+			return normalized
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(providerDefault))
 }
 
 // Default returns the built-in default configuration matching docs/TECH_DESIGN.md §2.2.
@@ -214,7 +241,11 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 			RunsRoot          *string              `json:"runs_root"`
 			MaxRevisions      *int                 `json:"max_revisions"`
 			MaxAgentCalls     *int                 `json:"max_agent_calls"`
+			MaxTaskTokens     *int64               `json:"max_task_tokens"`
+			MaxTaskCostUSD    *float64             `json:"max_task_cost_usd"`
 			StageTimeoutSec   *int                 `json:"stage_timeout_sec"`
+			StageTimeouts     map[string]int       `json:"stage_timeouts"`
+			StageEfforts      map[string]string    `json:"stage_efforts"`
 			IgnoreBuildGlobs  []string             `json:"ignore_build_globs"`
 			DefaultTestCmd    *string              `json:"default_test_cmd"`
 			TestEvidenceRegex *string              `json:"test_evidence_regex"`
@@ -240,8 +271,30 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		if projectView.MaxAgentCalls != nil {
 			cfg.MaxAgentCalls = *projectView.MaxAgentCalls
 		}
+		if projectView.MaxTaskTokens != nil {
+			cfg.MaxTaskTokens = *projectView.MaxTaskTokens
+		}
+		if projectView.MaxTaskCostUSD != nil {
+			cfg.MaxTaskCostUSD = *projectView.MaxTaskCostUSD
+		}
 		if projectView.StageTimeoutSec != nil {
 			cfg.StageTimeoutSec = *projectView.StageTimeoutSec
+		}
+		if len(projectView.StageTimeouts) > 0 {
+			if cfg.StageTimeouts == nil {
+				cfg.StageTimeouts = make(map[string]int, len(projectView.StageTimeouts))
+			}
+			for k, v := range projectView.StageTimeouts {
+				cfg.StageTimeouts[k] = v
+			}
+		}
+		if len(projectView.StageEfforts) > 0 {
+			if cfg.StageEfforts == nil {
+				cfg.StageEfforts = make(map[string]string, len(projectView.StageEfforts))
+			}
+			for k, v := range projectView.StageEfforts {
+				cfg.StageEfforts[k] = v
+			}
 		}
 		if projectView.IgnoreBuildGlobs != nil {
 			cfg.IgnoreBuildGlobs = projectView.IgnoreBuildGlobs
@@ -284,10 +337,12 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 // partialProviderView captures only the provider fields actually present in a project file, so
 // unset fields keep the merged (default/global) values instead of being zeroed.
 type partialProviderView struct {
-	CLI             *string `json:"cli"`
-	Model           *string `json:"model"`
-	Sandbox         *string `json:"sandbox"`
-	DisallowedTools *string `json:"disallowed_tools"`
+	CLI             *string  `json:"cli"`
+	Model           *string  `json:"model"`
+	Sandbox         *string  `json:"sandbox"`
+	DisallowedTools *string  `json:"disallowed_tools"`
+	MaxBudgetUSD    *float64 `json:"max_budget_usd"`
+	Effort          *string  `json:"effort"`
 }
 
 func (p partialProviderView) mergeInto(dst *ProviderConfig) {
@@ -302,6 +357,12 @@ func (p partialProviderView) mergeInto(dst *ProviderConfig) {
 	}
 	if p.DisallowedTools != nil {
 		dst.DisallowedTools = *p.DisallowedTools
+	}
+	if p.MaxBudgetUSD != nil {
+		dst.MaxBudgetUSD = *p.MaxBudgetUSD
+	}
+	if p.Effort != nil {
+		dst.Effort = *p.Effort
 	}
 }
 
@@ -329,14 +390,32 @@ func (c Config) Validate() error {
 	if c.MaxAgentCalls <= 0 {
 		return fmt.Errorf("invalid max_agent_calls %d: must be a positive integer", c.MaxAgentCalls)
 	}
+	if c.MaxTaskTokens < 0 {
+		return fmt.Errorf("invalid max_task_tokens %d: must be >= 0", c.MaxTaskTokens)
+	}
+	if math.IsNaN(c.MaxTaskCostUSD) || math.IsInf(c.MaxTaskCostUSD, 0) || c.MaxTaskCostUSD < 0 {
+		return fmt.Errorf("invalid max_task_cost_usd %v: must be finite and >= 0", c.MaxTaskCostUSD)
+	}
 	if c.StageTimeoutSec <= 0 {
 		return fmt.Errorf("invalid stage_timeout_sec %d: must be a positive integer", c.StageTimeoutSec)
+	}
+	if err := validateStageTimeouts(c.StageTimeouts); err != nil {
+		return err
+	}
+	if err := validateStageEfforts(c.StageEfforts); err != nil {
+		return err
 	}
 	if strings.TrimSpace(c.DevProvider.CLI) == "" {
 		return errors.New("invalid dev_provider.cli: must not be empty")
 	}
 	if strings.TrimSpace(c.ReviewProvider.CLI) == "" {
 		return errors.New("invalid review_provider.cli: must not be empty")
+	}
+	if err := validateProviderBudget("dev_provider", c.DevProvider); err != nil {
+		return err
+	}
+	if err := validateProviderBudget("review_provider", c.ReviewProvider); err != nil {
+		return err
 	}
 	if c.TestEvidenceRegex != "" {
 		if _, err := regexp.Compile(c.TestEvidenceRegex); err != nil {
@@ -353,6 +432,62 @@ func (c Config) Validate() error {
 		return err
 	}
 	return validateHooks("pre_code_review", c.Hooks.PreCodeReview)
+}
+
+var validTimeoutStages = map[string]bool{
+	"design":        true,
+	"design-review": true,
+	"dev":           true,
+	"review":        true,
+	"test":          true,
+}
+
+var validEffortStages = map[string]bool{
+	"design":        true,
+	"design-review": true,
+	"dev":           true,
+	"review":        true,
+}
+
+var validEffortLevels = map[string]bool{
+	"low":    true,
+	"medium": true,
+	"high":   true,
+}
+
+func validateStageTimeouts(m map[string]int) error {
+	for stage, sec := range m {
+		if !validTimeoutStages[stage] {
+			return fmt.Errorf("invalid stage_timeouts key %q: must be one of design, design-review, dev, review, test", stage)
+		}
+		if sec <= 0 {
+			return fmt.Errorf("invalid stage_timeouts[%q] %d: must be a positive integer", stage, sec)
+		}
+	}
+	return nil
+}
+
+func validateStageEfforts(m map[string]string) error {
+	for stage, eff := range m {
+		if !validEffortStages[stage] {
+			return fmt.Errorf("invalid stage_efforts key %q: must be one of design, design-review, dev, review", stage)
+		}
+		norm := strings.ToLower(strings.TrimSpace(eff))
+		if !validEffortLevels[norm] {
+			return fmt.Errorf("invalid stage_efforts[%q] %q: must be low, medium, or high", stage, eff)
+		}
+	}
+	return nil
+}
+
+func validateProviderBudget(name string, p ProviderConfig) error {
+	if math.IsNaN(p.MaxBudgetUSD) || math.IsInf(p.MaxBudgetUSD, 0) || p.MaxBudgetUSD < 0 {
+		return fmt.Errorf("invalid %s.max_budget_usd %v: must be finite and >= 0", name, p.MaxBudgetUSD)
+	}
+	if norm := strings.ToLower(strings.TrimSpace(p.Effort)); norm != "" && !validEffortLevels[norm] {
+		return fmt.Errorf("invalid %s.effort %q: must be low, medium, or high", name, p.Effort)
+	}
+	return nil
 }
 
 func validateAllowedRepos(repos map[string]string) error {

@@ -33,7 +33,7 @@ summary: "Codex/Claude 适配、模型身份准入与复核、进程组生命周
 
 - **进程组生命周期：** 启动前原子记录 `attempt_id`、系统启动标识与 `LAUNCHING`；使用 `SysProcAttr{Setpgid: true}` 启动，成功登记 `pid/pgid` 为 `RUNNING`。终止时向整组发送 `TERM`，宽限期后仍存活则 `KILL` 并限时复核；仅 `ESRCH` 表示组不存在，权限错误等归入 `UNKNOWN`。
 - **启动登记失败：** `Start` 成功后若持久化登记失败，立即终止新组、回收子进程并复核退出；无法持久化结果时保留预登记，恢复按未知处理。
-- **调用预算：** 每次探测、生成、评审与重试都占一次额度；在同一次启动预登记中持久增加计数。已预占额度在启动失败或中断后保留，不自动返还。
+- **调用预算与 Provider 无关护栏：** 每次探测、生成、评审与重试都占一次额度；在同一次启动预登记中持久增加计数。已预占额度在启动失败或中断后保留，不自动返还。引擎层支持可选 `max_task_tokens`、`max_task_cost_usd`（仅汇总已知非 `null` 用量，达上限在预占前拦截并置 `WAITING_USER`）与分阶段 `stage_timeouts`；单次调用通过统一 `RunRequest.Budget`（`MaxBudgetUSD`、`Effort`）与 `RoleCapabilities`（`SupportsMaxBudgetUSD`、`SupportsEffort`）做适配器按能力映射（Claude 映射 `--max-budget-usd`/`--effort`，Codex 映射 `-c model_reasoning_effort=...`，`Probe` 不附带额外预算或高推理强度）。
 - **用量诚实：** 未知 Token 或费用记 `null`/`unknown`；不得从提示正文、模型自述或 hooks 同名字段推断可信身份。
 - **适配器输出：** Codex 产物读取 `-o` 文件，严禁从可能混入 hooks 日志的 stdout 解析 JSON；Claude 解析末行 JSON envelope（模型身份仅取 `modelUsage` 唯一归一化模型）。
 - **CLI 版本准入粒度：** 后端准入采用经验证的最低兼容版本基线（`codex >= 0.171.0`、`claude >= 2.1.332`）+ 必需权限参数组合 + 首次探测可信元数据可解析校验，实测版本号原样冻结写入 `state.json`；不锁死 patch 版本，若升级破坏元数据格式则按 `unknown` Fail-Closed 拦截（见 [Q-004](../questions/Q-004.md)）。

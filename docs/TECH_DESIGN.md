@@ -52,7 +52,11 @@ internal/
   "runs_root": "~/.fuga/runs",
   "max_revisions": 2,
   "max_agent_calls": 16,
+  "max_task_tokens": 0,
+  "max_task_cost_usd": 0,
   "stage_timeout_sec": 600,
+  "stage_timeouts": {},
+  "stage_efforts": {},
   "ignore_build_globs": [
     "*.pyc",
     "__pycache__/*",
@@ -66,12 +70,16 @@ internal/
   "dev_provider": {
     "cli": "codex",
     "model": "",
-    "sandbox": "workspace-write"
+    "sandbox": "workspace-write",
+    "max_budget_usd": 0,
+    "effort": ""
   },
   "review_provider": {
     "cli": "claude",
     "model": "",
-    "disallowed_tools": "Edit,Write,Bash"
+    "disallowed_tools": "Edit,Write,Bash",
+    "max_budget_usd": 0,
+    "effort": ""
   },
   "hooks": {
     "pre_context": [],
@@ -94,6 +102,7 @@ internal/
 }
 ```
 
+- **Provider 无关预算与分阶段护栏**：`max_task_tokens` 与 `max_task_cost_usd` 为可选任务级总上限（`0` 表示不限）；`stage_timeouts` 按阶段（`design`/`design-review`/`dev`/`review`/`test`）覆盖 `stage_timeout_sec`，`stage_efforts` 按 Agent 阶段（`design`/`design-review`/`dev`/`review`）覆盖 `dev_provider.effort` / `review_provider.effort`（`low`/`medium`/`high`），项目级与全局 map 按键合并。`provider.RunRequest.Budget` 以厂商无关方式下发 `MaxBudgetUSD` 与 `Effort`，各适配器按 `RoleCapabilities`（`SupportsMaxBudgetUSD`、`SupportsEffort`）映射原生参数，未支持的字段由引擎层预算/超时守卫兜底。
 - **全局环境变量覆盖与可信仓库白名单**：`FUGA_SERVE_TOKEN`、`FUGA_FEISHU_APP_ID`、`FUGA_FEISHU_APP_SECRET`、`FUGA_FEISHU_NOTIFY_CHAT_ID` 仅全局生效；`remote.allowed_repos` 将合法短别名（`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`，大小写不敏感去重）映射为本机已存在目录（支持 `~/` 展开），空即 Fail-Closed 拒绝一切远程建单，且严禁在项目级 `.fuga.json` 中声明（Q-008）。
 - **只读命令钩子（`hooks`）与 `HookEnv`**：每项含 `name`/`cmd`/`timeout_sec`（默认 30s，范围 1–120s）/`max_output_bytes`（默认 16 KiB，范围 256–65536B）/`on_error`（`warn`/`fail`），项目级列表整体覆盖全局同名列表。`pre_context` 在首个入口阶段执行一次并落盘至 `v<N>/hooks/pre_context/rendered.txt`，供 `design`/`design-review`/`dev`/`fix` 复用（入口阶段因输入变更失效时清空重采）；`pre_code_review` 每次新代码评审前执行并绑定 `checkpoint_sha`。`fuga init --env KEY=VAL` 持久化于 `state.json`（仅允许 `^[A-Z][A-Z0-9_]{0,63}$` 且禁止覆盖 `PATH`、`HOME`、`FUGA_SERVE_*`、`FUGA_FEISHU_*` 及引擎内置 `FUGA_*` 变量）。钩子执行前后核对工作区一致性，发现修改则丢弃输出并按原工作区是否干净决定还原或暂停。
 - **`task.md` 初始模板**（`fuga init` 生成，其中 `## Verification Command` 独立参与 `test_cmd_hash`，其余正文参与 `task_spec_hash`）：
@@ -133,8 +142,8 @@ internal/
 
 | 角色 | 默认后端 | 实际执行命令 | 产物与用量提取 |
 | :--- | :--- | :--- | :--- |
-| **Developer / Designer (Agent A)** | `codex` | `codex exec -s workspace-write [-m <model>] -o <out_file> -`（Prompt 走 stdin，`Dir=repo/`） | 读 `<out_file>`；从运行头/输出提取 `model:` 与 `tokens used` |
-| **Code / Design Reviewer (Agent B)** | `claude`（默认）或 `codex`（备选） | **Claude**：`claude -p <prompt> --disallowedTools "Edit,Write,Bash" --output-format json [--model <model>]`<br>**Codex**：`codex exec -s read-only [-m <model>] -o <out_file> -` | **Claude**：解析末行 JSON envelope 提取 `result`、`total_cost_usd`、`usage`、`session_id`；<br>**Codex**：从 `<out_file>` 提取 JSON 块 |
+| **Developer / Designer (Agent A)** | `codex` | `codex exec -s workspace-write --ephemeral [-m <model>] [-c model_reasoning_effort="<effort>"] -o <out_file> -`（Prompt 走 stdin，`Dir=repo/`） | 读 `<out_file>`；从运行头/输出提取 `model:` 与 `tokens used` |
+| **Code / Design Reviewer (Agent B)** | `claude`（默认）或 `codex`（备选） | **Claude**：`claude -p --no-session-persistence --disallowedTools "Edit,Write,Bash" --output-format json [--model <model>] [--max-budget-usd <usd>] [--effort <effort>]`（Prompt 走 stdin）<br>**Codex**：`codex exec -s read-only --ephemeral [-m <model>] [-c model_reasoning_effort="<effort>"] -o <out_file> -` | **Claude**：解析末行 JSON envelope 提取 `result`、`total_cost_usd`、`usage`、`session_id`；<br>**Codex**：从 `<out_file>` 提取 JSON 块 |
 
 **实测锁定的 CLI 工程铁律**：
 1. 严禁把任务目录放在 `/tmp` 或 `$TMPDIR`（Codex `workspace-write` 实测沙箱放行 `[workdir, /tmp, $TMPDIR]`，仅对外部真实目录硬拦截）。
@@ -195,10 +204,12 @@ git -C "<repo>" remote remove origin
 {"ts":"2026-12-06T21:50:12+08:00","task_id":"task-abc123","transition_seq":7,"version":1,"stage":"review","event":"stage_blocked","summary":"发现 2 条 HIGH 问题，已达修订上限等待人工确认","task_status":"WAITING_USER","quality_status":"PENDING"}
 ```
 
-### 5.2 修订上限与调用预算（AC-08）
+### 5.2 修订上限、收敛复审与多维预算（AC-08）
 - `max_revisions` 默认 `2`，仅接受 `0`、`1`、`2`，设计与代码各自计数。
 - `max_agent_calls` 默认 `16`（正整数，任务初始化冻结），覆盖模型探测、设计/开发/评审及失败重试；本地 Git 与工程验证命令不占预算。
 - 每次 Agent 调用在启动预登记中持久占用 1 次额度，同一未完成修订的重试沿用修订轮次但重新消耗调用额度；已占额度在失败或中断后不回退；额度不足置 `WAITING_USER`，全部恢复入口沿用原计数。
+- **任务级 Token / 费用上限与单次护栏**：若配置 `max_task_tokens > 0` 或 `max_task_cost_usd > 0`，引擎在启动预登记与进入修订前汇总 `stage_history` 中已知（非 `null`）用量，达到上限立即记录 `budget_exhausted` 并置 `WAITING_USER`（不消耗新调用额度）；未知用量仍按 `null` 诚实保留，不参与猜测。各阶段执行使用 `stage_timeouts`（缺省回退 `stage_timeout_sec`），并向 Provider 透传 `AttemptBudget{MaxBudgetUSD, Effort}`。
+- **收敛型复审与非阻塞建议保留**：进入新一轮修订清空当前活跃 `evidence` 后，复审阶段从 `stage_history` 定位最近一轮 `NEEDS_FIX` 报告，向独立评审器注入上一轮未闭环阻塞项详情 JSON（不传递作者对话历史与自评），并要求优先核验旧阻塞项是否闭环、将非致命细节归入 `MEDIUM`/`LOW`；设计评审 Prompt 明确按设计粒度界定严重度。上一轮 `OPEN MEDIUM` 作为非阻塞参考透传至设计修订及初次 `dev` 阶段，不阻塞流转。
 
 ### 5.3 多变更安全恢复纯函数（AC-09 / AC-10）
 `task.md` 拆分计算 `TaskSpec`（剔除 `## Verification Command` 区块）与 `TestCmd`；恢复起点始终取 `min(FirstUnfinishedStage, earliest_invalidated_stage)`：

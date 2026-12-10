@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"fuga/internal/config"
@@ -28,6 +29,7 @@ type ClaudeReadOnlyAdapter struct {
 	binary          string
 	disallowedTools string
 	requestedModel  string
+	defaultBudget   AttemptBudget
 }
 
 func init() {
@@ -57,6 +59,10 @@ func newClaudeReadOnlyAdapterWithBinary(binary string, role Role, cfg config.Pro
 		binary:          binary,
 		disallowedTools: disallowed,
 		requestedModel:  strings.TrimSpace(cfg.Model),
+		defaultBudget: AttemptBudget{
+			MaxBudgetUSD: cfg.MaxBudgetUSD,
+			Effort:       strings.ToLower(strings.TrimSpace(cfg.Effort)),
+		},
 	}, nil
 }
 
@@ -86,8 +92,10 @@ func (c *ClaudeReadOnlyAdapter) Name() string { return "claude" }
 
 func (c *ClaudeReadOnlyAdapter) Capabilities() RoleCapabilities {
 	return RoleCapabilities{
-		CanWriteWorkspace: false,
-		CanReadOnlyReview: true,
+		CanWriteWorkspace:    false,
+		CanReadOnlyReview:    true,
+		SupportsMaxBudgetUSD: true,
+		SupportsEffort:       true,
 	}
 }
 
@@ -113,7 +121,7 @@ func (c *ClaudeReadOnlyAdapter) Probe(ctx context.Context, req ProbeRequest) (Mo
 		modelReq = c.requestedModel
 	}
 
-	args := buildClaudeArgs(c.disallowedTools, modelReq)
+	args := buildClaudeArgs(c.disallowedTools, modelReq, AttemptBudget{})
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
@@ -176,7 +184,8 @@ func (c *ClaudeReadOnlyAdapter) Run(ctx context.Context, req RunRequest) (RunRes
 		modelReq = c.requestedModel
 	}
 
-	args := buildClaudeArgs(c.disallowedTools, modelReq)
+	budget := resolveAttemptBudget(c.defaultBudget, req.Budget)
+	args := buildClaudeArgs(c.disallowedTools, modelReq, budget)
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
@@ -237,7 +246,7 @@ func (c *ClaudeReadOnlyAdapter) Run(ctx context.Context, req RunRequest) (RunRes
 	return result, nil
 }
 
-func buildClaudeArgs(disallowedTools, model string) []string {
+func buildClaudeArgs(disallowedTools, model string, budget AttemptBudget) []string {
 	args := []string{
 		"-p",
 		"--no-session-persistence",
@@ -247,7 +256,24 @@ func buildClaudeArgs(disallowedTools, model string) []string {
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	if budget.MaxBudgetUSD > 0 {
+		args = append(args, "--max-budget-usd", strconv.FormatFloat(budget.MaxBudgetUSD, 'f', -1, 64))
+	}
+	if effort := strings.ToLower(strings.TrimSpace(budget.Effort)); effort != "" {
+		args = append(args, "--effort", effort)
+	}
 	return args
+}
+
+func resolveAttemptBudget(base, override AttemptBudget) AttemptBudget {
+	out := base
+	if override.MaxBudgetUSD > 0 {
+		out.MaxBudgetUSD = override.MaxBudgetUSD
+	}
+	if eff := strings.ToLower(strings.TrimSpace(override.Effort)); eff != "" {
+		out.Effort = eff
+	}
+	return out
 }
 
 type claudeEnvelope struct {

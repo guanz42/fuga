@@ -13,11 +13,60 @@ import (
 )
 
 func TestReviewAdaptersStartFreshSessions(t *testing.T) {
-	codex := buildCodexExecArgs("read-only", "", "findings.json")
-	claude := buildClaudeArgs("Edit,Write,Bash", "")
+	codex := buildCodexExecArgs("read-only", "", "findings.json", AttemptBudget{})
+	claude := buildClaudeArgs("Edit,Write,Bash", "", AttemptBudget{})
 	if !slices.Contains(codex, "--ephemeral") || !slices.Contains(claude, "--no-session-persistence") ||
 		slices.Contains(codex, "resume") || slices.Contains(claude, "--resume") || slices.Contains(claude, "--continue") {
 		t.Fatalf("review must start fresh: codex=%v claude=%v", codex, claude)
+	}
+}
+
+func TestAttemptBudgetAndCapabilities(t *testing.T) {
+	devP, err := NewFromConfig(RoleDev, config.ProviderConfig{
+		CLI:    "codex",
+		Effort: "medium",
+	})
+	if err != nil {
+		t.Fatalf("codex dev: %v", err)
+	}
+	if !devP.Capabilities().SupportsEffort || devP.Capabilities().SupportsMaxBudgetUSD {
+		t.Fatalf("codex capabilities unexpected: %+v", devP.Capabilities())
+	}
+
+	revP, err := NewFromConfig(RoleReview, config.ProviderConfig{
+		CLI:          "claude",
+		MaxBudgetUSD: 2.5,
+		Effort:       "low",
+	})
+	if err != nil {
+		t.Fatalf("claude review: %v", err)
+	}
+	if !revP.Capabilities().SupportsEffort || !revP.Capabilities().SupportsMaxBudgetUSD {
+		t.Fatalf("claude capabilities unexpected: %+v", revP.Capabilities())
+	}
+
+	claudeArgs := buildClaudeArgs("Edit,Write,Bash", "sonnet", AttemptBudget{MaxBudgetUSD: 1.75, Effort: "medium"})
+	if !slices.Contains(claudeArgs, "--max-budget-usd") || !slices.Contains(claudeArgs, "1.75") {
+		t.Fatalf("claude args missing --max-budget-usd 1.75: %v", claudeArgs)
+	}
+	if !slices.Contains(claudeArgs, "--effort") || !slices.Contains(claudeArgs, "medium") {
+		t.Fatalf("claude args missing --effort medium: %v", claudeArgs)
+	}
+
+	codexArgs := buildCodexExecArgs("workspace-write", "gpt-6.2-sol", "out.md", AttemptBudget{MaxBudgetUSD: 3.0, Effort: "low"})
+	if !slices.Contains(codexArgs, "-c") || !slices.Contains(codexArgs, `model_reasoning_effort="low"`) {
+		t.Fatalf("codex args missing reasoning effort config: %v", codexArgs)
+	}
+	if slices.Contains(codexArgs, "--max-budget-usd") {
+		t.Fatalf("codex args must not emit unsupported --max-budget-usd: %v", codexArgs)
+	}
+
+	merged := resolveAttemptBudget(
+		AttemptBudget{MaxBudgetUSD: 2.0, Effort: "high"},
+		AttemptBudget{Effort: "low"},
+	)
+	if merged.MaxBudgetUSD != 2.0 || merged.Effort != "low" {
+		t.Fatalf("resolveAttemptBudget unexpected: %+v", merged)
 	}
 }
 

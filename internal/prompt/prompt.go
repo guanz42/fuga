@@ -8,15 +8,16 @@ import (
 
 // DesignInput holds inputs for rendering the initial or revised technical design prompt.
 type DesignInput struct {
-	TaskID           string
-	TaskSpec         string
-	DecisionMD       string
-	RepoTreeSummary  string
-	ExternalContext  string
-	DesignOutputPath string
-	PreviousDesign   string
-	OpenFindingsJSON string
-	RevisionRound    int
+	TaskID                  string
+	TaskSpec                string
+	DecisionMD              string
+	RepoTreeSummary         string
+	ExternalContext         string
+	DesignOutputPath        string
+	PreviousDesign          string
+	OpenFindingsJSON        string
+	NonBlockingFindingsJSON string
+	RevisionRound           int
 }
 
 // DesignReviewInput holds strictly independent inputs for rendering the design review prompt.
@@ -31,17 +32,20 @@ type DesignReviewInput struct {
 	DesignContent         string
 	ExpectedReviewerModel string
 	PriorOpenFindingIDs   []string
+	PriorOpenFindingsJSON string
+	RevisionRound         int
 }
 
 // DevInput holds inputs for rendering the initial implementation prompt.
 type DevInput struct {
-	TaskID          string
-	TaskSpec        string
-	DecisionMD      string
-	DesignMD        string
-	ExternalContext string
-	BaseSHA         string
-	HandoffPath     string
+	TaskID             string
+	TaskSpec           string
+	DecisionMD         string
+	DesignMD           string
+	DesignAdvisoryJSON string
+	ExternalContext    string
+	BaseSHA            string
+	HandoffPath        string
 }
 
 // CodeReviewInput holds strictly independent inputs for rendering the code review prompt.
@@ -58,6 +62,8 @@ type CodeReviewInput struct {
 	ExternalEvidence      string
 	ExpectedReviewerModel string
 	PriorOpenFindingIDs   []string
+	PriorOpenFindingsJSON string
+	RevisionRound         int
 }
 
 // FixInput holds inputs for rendering a bounded targeted code revision prompt.
@@ -127,6 +133,11 @@ func RenderDesign(in DesignInput) (string, error) {
 		sb.WriteString("## 5. 待解决的阻塞设计评审项（OPEN CRITICAL/HIGH）\n\n")
 		sb.WriteString(fenceBlock("json", strings.TrimSpace(in.OpenFindingsJSON)))
 		sb.WriteString("\n\n")
+		if adv := strings.TrimSpace(in.NonBlockingFindingsJSON); adv != "" && adv != "[]" {
+			sb.WriteString("## 6. 上一轮非阻塞改进参考（OPEN MEDIUM，酌情吸纳，勿过度扩写）\n\n")
+			sb.WriteString(fenceBlock("json", adv))
+			sb.WriteString("\n\n")
+		}
 	}
 
 	sb.WriteString("## 输出要求（必须严格遵守）\n\n")
@@ -191,7 +202,18 @@ func RenderDesignReview(in DesignReviewInput) (string, error) {
 	sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.DesignContent)))
 	sb.WriteString("\n\n")
 
-	if len(in.PriorOpenFindingIDs) > 0 {
+	if priorJSON := strings.TrimSpace(in.PriorOpenFindingsJSON); priorJSON != "" && priorJSON != "[]" {
+		if in.RevisionRound > 0 {
+			fmt.Fprintf(&sb, "### 4. 第 %d 轮复审：上一轮待核查的阻塞项（来自独立评审报告）\n\n", in.RevisionRound)
+		} else {
+			sb.WriteString("### 4. 上一轮待核查的阻塞项（来自独立评审报告）\n\n")
+		}
+		if len(in.PriorOpenFindingIDs) > 0 {
+			sb.WriteString("- 阻塞项 ID：" + strings.Join(in.PriorOpenFindingIDs, ", ") + "\n\n")
+		}
+		sb.WriteString(fenceBlock("json", priorJSON))
+		sb.WriteString("\n\n")
+	} else if len(in.PriorOpenFindingIDs) > 0 {
 		sb.WriteString("### 4. 上一轮待核查的阻塞项 ID（仅供参考，请基于当前设计独立复审）\n\n")
 		sb.WriteString("- " + strings.Join(in.PriorOpenFindingIDs, ", ") + "\n\n")
 	}
@@ -200,9 +222,17 @@ func RenderDesignReview(in DesignReviewInput) (string, error) {
 	sb.WriteString("## 评审规则（必须严格遵守）\n\n")
 	sb.WriteString("1. **只读不可篡改**：严禁修改 `design.md` 或仓库内任何文件。\n")
 	sb.WriteString("2. **证据优先**：每条问题必须给出具体章节/段落定位（`location.file` 必须填 `" + strings.TrimSpace(in.DesignPath) + "`，不可填代码文件路径，且至少提供 `section`、`paragraph` 或 `line` 之一），并引用需求约束、设计原文或仓库现有源码契约作为证据。\n")
-	sb.WriteString("3. **禁止凑数**：若无真实缺陷，输出完整 JSON 对象且 `\"findings\": []`。\n")
-	sb.WriteString("4. **严重度与状态**：严重度仅允许 `CRITICAL | HIGH | MEDIUM | LOW`；新发现 `status` 必须为 `\"OPEN\"`（不得自行填写 `\"IGNORED\"`）。\n")
-	sb.WriteString("5. **只输出合法 JSON**：不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `checkpoint_sha` 字段。\n\n")
+	sb.WriteString("3. **禁止凑数与过度细化**：若无真实阻塞缺陷，输出完整 JSON 对象且 `\"findings\": []`。设计评审审的是架构方向、关键契约与风险边界，不要把适合在代码实现和单元测试中收敛的局部细节拔高为阻塞项。\n")
+	sb.WriteString("4. **严重度定义（设计粒度）**：\n")
+	sb.WriteString("   - `CRITICAL`：违反架构/安全红线、数据损坏风险、与核心目标或强制约束根本冲突。\n")
+	sb.WriteString("   - `HIGH`：导致实现无法落地、必然引发接口/状态契约破坏或遗漏核心验收路径的实质性设计缺口。\n")
+	sb.WriteString("   - `MEDIUM`：实现阶段可细化的属性命名/错误文案/日志格式/非主路径优化或补充守卫建议（不阻塞设计进入开发）。\n")
+	sb.WriteString("   - `LOW`：局部清晰度、表述精简或轻微建议（不阻塞设计）。\n")
+	sb.WriteString("5. **状态与只输出合法 JSON**：严重度仅允许 `CRITICAL | HIGH | MEDIUM | LOW`；新发现 `status` 必须为 `\"OPEN\"`（不得自行填写 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `checkpoint_sha` 字段。\n")
+	if in.RevisionRound > 0 || len(in.PriorOpenFindingIDs) > 0 || (strings.TrimSpace(in.PriorOpenFindingsJSON) != "" && strings.TrimSpace(in.PriorOpenFindingsJSON) != "[]") {
+		sb.WriteString("6. **收敛复审纪律**：本轮为设计复审，请优先逐条核验上一轮阻塞项是否已在当前设计中闭环；仅当旧阻塞项仍未解决，或本轮修订引入了新的致命架构/契约缺陷时，才输出新的 `CRITICAL`/`HIGH`。其余细节改进统一标为 `MEDIUM` 或 `LOW`，避免每轮从零发散。\n")
+	}
+	sb.WriteString("\n")
 
 	sb.WriteString("## 输出格式（与当前 design_hash 精确绑定）\n\n")
 	schema := fmt.Sprintf(`{
@@ -259,6 +289,11 @@ func RenderDev(in DevInput) (string, error) {
 	if strings.TrimSpace(in.DesignMD) != "" {
 		sb.WriteString("## 3. 已通过评审的技术设计（design.md）\n\n")
 		sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.DesignMD)))
+		sb.WriteString("\n\n")
+	}
+	if adv := strings.TrimSpace(in.DesignAdvisoryJSON); adv != "" && adv != "[]" {
+		sb.WriteString("## 设计评审非阻塞建议（MEDIUM，实现与测试时顺手留意）\n\n")
+		sb.WriteString(fenceBlock("json", adv))
 		sb.WriteString("\n\n")
 	}
 	if external := strings.TrimSpace(in.ExternalContext); external != "" {
@@ -344,7 +379,18 @@ func RenderCodeReview(in CodeReviewInput) (string, error) {
 		sb.WriteString("\n\n")
 		priorSection++
 	}
-	if len(in.PriorOpenFindingIDs) > 0 {
+	if priorJSON := strings.TrimSpace(in.PriorOpenFindingsJSON); priorJSON != "" && priorJSON != "[]" {
+		if in.RevisionRound > 0 {
+			fmt.Fprintf(&sb, "### %d. 第 %d 轮复审：上一轮待核查的阻塞项（来自独立评审报告）\n\n", priorSection, in.RevisionRound)
+		} else {
+			fmt.Fprintf(&sb, "### %d. 上一轮待核查的阻塞项（来自独立评审报告）\n\n", priorSection)
+		}
+		if len(in.PriorOpenFindingIDs) > 0 {
+			sb.WriteString("- 阻塞项 ID：" + strings.Join(in.PriorOpenFindingIDs, ", ") + "\n\n")
+		}
+		sb.WriteString(fenceBlock("json", priorJSON))
+		sb.WriteString("\n\n")
+	} else if len(in.PriorOpenFindingIDs) > 0 {
 		fmt.Fprintf(&sb, "### %d. 上一轮待核查的阻塞项 ID（请独立验证当前快照是否已修复）\n\n", priorSection)
 		sb.WriteString("- " + strings.Join(in.PriorOpenFindingIDs, ", ") + "\n\n")
 	}
@@ -358,7 +404,11 @@ func RenderCodeReview(in CodeReviewInput) (string, error) {
 	sb.WriteString("   - `HIGH`：边界条件错误、破坏现有接口/契约、重要回归、错误吞没导致静默失败。\n")
 	sb.WriteString("   - `MEDIUM`：非主路径缺陷、状态不一致风险、明显的资源泄漏或可维护性隐患。\n")
 	sb.WriteString("   - `LOW`：局部清晰度或轻微优化（不阻塞交付）。\n")
-	sb.WriteString("5. **状态与只输出合法 JSON**：新发现 `status` 必须为 `\"OPEN\"`（不得自行标 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `design_hash` 字段。\n\n")
+	sb.WriteString("5. **状态与只输出合法 JSON**：新发现 `status` 必须为 `\"OPEN\"`（不得自行标 `\"IGNORED\"`）；不要在 JSON 之外输出任何寒暄、解释或总结文字；严禁包含 `design_hash` 字段。\n")
+	if in.RevisionRound > 0 || len(in.PriorOpenFindingIDs) > 0 || (strings.TrimSpace(in.PriorOpenFindingsJSON) != "" && strings.TrimSpace(in.PriorOpenFindingsJSON) != "[]") {
+		sb.WriteString("6. **收敛复审纪律**：本轮为代码复审，请优先独立核验上一轮阻塞项是否已修复，并重点检查本轮修复引入的新回归；非关键的风格或局部建议标为 `MEDIUM`/`LOW`，避免无休止扩大阻塞范围。\n")
+	}
+	sb.WriteString("\n")
 
 	sb.WriteString("## 输出格式（与当前 checkpoint_sha 精确绑定）\n\n")
 	schema := fmt.Sprintf(`{

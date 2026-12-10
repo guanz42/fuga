@@ -97,8 +97,8 @@ func (e *Engine) runDesignStage(
 ) (string, error) {
 	repoDir := filepath.Join(taskDir, "repo")
 
-	// Capture previous design and open blocking findings before version bump (when revising).
-	var prevDesign, openFindingsJSON string
+	// Capture previous design and review findings before version bump (when revising).
+	var prevDesign, openFindingsJSON, nonBlockingFindingsJSON string
 	revRound := st.PendingDesignRevision
 	if allocateRevision && revRound == 0 {
 		revRound = st.DesignRevisionCount + 1
@@ -119,7 +119,11 @@ func (e *Engine) runDesignStage(
 			}
 		}
 		if st.Evidence.DesignReview != nil && st.Evidence.DesignReview.ReportPath != "" {
-			openFindingsJSON = extractOpenFindingsJSON(filepath.Join(taskDir, st.Evidence.DesignReview.ReportPath), st, state.StageDesignReview, st.Evidence.DesignReview)
+			reportPath := filepath.Join(taskDir, st.Evidence.DesignReview.ReportPath)
+			openFindingsJSON = extractOpenFindingsJSON(reportPath, st, state.StageDesignReview, st.Evidence.DesignReview)
+			nonBlockingFindingsJSON = extractMediumFindingsJSON(reportPath)
+		} else {
+			_, openFindingsJSON, nonBlockingFindingsJSON = loadPriorReviewContext(taskDir, st, state.StageDesignReview)
 		}
 	}
 
@@ -127,6 +131,7 @@ func (e *Engine) runDesignStage(
 		stage:              state.StageDesign,
 		consumeAgentBudget: true,
 		allocateDesignRev:  allocateRevision,
+		cfg:                &cfg,
 	})
 	if err != nil {
 		return "", err
@@ -144,14 +149,15 @@ func (e *Engine) runDesignStage(
 	attemptOutPath := filepath.Join(attemptDir, "design.md")
 
 	renderedPrompt, err := prompt.RenderDesign(prompt.DesignInput{
-		TaskID:           st.TaskID,
-		TaskSpec:         taskSpec,
-		DecisionMD:       decisionMD,
-		ExternalContext:  loadPreContextPrompt(taskDir, *st),
-		DesignOutputPath: designRelPath,
-		PreviousDesign:   prevDesign,
-		OpenFindingsJSON: openFindingsJSON,
-		RevisionRound:    revRound,
+		TaskID:                  st.TaskID,
+		TaskSpec:                taskSpec,
+		DecisionMD:              decisionMD,
+		ExternalContext:         loadPreContextPrompt(taskDir, *st),
+		DesignOutputPath:        designRelPath,
+		PreviousDesign:          prevDesign,
+		OpenFindingsJSON:        openFindingsJSON,
+		NonBlockingFindingsJSON: nonBlockingFindingsJSON,
+		RevisionRound:           revRound,
 	})
 	if err != nil {
 		clearActiveProcess(st)
@@ -159,7 +165,7 @@ func (e *Engine) runDesignStage(
 		return "", err
 	}
 
-	sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StageTimeoutSec)*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageDesign))
 	defer cancel()
 
 	startedAt := e.opts.Now()
@@ -171,6 +177,7 @@ func (e *Engine) runDesignStage(
 		AttemptID:      attemptID,
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.DevProvider.Model,
+		Budget:         stageAttemptBudget(cfg, state.StageDesign, cfg.DevProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
 	})
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
@@ -297,6 +304,7 @@ func (e *Engine) runDesignReviewStage(
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageDesignReview,
 		consumeAgentBudget: true,
+		cfg:                &cfg,
 	})
 	if err != nil {
 		return "", err
@@ -322,10 +330,7 @@ func (e *Engine) runDesignReviewStage(
 		return "", err
 	}
 
-	var priorOpen []string
-	if st.Evidence.DesignReview != nil {
-		priorOpen = st.Evidence.DesignReview.BlockingFindingIDs
-	}
+	priorOpen, priorOpenJSON, _ := loadPriorReviewContext(taskDir, st, state.StageDesignReview)
 
 	renderedPrompt, err := prompt.RenderDesignReview(prompt.DesignReviewInput{
 		TaskID:                st.TaskID,
@@ -337,6 +342,8 @@ func (e *Engine) runDesignReviewStage(
 		DesignContent:         string(designBytes),
 		ExpectedReviewerModel: st.Models.Review.ActualModel,
 		PriorOpenFindingIDs:   priorOpen,
+		PriorOpenFindingsJSON: priorOpenJSON,
+		RevisionRound:         st.DesignRevisionCount,
 	})
 	if err != nil {
 		clearActiveProcess(st)
@@ -347,7 +354,7 @@ func (e *Engine) runDesignReviewStage(
 	reportAbsPath := filepath.Join(attemptDir, "design-review.json")
 	reportRelPath, _ := filepath.Rel(taskDir, reportAbsPath)
 
-	sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StageTimeoutSec)*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageDesignReview))
 	defer cancel()
 
 	startedAt := e.opts.Now()
@@ -359,6 +366,7 @@ func (e *Engine) runDesignReviewStage(
 		AttemptID:      attemptID,
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.ReviewProvider.Model,
+		Budget:         stageAttemptBudget(cfg, state.StageDesignReview, cfg.ReviewProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
 	})
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
@@ -492,11 +500,11 @@ func (e *Engine) handleDesignReviewBlocking(
 		_ = e.commitState(taskDir, st, "stage_blocked", state.StageDesignReview, msg)
 		return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
 	}
-	if st.AgentCallsUsed >= st.MaxAgentCalls {
+	if msg := checkTaskBudget(cfg, st); msg != "" {
 		st.TaskStatus = state.TaskWaitingUser
-		msg := fmt.Sprintf("agent call budget exhausted (%d/%d) before design revision", st.AgentCallsUsed, st.MaxAgentCalls)
-		_ = e.commitState(taskDir, st, "budget_exhausted", state.StageDesignReview, msg)
-		return "", newBlockedErr(CodeBudgetExhausted, msg, nil)
+		fullMsg := msg + " before design revision"
+		_ = e.commitState(taskDir, st, "budget_exhausted", state.StageDesignReview, fullMsg)
+		return "", newBlockedErr(CodeBudgetExhausted, fullMsg, nil)
 	}
 	return e.runDesignStage(ctx, taskDir, st, cfg, true)
 }
@@ -520,8 +528,12 @@ func (e *Engine) runDevOrFixStage(
 		revRound = st.CodeRevisionCount + 1
 	}
 	var openFindingsJSON string
-	if revRound > 0 && st.Evidence.CodeReview != nil && st.Evidence.CodeReview.ReportPath != "" {
-		openFindingsJSON = extractOpenFindingsJSON(filepath.Join(taskDir, st.Evidence.CodeReview.ReportPath), st, state.StageReview, st.Evidence.CodeReview)
+	if revRound > 0 {
+		if st.Evidence.CodeReview != nil && st.Evidence.CodeReview.ReportPath != "" {
+			openFindingsJSON = extractOpenFindingsJSON(filepath.Join(taskDir, st.Evidence.CodeReview.ReportPath), st, state.StageReview, st.Evidence.CodeReview)
+		} else {
+			_, openFindingsJSON, _ = loadPriorReviewContext(taskDir, st, state.StageReview)
+		}
 	}
 
 	needsPreContext := !st.EnableDesignStage && revRound == 0 && st.Evidence.PreContextRenderedPath == ""
@@ -535,6 +547,7 @@ func (e *Engine) runDevOrFixStage(
 		stage:              state.StageDev,
 		consumeAgentBudget: true,
 		allocateCodeRev:    allocateRevision,
+		cfg:                &cfg,
 	})
 	if err != nil {
 		return "", err
@@ -546,10 +559,13 @@ func (e *Engine) runDevOrFixStage(
 		_ = e.saveStateOnly(taskDir, st)
 		return "", err
 	}
-	var designMD string
+	var designMD, designAdvisoryJSON string
 	if st.EnableDesignStage && st.ActiveDesignPath != "" {
 		if data, rerr := os.ReadFile(filepath.Join(taskDir, st.ActiveDesignPath)); rerr == nil {
 			designMD = string(data)
+		}
+		if revRound == 0 && st.Evidence.DesignReview != nil && st.Evidence.DesignReview.ReportPath != "" {
+			designAdvisoryJSON = extractMediumFindingsJSON(filepath.Join(taskDir, st.Evidence.DesignReview.ReportPath))
 		}
 	}
 
@@ -575,13 +591,14 @@ func (e *Engine) runDevOrFixStage(
 		})
 	} else {
 		renderedPrompt, err = prompt.RenderDev(prompt.DevInput{
-			TaskID:          st.TaskID,
-			TaskSpec:        taskSpec,
-			DecisionMD:      decisionMD,
-			DesignMD:        designMD,
-			ExternalContext: externalContext,
-			BaseSHA:         st.BaseSHA,
-			HandoffPath:     handoffRelPath,
+			TaskID:             st.TaskID,
+			TaskSpec:           taskSpec,
+			DecisionMD:         decisionMD,
+			DesignMD:           designMD,
+			DesignAdvisoryJSON: designAdvisoryJSON,
+			ExternalContext:    externalContext,
+			BaseSHA:            st.BaseSHA,
+			HandoffPath:        handoffRelPath,
 		})
 	}
 	if err != nil {
@@ -590,7 +607,7 @@ func (e *Engine) runDevOrFixStage(
 		return "", err
 	}
 
-	sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StageTimeoutSec)*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageDev))
 	defer cancel()
 
 	startedAt := e.opts.Now()
@@ -602,6 +619,7 @@ func (e *Engine) runDevOrFixStage(
 		AttemptID:      attemptID,
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.DevProvider.Model,
+		Budget:         stageAttemptBudget(cfg, state.StageDev, cfg.DevProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
 	})
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
@@ -739,10 +757,7 @@ func (e *Engine) runCodeReviewStage(
 		handoffMD = string(data)
 	}
 
-	var priorOpen []string
-	if st.Evidence.CodeReview != nil {
-		priorOpen = st.Evidence.CodeReview.BlockingFindingIDs
-	}
+	priorOpen, priorOpenJSON, _ := loadPriorReviewContext(taskDir, st, state.StageReview)
 
 	renderedPrompt, err := prompt.RenderCodeReview(prompt.CodeReviewInput{
 		TaskID:                st.TaskID,
@@ -756,6 +771,8 @@ func (e *Engine) runCodeReviewStage(
 		ExternalEvidence:      externalEvidence,
 		ExpectedReviewerModel: st.Models.Review.ActualModel,
 		PriorOpenFindingIDs:   priorOpen,
+		PriorOpenFindingsJSON: priorOpenJSON,
+		RevisionRound:         st.CodeRevisionCount,
 	})
 	if err != nil {
 		return "", err
@@ -764,6 +781,7 @@ func (e *Engine) runCodeReviewStage(
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              state.StageReview,
 		consumeAgentBudget: true,
+		cfg:                &cfg,
 	})
 	if err != nil {
 		return "", err
@@ -773,7 +791,7 @@ func (e *Engine) runCodeReviewStage(
 	reportAbsPath := filepath.Join(attemptDir, "findings.json")
 	reportRelPath, _ := filepath.Rel(taskDir, reportAbsPath)
 
-	sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StageTimeoutSec)*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageReview))
 	defer cancel()
 
 	startedAt := e.opts.Now()
@@ -785,6 +803,7 @@ func (e *Engine) runCodeReviewStage(
 		AttemptID:      attemptID,
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.ReviewProvider.Model,
+		Budget:         stageAttemptBudget(cfg, state.StageReview, cfg.ReviewProvider),
 		OnStart:        e.makeOnStart(taskDir, st),
 	})
 	if finishErr := e.finishTrackedAttempt(taskDir, st, runErr); finishErr != nil {
@@ -907,11 +926,11 @@ func (e *Engine) handleCodeReviewBlocking(
 		_ = e.commitState(taskDir, st, "stage_blocked", state.StageReview, msg)
 		return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
 	}
-	if st.AgentCallsUsed >= st.MaxAgentCalls {
+	if msg := checkTaskBudget(cfg, st); msg != "" {
 		st.TaskStatus = state.TaskWaitingUser
-		msg := fmt.Sprintf("agent call budget exhausted (%d/%d) before code revision", st.AgentCallsUsed, st.MaxAgentCalls)
-		_ = e.commitState(taskDir, st, "budget_exhausted", state.StageReview, msg)
-		return "", newBlockedErr(CodeBudgetExhausted, msg, nil)
+		fullMsg := msg + " before code revision"
+		_ = e.commitState(taskDir, st, "budget_exhausted", state.StageReview, fullMsg)
+		return "", newBlockedErr(CodeBudgetExhausted, fullMsg, nil)
 	}
 	return e.runDevOrFixStage(ctx, taskDir, st, cfg, true)
 }
@@ -965,7 +984,7 @@ func (e *Engine) runTestStage(
 	stdoutPath := filepath.Join(attemptDir, "test-stdout.log")
 	stderrPath := filepath.Join(attemptDir, "test-stderr.log")
 
-	sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StageTimeoutSec)*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageTest))
 	defer cancel()
 
 	startedAt := e.opts.Now()
@@ -1208,6 +1227,111 @@ func extractOpenFindingsJSON(reportAbsPath string, st *state.TaskState, stage st
 		return "[]"
 	}
 	return string(out)
+}
+
+func extractMediumFindingsJSON(reportAbsPath string) string {
+	data, err := os.ReadFile(reportAbsPath)
+	if err != nil {
+		return ""
+	}
+	var rep validator.ReviewReport
+	if err := json.Unmarshal([]byte(validator.ExtractJSONText(string(data))), &rep); err != nil {
+		return ""
+	}
+	var advisory []validator.Finding
+	for _, f := range rep.Findings {
+		if strings.EqualFold(f.Severity, validator.SeverityMedium) && f.Status == validator.StatusOpen {
+			advisory = append(advisory, f)
+		}
+	}
+	if len(advisory) == 0 {
+		return ""
+	}
+	out, err := json.MarshalIndent(advisory, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+// loadPriorReviewContext locates the most recent blocking review report for stage even after
+// version allocation cleared active st.Evidence, so re-review prompts always receive prior
+// open blocking findings for convergent verification.
+func loadPriorReviewContext(taskDir string, st *state.TaskState, stage string) (ids []string, openJSON string, mediumJSON string) {
+	var reportRelPath, attemptID, targetHash string
+	switch stage {
+	case state.StageDesignReview:
+		if st.Evidence.DesignReview != nil && st.Evidence.DesignReview.ReportPath != "" {
+			reportRelPath = st.Evidence.DesignReview.ReportPath
+			attemptID = st.Evidence.DesignReview.AttemptID
+			targetHash = st.Evidence.DesignReview.TargetHash
+		}
+	case state.StageReview:
+		if st.Evidence.CodeReview != nil && st.Evidence.CodeReview.ReportPath != "" {
+			reportRelPath = st.Evidence.CodeReview.ReportPath
+			attemptID = st.Evidence.CodeReview.AttemptID
+			targetHash = st.Evidence.CodeReview.TargetHash
+		}
+	}
+	if reportRelPath == "" {
+		for i := len(st.StageHistory) - 1; i >= 0; i-- {
+			rec := st.StageHistory[i]
+			if rec.Stage != stage || rec.ReportPath == "" {
+				continue
+			}
+			if rec.Result == state.StageResultNeedsFix {
+				reportRelPath = rec.ReportPath
+				attemptID = rec.AttemptID
+				break
+			}
+			if rec.Result == state.StageResultPassed {
+				// Last completed review for this stage already passed cleanly; no prior blocking items.
+				return nil, "", ""
+			}
+		}
+	}
+	if reportRelPath == "" {
+		return nil, "", ""
+	}
+	reportAbsPath := filepath.Join(taskDir, reportRelPath)
+	data, err := os.ReadFile(reportAbsPath)
+	if err != nil {
+		return nil, "", ""
+	}
+	var rep validator.ReviewReport
+	if err := json.Unmarshal([]byte(validator.ExtractJSONText(string(data))), &rep); err != nil {
+		return nil, "", ""
+	}
+	if targetHash == "" {
+		if stage == state.StageDesignReview {
+			targetHash = rep.DesignHash
+		} else {
+			targetHash = rep.CheckpointSHA
+		}
+	}
+	var open []validator.Finding
+	for _, f := range rep.Findings {
+		if validator.IsBlockingSeverity(f.Severity) && f.Status != validator.StatusFixed && f.Status != validator.StatusRejected {
+			if !st.HasIgnoredFinding(stage, targetHash, attemptID, f.ID) {
+				ids = append(ids, f.ID)
+				open = append(open, f)
+			}
+		}
+	}
+	if len(open) > 0 {
+		if out, err := json.MarshalIndent(open, "", "  "); err == nil {
+			openJSON = string(out)
+		}
+	}
+	mediumJSON = extractMediumFindingsJSON(reportAbsPath)
+	return ids, openJSON, mediumJSON
+}
+
+func stageAttemptBudget(cfg config.Config, stage string, provCfg config.ProviderConfig) provider.AttemptBudget {
+	return provider.AttemptBudget{
+		MaxBudgetUSD: provCfg.MaxBudgetUSD,
+		Effort:       cfg.StageEffort(stage, provCfg.Effort),
+	}
 }
 
 func readTaskSpecAndDecision(taskDir string) (string, string, error) {

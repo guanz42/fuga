@@ -524,15 +524,47 @@ type attemptPrep struct {
 	consumeAgentBudget bool
 	allocateDesignRev  bool
 	allocateCodeRev    bool
+	cfg                *config.Config
+}
+
+func taskUsageTotals(history []state.StageRecord) (tokens int64, cost float64) {
+	for _, rec := range history {
+		if rec.TokensUsed != nil {
+			tokens += *rec.TokensUsed
+		}
+		if rec.CostUSD != nil {
+			cost += *rec.CostUSD
+		}
+	}
+	return tokens, cost
+}
+
+func checkTaskBudget(cfg config.Config, st *state.TaskState) string {
+	if st.AgentCallsUsed >= st.MaxAgentCalls {
+		return fmt.Sprintf("agent call budget exhausted (%d/%d)", st.AgentCallsUsed, st.MaxAgentCalls)
+	}
+	if cfg.MaxTaskTokens > 0 || cfg.MaxTaskCostUSD > 0 {
+		tokens, cost := taskUsageTotals(st.StageHistory)
+		if cfg.MaxTaskTokens > 0 && tokens >= cfg.MaxTaskTokens {
+			return fmt.Sprintf("task token budget exhausted (%d/%d)", tokens, cfg.MaxTaskTokens)
+		}
+		if cfg.MaxTaskCostUSD > 0 && cost >= cfg.MaxTaskCostUSD {
+			return fmt.Sprintf("task cost budget exhausted ($%.4f/$%.4f)", cost, cfg.MaxTaskCostUSD)
+		}
+	}
+	return ""
 }
 
 // beginTrackedAttempt atomically checks budget/revision caps and persists LAUNCHING + boot_id + attempt_id
 // BEFORE launching any external subprocess (AC-08, AC-09, TECH_DESIGN §3.2 & §5.2).
 func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep attemptPrep) (string, error) {
+	effectiveCfg := e.cfg
+	if prep.cfg != nil {
+		effectiveCfg = *prep.cfg
+	}
 	if prep.consumeAgentBudget {
-		if st.AgentCallsUsed >= st.MaxAgentCalls {
+		if msg := checkTaskBudget(effectiveCfg, st); msg != "" {
 			st.TaskStatus = state.TaskWaitingUser
-			msg := fmt.Sprintf("agent call budget exhausted (%d/%d)", st.AgentCallsUsed, st.MaxAgentCalls)
 			_ = e.commitState(taskDir, st, "budget_exhausted", prep.stage, msg)
 			return "", newBlockedErr(CodeBudgetExhausted, msg, nil)
 		}
@@ -661,6 +693,7 @@ func (e *Engine) runTrackedProbe(
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              stageLabel,
 		consumeAgentBudget: true,
+		cfg:                &cfg,
 	})
 	if err != nil {
 		return provider.ModelIdentity{}, err

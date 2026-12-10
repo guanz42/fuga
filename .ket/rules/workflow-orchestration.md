@@ -27,7 +27,7 @@ summary: "顺序阶段编排、Bug/功能模板、双评审有界修订、人工
 | `bug-review-open` | `template=bug`, `gate=review_open` | 仅当有效 `findings.json` 仍有 OPEN 的 `CRITICAL/HIGH`，且 `code_revision_count < max_revisions` 时自动定向修复；修复后创建新 checkpoint 并重新评审。`max_revisions` 只接受 `0/1/2`，默认 `2`。 | `docs/PRD.md` FR-07、`docs/TECH_DESIGN.md` §5.2 |
 | `bug-review-clear` | `template=bug`, `gate=review_clear` | 在冻结 checkpoint 上执行工程验证，验证前后核对工作区一致性；通过后重建并比对 `candidate.patch` 的 Tree SHA，再生成 `delivery.md`。只有当前评审、非零真实用例验证与补丁重建证据齐全才可 `PASSED`。 | `docs/PRD.md` FR-09/FR-11、`docs/TECH_DESIGN.md` §4.3 |
 | `bug-revision-exhausted` | `template=bug`, `gate=revision_exhausted` | 达到 `max_revisions` 后仍有 OPEN 的 `CRITICAL/HIGH` 时立即暂停为 `WAITING_USER`，绝不执行第 3 轮自动修订；`status`、人工 `ignore` 与 `export` 仍可用。 | `docs/PRD.md` FR-07/FR-10、`AGENTS.md` 安全底线 |
-| `bug-budget-exhausted` | `template=bug`, `gate=budget_exhausted` | `agent_calls_used == max_agent_calls` 时不再启动任何模型探测、生成、评审或重试，暂停为 `WAITING_USER` 并展示剩余额度；本地 Git、验证命令、状态查看与导出不占模型额度。 | `docs/TECH_DESIGN.md` §5.2 |
+| `bug-budget-exhausted` | `template=bug`, `gate=budget_exhausted` | `agent_calls_used == max_agent_calls`，或累计已知用量达到配置的 `max_task_tokens`/`max_task_cost_usd` 时，不再启动任何模型探测、生成、评审或重试，暂停为 `WAITING_USER` 并记录 `budget_exhausted`；本地 Git、验证命令、状态查看与导出不占模型额度。 | `docs/TECH_DESIGN.md` §5.2 |
 | `feature-review-open` | `template=feature`, `gate=review_open` | 先完成 `design.md` 与绑定 `design_hash` 的异构设计评审；设计评审仍有阻塞时按 `design_revision_count < max_revisions` 定向修订。进入代码阶段后，代码评审阻塞按 `bug-review-open` 相同规则处理。 | `docs/PRD.md` FR-02/FR-07、`docs/TECH_DESIGN.md` §5.2 |
 | `feature-review-clear` | `template=feature`, `gate=review_clear` | 设计评审无阻塞后默认自动进入 `dev`（支持可选 `--pause-after-design` 暂停等待人工审阅）；人工修改 `decision.md` 或 `design.md` 后通过 `fuga resume` 触发复审。代码阶段完成后与 Bug 模板相同：同快照验证、补丁 Tree SHA 校验与交付。 | `docs/PRD.md` 第 3 节、`docs/TECH_DESIGN.md` §4、[Q-002](../questions/Q-002.md) |
 | `feature-revision-exhausted` | `template=feature`, `gate=revision_exhausted` | 设计与代码分别计数并分别受 `max_revisions` 约束；任一阶段耗尽仍阻塞即 `WAITING_USER`，不得用另一阶段的剩余额度越过上限。 | `docs/PRD.md` FR-07、AC-08 |
@@ -43,6 +43,7 @@ summary: "顺序阶段编排、Bug/功能模板、双评审有界修订、人工
 - **退出码优先级：** 参数、配置或安全拦截返回 `2`，优先于质量失败或阻塞暂停的 `1`。
 - **设计评审通过后的流转边界：** 启用设计阶段且有效 `design-review.json` 无 OPEN 阻塞项时，`fuga run` 默认自动继续进入 `dev`；仅当显式启用 `--pause-after-design` 时暂停 `WAITING_USER` 等待人工确认（见 [Q-002](../questions/Q-002.md)）。
 - **内置 `go test` 非零用例判定边界：** `go test -json` 与 `go test -v` 按具名通过记录累计精确非零数；普通 `go test ./...`（无 `-v`/`-json`）在排除 `[no test files]`、`[no tests to run]` 与 `testing: warning: no tests to run` 后出现至少一个通过包行时，记 `ExecutedConfirmed=true`、`ExecutedCount=null`；若需严格识别全 `t.Skip`，应使用 `-v`/`-json` 或配置 `test_evidence_regex`（见 [Q-003](../questions/Q-003.md)）。
+- **收敛型复审与设计评审粒度：** 修订递增版本并清空活跃 `evidence` 后，设计/代码复审仍从 `stage_history` 读取最近一轮 `NEEDS_FIX` 报告并向独立评审器注入未闭环阻塞项详情（保持盲审独立性，不传作者对话历史），要求优先核验旧阻塞项是否闭环；设计评审按架构与契约粒度定义严重度，避免把实现细节拔高为阻塞项，上一轮 `OPEN MEDIUM` 作为非阻塞建议透传至设计修订或初次 `dev` 阶段。
 - 远程入口的鉴权、异步执行和卡片规则见[远程控制](remote-control.md)。
 
 ## 跨能力约束

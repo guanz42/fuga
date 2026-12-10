@@ -26,6 +26,7 @@ type CodexAdapter struct {
 	role           Role
 	sandbox        string
 	requestedModel string
+	defaultBudget  AttemptBudget
 }
 
 func init() {
@@ -65,6 +66,10 @@ func newCodexAdapterWithBinary(binary string, role Role, cfg config.ProviderConf
 		role:           role,
 		sandbox:        sb,
 		requestedModel: strings.TrimSpace(cfg.Model),
+		defaultBudget: AttemptBudget{
+			MaxBudgetUSD: cfg.MaxBudgetUSD,
+			Effort:       strings.ToLower(strings.TrimSpace(cfg.Effort)),
+		},
 	}, nil
 }
 
@@ -72,8 +77,10 @@ func (c *CodexAdapter) Name() string { return "codex" }
 
 func (c *CodexAdapter) Capabilities() RoleCapabilities {
 	return RoleCapabilities{
-		CanWriteWorkspace: true,
-		CanReadOnlyReview: true,
+		CanWriteWorkspace:    true,
+		CanReadOnlyReview:    true,
+		SupportsMaxBudgetUSD: false,
+		SupportsEffort:       true,
 	}
 }
 
@@ -101,7 +108,7 @@ func (c *CodexAdapter) Probe(ctx context.Context, req ProbeRequest) (ModelIdenti
 	}
 
 	outPath := filepath.Join(attemptDir, "probe-output.txt")
-	args := buildCodexExecArgs("read-only", modelReq, outPath)
+	args := buildCodexExecArgs("read-only", modelReq, outPath, AttemptBudget{})
 	stdoutPath := filepath.Join(attemptDir, "stdout.log")
 	stderrPath := filepath.Join(attemptDir, "stderr.log")
 
@@ -172,7 +179,8 @@ func (c *CodexAdapter) Run(ctx context.Context, req RunRequest) (RunResult, erro
 		return RunResult{}, fmt.Errorf("codex run: create output dir: %w", err)
 	}
 
-	args := buildCodexExecArgs(c.sandbox, modelReq, outPath)
+	budget := resolveAttemptBudget(c.defaultBudget, req.Budget)
+	args := buildCodexExecArgs(c.sandbox, modelReq, outPath, budget)
 	stdoutPath := filepath.Join(req.AttemptDir, "stdout.log")
 	stderrPath := filepath.Join(req.AttemptDir, "stderr.log")
 
@@ -225,10 +233,13 @@ func (c *CodexAdapter) Run(ctx context.Context, req RunRequest) (RunResult, erro
 	return result, nil
 }
 
-func buildCodexExecArgs(sandbox, model, outPath string) []string {
+func buildCodexExecArgs(sandbox, model, outPath string, budget AttemptBudget) []string {
 	args := []string{"exec", "-s", sandbox, "--ephemeral"}
 	if model != "" {
 		args = append(args, "-m", model)
+	}
+	if effort := strings.ToLower(strings.TrimSpace(budget.Effort)); effort != "" {
+		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 	}
 	args = append(args, "-o", outPath, "-")
 	return args

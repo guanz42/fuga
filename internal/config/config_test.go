@@ -536,3 +536,108 @@ func TestValidateAllowedRepos(t *testing.T) {
 		t.Errorf("project .fuga.json with remote.allowed_repos should be rejected (Q-008), got: %v", err)
 	}
 }
+
+func TestBudgetAndEffortConfigMergeAndValidation(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	repoDir := filepath.Join(base, "repo")
+	tmpDir := filepath.Join(base, "tmpdir")
+	for _, d := range []string{filepath.Join(homeDir, ".fuga"), repoDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("TMPDIR", tmpDir)
+
+	globalJSON := `{
+  "max_task_tokens": 2000000,
+  "max_task_cost_usd": 8.5,
+  "stage_timeout_sec": 600,
+  "stage_timeouts": {
+    "design-review": 300
+  },
+  "stage_efforts": {
+    "design-review": "low"
+  },
+  "dev_provider": {
+    "cli": "codex",
+    "effort": "high"
+  },
+  "review_provider": {
+    "cli": "claude",
+    "max_budget_usd": 2.0,
+    "effort": "medium"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".fuga", "config.json"), []byte(globalJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	projJSON := `{
+  "stage_timeouts": {
+    "dev": 900
+  },
+  "stage_efforts": {
+    "review": "medium"
+  },
+  "review_provider": {
+    "max_budget_usd": 1.5
+  }
+}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(projJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load merged budget config: %v", err)
+	}
+	if cfg.MaxTaskTokens != 2000000 || cfg.MaxTaskCostUSD != 8.5 {
+		t.Fatalf("task budgets = (%d, %v), want (2000000, 8.5)", cfg.MaxTaskTokens, cfg.MaxTaskCostUSD)
+	}
+	if got := cfg.StageTimeout("design-review").Seconds(); got != 300 {
+		t.Fatalf("StageTimeout(design-review) = %v, want 300", got)
+	}
+	if got := cfg.StageTimeout("dev").Seconds(); got != 900 {
+		t.Fatalf("StageTimeout(dev) = %v, want 900", got)
+	}
+	if got := cfg.StageTimeout("test").Seconds(); got != 600 {
+		t.Fatalf("StageTimeout(test) fallback = %v, want 600", got)
+	}
+	if got := cfg.StageEffort("design-review", cfg.ReviewProvider.Effort); got != "low" {
+		t.Fatalf("StageEffort(design-review) = %q, want low", got)
+	}
+	if got := cfg.StageEffort("design", cfg.DevProvider.Effort); got != "high" {
+		t.Fatalf("StageEffort(design) fallback = %q, want high", got)
+	}
+	if cfg.ReviewProvider.MaxBudgetUSD != 1.5 || cfg.ReviewProvider.Effort != "medium" {
+		t.Fatalf("ReviewProvider merged unexpectedly: %+v", cfg.ReviewProvider)
+	}
+
+	// Invalid bounds must fail validation.
+	badCases := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"negative tokens", func(c *Config) { c.MaxTaskTokens = -1 }, "max_task_tokens"},
+		{"negative cost", func(c *Config) { c.MaxTaskCostUSD = -0.1 }, "max_task_cost_usd"},
+		{"unknown timeout stage", func(c *Config) { c.StageTimeouts = map[string]int{"bogus": 60} }, "stage_timeouts"},
+		{"zero timeout value", func(c *Config) { c.StageTimeouts = map[string]int{"dev": 0} }, "stage_timeouts"},
+		{"effort on test stage", func(c *Config) { c.StageEfforts = map[string]string{"test": "low"} }, "stage_efforts"},
+		{"invalid effort value", func(c *Config) { c.StageEfforts = map[string]string{"review": "extreme"} }, "stage_efforts"},
+		{"negative provider budget", func(c *Config) { c.ReviewProvider.MaxBudgetUSD = -1 }, "review_provider.max_budget_usd"},
+		{"invalid provider effort", func(c *Config) { c.DevProvider.Effort = "max" }, "dev_provider.effort"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mutate(&c)
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate(%s) = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}

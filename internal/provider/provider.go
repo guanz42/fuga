@@ -22,8 +22,17 @@ const (
 
 // RoleCapabilities declares the verified execution boundaries supported by a provider adapter.
 type RoleCapabilities struct {
-	CanWriteWorkspace bool
-	CanReadOnlyReview bool
+	CanWriteWorkspace    bool
+	CanReadOnlyReview    bool
+	SupportsMaxBudgetUSD bool
+	SupportsEffort       bool
+}
+
+// AttemptBudget carries provider-agnostic per-attempt guardrails and reasoning effort.
+// Adapters map supported fields to native CLI flags and leave unsupported fields to engine guards.
+type AttemptBudget struct {
+	MaxBudgetUSD float64
+	Effort       string
 }
 
 // ModelIdentity captures the model identity verified from trusted runtime metadata.
@@ -61,6 +70,7 @@ type RunRequest struct {
 	AttemptID      string
 	Prompt         string
 	RequestedModel string
+	Budget         AttemptBudget
 	OnStart        func(pid, pgid int) error
 }
 
