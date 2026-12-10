@@ -44,12 +44,15 @@ type CommandConfig struct {
 // CommandHandler authorizes, deduplicates, parses, and dispatches inbound Feishu remote commands
 // per docs/TECH_DESIGN.md §8.2 and R-AC-06.
 type CommandHandler struct {
-	allowedOpenIDs map[string]struct{}
-	allowedChatIDs map[string]struct{}
-	deduper        serve.EventDeduper
-	svc            serve.CommandService
-	reply          ReplyFunc
-	replyCard      ReplyCardFunc
+	allowedOpenIDs     map[string]struct{}
+	allowedChatIDs     map[string]struct{}
+	deduper            serve.EventDeduper
+	svc                serve.CommandService
+	reply              ReplyFunc
+	replyCard          ReplyCardFunc
+	menuChatRestricted bool
+	menuPushCard       PushCardFunc
+	menuTracker        serve.AsyncTracker
 }
 
 // SetCardReply configures the interactive card reply callback used by commands such as `new`.
@@ -74,11 +77,12 @@ func NewCommandHandler(cfg CommandConfig, deduper serve.EventDeduper, svc serve.
 		}
 	}
 	return &CommandHandler{
-		allowedOpenIDs: openSet,
-		allowedChatIDs: chatSet,
-		deduper:        deduper,
-		svc:            svc,
-		reply:          reply,
+		allowedOpenIDs:     openSet,
+		allowedChatIDs:     chatSet,
+		deduper:            deduper,
+		svc:                svc,
+		reply:              reply,
+		menuChatRestricted: len(cfg.AllowedChatIDs) > 0,
 	}
 }
 
@@ -660,8 +664,7 @@ func splitShellTokens(s string) ([]string, error) {
 	return tokens, nil
 }
 
-// BuildEventDispatcher builds a Feishu SDK EventDispatcher wired to h for im.message.receive_v1
-// and optionally to cardHandler for card.action.trigger interactive card button callbacks.
+// BuildEventDispatcher registers Feishu text messages, configured bot menu pushes, and optional card actions.
 func BuildEventDispatcher(h *CommandHandler, cardHandlers ...*CardActionHandler) *dispatcher.EventDispatcher {
 	disp := dispatcher.NewEventDispatcher("", "").OnP2MessageReceiveV1(func(ctx context.Context, ev *larkim.P2MessageReceiveV1) error {
 		if h == nil || ev == nil || ev.Event == nil || ev.Event.Message == nil {
@@ -698,6 +701,9 @@ func BuildEventDispatcher(h *CommandHandler, cardHandlers ...*CardActionHandler)
 		}
 		return nil
 	})
+	if h != nil && h.menuPushCard != nil {
+		disp.OnCustomizedEvent("application.bot.menu_v6", h.handleSDKBotMenu)
+	}
 	if len(cardHandlers) > 0 && cardHandlers[0] != nil {
 		ch := cardHandlers[0]
 		disp.OnP2CardActionTrigger(func(ctx context.Context, ev *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {

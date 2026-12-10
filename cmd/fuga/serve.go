@@ -148,6 +148,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			feishu.NewSDKReplyFunc(sdkClient),
 		)
 		cmdHandler.SetCardReply(feishu.NewSDKReplyCardFunc(sdkClient))
+		cmdHandler.SetMenuCardPush(feishu.NewSDKPushCardFunc(sdkClient), actions.Jobs())
 		cardHandler := feishu.NewCardActionHandler(
 			cmdCfg,
 			srv.Watcher(),

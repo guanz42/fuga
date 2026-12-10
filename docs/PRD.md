@@ -131,11 +131,11 @@ flowchart TD
 | 编号 | 需求 | 说明 |
 | :--- | :--- | :--- |
 | **C-FR-01** | 状态感知卡片按钮渲染 | 按 `TaskStatus`、`QualityStatus` 与 `CandidateAvailable` 渲染操作按钮：`WAITING_USER`/`FAILED` 显示 `Resume`；存在候选快照时，`COMPLETED` 且通过（`PASSED`/`ACCEPTED_WITH_RISKS`）显示 `Export`，未通过或未完成显示带飞书原生 `confirm` 二次弹窗的 `强制导出 (--force)`；`RUNNING` 态不渲染写按钮。 |
-| **C-FR-02** | 长连接 `card.action.trigger` 回调接入 | 边缘适配层在同一 WebSocket 长连接上同时注册文本消息与 `card.action.trigger` 卡片回调（提取 `Action.Value` 与 `Action.FormValue`），免公网回调服务器（SDK 选型见 [TECH_DESIGN.md](TECH_DESIGN.md) §1、§8.2）。 |
+| **C-FR-02** | 长连接事件与卡片回调接入 | 边缘适配层在同一 WebSocket 长连接上注册 `im.message.receive_v1` 文本消息、`application.bot.menu_v6` 菜单事件与 `card.action.trigger` 卡片回调（提取 `Action.Value` 与 `Action.FormValue`），免公网回调服务器（SDK 选型见 [TECH_DESIGN.md](TECH_DESIGN.md) §1、§8.2）。 |
 | **C-FR-03** | 陈旧卡片防误触 | 按钮与阻塞忽略表单提交载荷绑定发卡时的 `task_id`、`transition_seq`、`fuga_action`（及 `force`）。回调前比对最新 `state.json`，若 `current.TransitionSeq != cardSeq`，拒绝写操作并返回过期 `Toast`，同时回刷移除该旧卡片按钮与表单。 |
 | **C-FR-04** | 3 秒响应与原卡片回刷 | `Resume` 在回调内完成前置锁/守卫校验后同步返回 `Toast` 并回刷原卡片；`Export` 与 `create_task` 在 `1500ms` 短同步窗口内完成则同步返回终态 `Toast` + 更新卡片，超时未完先返回进行中 `Toast` 与锁定卡片，完成后异步更新原卡片（失败降级补发文本消息），纳入优雅停机等待。 |
-| **C-FR-05** | 对称安全链与防重放 | 卡片回调严格按序执行：`HasProcessedEvent(event_id)` → `allowed_open_ids`（空即 Fail-Closed 拒绝）→ 可选 `allowed_chat_ids` → 表单必填项/旧卡预检（不消费 `event_id`）→ `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。未授权点击仅返回错误 `Toast`、不改原卡片、不泄密，并在本地日志打印 `open_id`/`chat_id`。 |
-| **C-FR-06** | 移动端表单建单（`new` / `create_task`） | 仅基于全局 `~/.fuga/config.json` 中 `remote.allowed_repos` 白名单别名弹出交互表单卡片（仓库别名、流程模板、目标、可选 `FUGA_TARGET_FILES`）；严禁传入任意路径或项目级声明 `remote.allowed_repos`；提交后同步 `engine.Init`、异步 `engine.Run` 并替换表单为结果卡片防重复建单。 |
+| **C-FR-05** | 入站鉴权与防重放 | 卡片回调依次执行 `HasProcessedEvent(event_id)` → `allowed_open_ids`（空即 Fail-Closed 拒绝）→ 可选 `allowed_chat_ids` → 表单必填项/旧卡预检（不消费 `event_id`）→ `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。未授权点击仅返回错误 `Toast`、不改原卡片、不泄密，并在本地日志打印 `open_id`/`chat_id`。菜单事件只接受精确键 `new`，要求非空 `event_id`、点击者 `open_id` 命中用户白名单、`allowed_chat_ids` 为空且有可选仓库。守卫拒绝仅记本地诊断，通过后在受管后台任务中 `ClaimEvent` 并发卡。 |
+| **C-FR-06** | 移动端表单建单（`new` / `create_task`） | 点击「新建任务」推送事件菜单，机器人向点击者单聊主动发送一张表单卡片，聊天中只新增该卡片。手动 `new` / `新建` 也可打开表单。表单含仓库别名、流程模板、目标和可选 `FUGA_TARGET_FILES`，仓库选项仅来自全局 `remote.allowed_repos`。严禁传入任意路径或由项目级配置声明仓库白名单；提交通过校验后同步 `engine.Init`、异步 `engine.Run` 并替换表单为结果卡片防重复建单。 |
 | **C-FR-07** | 阻塞卡片内嵌忽略表单（`ignore`） | 非 `RUNNING` 且存在阻塞项时，阻塞卡片内嵌 `select_static` + 原因输入框的忽略表单（单阻塞项自动预选）；提交后原地刷新最新 `transition_seq` 与剩余阻塞项，清空后自动移除表单并保留一键 `Resume` 按钮。 |
 
 ---
@@ -218,6 +218,6 @@ flowchart TD
 - **C-AC-03（安全链与防重放）**：空 `allowed_open_ids`、非白名单操作者或非白名单会话全部拒绝且仅返错误 `Toast`、不改原卡片；相同 `event_id`（含重启后）不重复执行；表单必填项缺失时不消费 `event_id`。
 - **C-AC-04（`Resume`/`Export`/`CreateTask` 回调与 3s 超时兜底）**：`Resume` 同步返受理 `Toast` + 更新卡片；快速 `Export` / `CreateTask` 同步返终态 `Toast` + 更新卡片；慢速操作在 `1500ms` 窗口内返进行中 `Toast` 并锁定卡片，完成后异步更新原卡片/降级发文本，并纳入优雅停机等待。
 - **C-AC-05（架构与依赖边界）**：边缘层飞书依赖严格遵守 ADR-002，自动化边界测试 `TestArchitectureAndDependencyBoundaries` 全绿。
-- **C-AC-06（真实飞书联调）**：飞书后台开通 `card.action.trigger` 长连接回调后，真实客户端完成 `new` 表单建单、阻塞卡片内嵌表单忽略、`Resume` 与 `Export --force`（确认弹窗）全闭环。
+- **C-AC-06（真实飞书联调）**：发布「新建任务」推送事件菜单并开通 `card.action.trigger` 长连接回调后，在真实客户端点击菜单，确认单聊只新增一张机器人表单，提交后核对任务创建与原卡回刷。另验证手动 `new`、阻塞卡片内嵌表单忽略、`Resume` 与 `Export --force`（确认弹窗）。
 - **C-AC-07（白名单仓库建单与 HTTP API）**：`remote.allowed_repos` 校验别名格式、大小写去重、波浪号展开与目录存在，且项目级 `.fuga.json` 仍拒绝 `remote`（Q-008）；`POST /api/tasks` 执行认证与 CSRF 校验，继承目标仓 `.fuga.json` 且锁死 `RunsRoot`，返回 `202 Accepted`。
 - **C-AC-08（阻塞卡片连续忽略与一键恢复）**：忽略多条阻塞项中的一条后原卡片原地刷新最新 `transition_seq` 与剩余选项；忽略最后一条后自动移除忽略表单并保留最新 `transition_seq` 的可用 `Resume` 按钮。

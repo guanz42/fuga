@@ -356,10 +356,10 @@ func ComputeQualityStatus(ev QualityEvidence) string {
   - 新建任务表单卡片（`BuildCreateTaskCard`，`fuga_create_form`）：包含 `repo_alias`（单仓自动预选）、`mode`（`feature` / `feature_design` / `bug`）、`goal`、`target_files` 与提交按钮（`{"fuga_action":"create_task"}`）；
   - 阻塞卡片内嵌忽略表单（`fuga_ignore_form`）：当 `actionNote == ""`、`len(Blocking) > 0` 且 `TaskStatus != "RUNNING"` 时，在按钮行下方渲染 `hr` 与 `form`，含 `finding_target`（值 `attempt_id|finding_id`，单条阻塞自动预选）、`reason` 与提交按钮（`{"fuga_action":"ignore","task_id":"...","transition_seq":"<N>"}`）；原正文仍保留 `finding_id` 与 `attempt_id` 兼容文本 `ignore`。
 
-### 8.2 入站文本指令与卡片回调安全链
-同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中同时挂载 `OnP2MessageReceiveV1` 与 `OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）：
+### 8.2 入站文本指令、卡片回调与菜单事件安全链
+同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中注册 `OnP2MessageReceiveV1`、`OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）及 `OnCustomizedEvent("application.bot.menu_v6", ...)`。菜单处理器只解码鉴权与去重所需字段，以兼容平台事件样例中的字符串 `timestamp`。该版本的 `OnP2BotMenuV6` 将此字段解码为整数。 [Lark 菜单事件样例](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/bot-v3/bot-customized-menu)
 
-1. **统一安全守卫顺序**：
+1. **文本指令与卡片回调的安全守卫顺序**：
    - `HasProcessedEvent(event_id)` 幂等防重放预检；
    - `allowed_open_ids` 白名单校验（**空即 Fail-Closed 全拒绝**，含只读 `list`/`status`/`repos` 与 `new`）；
    - 可选 `allowed_chat_ids` 会话校验（未授权点击仅返错误 `Toast`、**不改原卡片、不泄密**，并在本地 `slog` 打印 `open_id`/`chat_id` 便于首次配置白名单）；
@@ -372,6 +372,9 @@ func ComputeQualityStatus(ev QualityEvidence) string {
    - `ignore`：同步调用 `Ignore` 后重读任务详情原地刷新原卡片——仍有阻塞项时更新为最新 `transition_seq` 与剩余下拉项，全部清空时自动去掉忽略表单并保留最新 `transition_seq` 的一键 `Resume` 按钮；
    - `resume`：同步完成 `StartResume` 前置校验，返回 `Toast` 并回刷原卡片（移除按钮、附加结果 note）；
    - `export`：在受管异步 goroutine（随 `SIGTERM` 优雅等待）中执行，回调主路径等待 `1500ms` 同步窗口（互斥锁协调切换防止边界竞态）：窗口内完成则直接返回终态 `Toast` + 更新卡片；超时未完先返回「已受理导出」`Toast` 与进行中卡片，后台完成后异步调用 `Im.Message.Patch` 回刷原卡片（Patch 失败则降级补发文本结果消息）。
+4. **菜单推送建单表单（`application.bot.menu_v6`）**：精确匹配 `event.event_key == "new"`，校验非空 `header.event_id` 和 `event.operator.operator_id.open_id`，并检查 `allowed_open_ids` 与仓库别名。事件缺少 `chat_id`，所以 `allowed_chat_ids` 非空时 Fail-Closed 拒绝并记录启动诊断。
+   - 由 `ActionService.Jobs()` 受理后台任务，事件回调随即结束，由 SDK 应答。停机时若任务未受理，记录事件 ID 并结束。后台任务调用 `Watcher.ClaimEvent` 原子落盘，去重或落盘失败时结束处理。
+   - 认领成功后复用 `BuildCreateTaskCard` 和现有 REST 客户端，按点击者 `open_id` 发送 `interactive` 消息。发卡命令随服务停机取消。出站失败记录事件 ID 和可用的飞书错误码，保留认领记录。用户提交后走独立鉴权的 `create_task` 卡片回调。
 
 ---
 

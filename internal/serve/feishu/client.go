@@ -84,15 +84,45 @@ func (c *CardNotifier) SendAndTrack(ctx context.Context, n serve.Notification) (
 	if err != nil {
 		return "", err
 	}
+	return sendInteractiveCard(
+		ctx,
+		c.client,
+		receiveIDTypeFor(targetID),
+		targetID,
+		content,
+	)
+}
+
+// NewSDKPushCardFunc sends interactive cards to the clicking user's bot conversation.
+func NewSDKPushCardFunc(client *lark.Client) PushCardFunc {
+	return func(ctx context.Context, openID, cardJSON string) error {
+		_, err := sendInteractiveCard(
+			ctx,
+			client,
+			receiveIDTypeOpenID,
+			openID,
+			cardJSON,
+		)
+		return err
+	}
+}
+
+func sendInteractiveCard(
+	ctx context.Context,
+	client *lark.Client,
+	receiveType string,
+	receiveID string,
+	content string,
+) (string, error) {
 	req := larkim.NewCreateMessageReqBuilder().
-		ReceiveIdType(receiveIDTypeFor(targetID)).
+		ReceiveIdType(receiveType).
 		Body(&larkim.CreateMessageReqBody{
-			ReceiveId: buildStrPtr(targetID),
+			ReceiveId: buildStrPtr(receiveID),
 			MsgType:   buildStrPtr(larkim.MsgTypeInteractive),
 			Content:   buildStrPtr(content),
 		}).
 		Build()
-	resp, err := c.client.Im.Message.Create(ctx, req)
+	resp, err := client.Im.Message.Create(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("feishu: send card: %w", err)
 	}

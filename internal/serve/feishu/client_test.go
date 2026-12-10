@@ -144,10 +144,11 @@ func TestNewLongConnValidation(t *testing.T) {
 }
 
 // fakeHTTPClient mocks larkcore.HttpClient by dispatching canned responses on request path,
-// letting CardNotifier.Notify be exercised offline (no real network).
+// letting card delivery be exercised offline.
 type fakeHTTPClient struct {
-	code int    // biz code returned by the message-create endpoint
-	msg  string // biz msg
+	code          int    // biz code returned by the message-create endpoint
+	msg           string // biz msg
+	inspectCreate func(*http.Request)
 }
 
 func (f *fakeHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -158,6 +159,9 @@ func (f *fakeHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		strings.Contains(req.URL.Path, "tenant_access_token"):
 		body = `{"code":0,"msg":"ok","app_access_token":"a-token","tenant_access_token":"t-token","expire":7200}`
 	case strings.Contains(req.URL.Path, "/im/v1/messages"):
+		if f.inspectCreate != nil {
+			f.inspectCreate(req)
+		}
 		body = `{"code":` + strconv.Itoa(f.code) + `,"msg":"` + f.msg + `","data":{"message_id":"om_x"}}`
 	default:
 		status = 404
@@ -171,15 +175,32 @@ func (f *fakeHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func TestCardNotifierNotifyOffline(t *testing.T) {
-	t.Run("success", func(t *testing.T) {
+func TestCardNotifierOffline(t *testing.T) {
+	t.Run("progress tracks the originating conversation", func(t *testing.T) {
+		api := &fakeHTTPClient{msg: "ok", inspectCreate: func(req *http.Request) {
+			defer req.Body.Close()
+			var body struct {
+				ReceiveID string `json:"receive_id"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if gotType := req.URL.Query().Get("receive_id_type"); gotType != "open_id" || body.ReceiveID != "ou_origin" {
+				t.Errorf("recipient = %s (%s), want ou_origin (open_id)", body.ReceiveID, gotType)
+			}
+		}}
 		cn := &CardNotifier{
-			client:      lark.NewClient("app", "secret", lark.WithHttpClient(&fakeHTTPClient{code: 0, msg: "ok"})),
+			client:      newLarkClientWithHTTPClient("app", "secret", api),
 			receiveID:   "oc_chat",
 			receiveType: receiveIDTypeChatID,
 		}
-		if err := cn.Notify(context.Background(), serve.Notification{TaskID: "t1", Event: "stage_blocked", TransitionSeq: 2, TaskStatus: "WAITING_USER"}); err != nil {
-			t.Fatalf("Notify success path returned error: %v", err)
+		id, err := cn.SendAndTrack(context.Background(), serve.Notification{
+			TaskID:       "t1",
+			TargetChatID: "ou_origin",
+			DeliveryMode: serve.DeliveryModeProgress,
+		})
+		if err != nil || id != "om_x" {
+			t.Fatalf("SendAndTrack = %q, %v, want om_x and no error", id, err)
 		}
 	})
 
