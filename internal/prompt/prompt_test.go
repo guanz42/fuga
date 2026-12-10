@@ -66,7 +66,7 @@ func TestRenderAllFiveStagesAndRequiredValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderDev failed: %v", err)
 	}
-	for _, want := range []string{"1111aaaa", "v1/handoff.md", "## 1. 实现目标及对应验收项", "## 5. 已知问题及未解决风险"} {
+	for _, want := range []string{"1111aaaa", "v1/handoff.md", "测试克制", "## 1. 实现目标及对应验收项", "## 5. 已知问题及未解决风险"} {
 		if !strings.Contains(devPrompt, want) {
 			t.Errorf("RenderDev missing %q", want)
 		}

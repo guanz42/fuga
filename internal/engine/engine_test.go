@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -64,19 +63,51 @@ func (f *fakeProvider) Run(ctx context.Context, req provider.RunRequest) (provid
 	}, nil
 }
 
+var suiteWorkRoot string
+
+func TestMain(m *testing.M) {
+	// Preserve warm Go build cache before redirecting HOME for isolated test runs.
+	if os.Getenv("GOCACHE") == "" {
+		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+			_ = os.Setenv("GOCACHE", filepath.Join(cacheDir, "go-build"))
+		}
+	}
+	root, err := os.MkdirTemp("", "fuga-engine-suite-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create engine test suite root: %v\n", err)
+		os.Exit(1)
+	}
+	homeDir := filepath.Join(root, "home")
+	sysTmp := filepath.Join(root, "systmp")
+	suiteWorkRoot = filepath.Join(root, "cases")
+	for _, d := range []string{homeDir, sysTmp, suiteWorkRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", d, err)
+			_ = os.RemoveAll(root)
+			os.Exit(1)
+		}
+	}
+	_ = os.Setenv("HOME", homeDir)
+	_ = os.Setenv("TMPDIR", sysTmp)
+	code := m.Run()
+	_ = os.RemoveAll(root)
+	os.Exit(code)
+}
+
 func setupEngineEnv(t *testing.T) (origRepo, baseSHA string, cfg config.Config) {
 	t.Helper()
-	base := t.TempDir()
+	base, err := os.MkdirTemp(suiteWorkRoot, "case-")
+	if err != nil {
+		t.Fatalf("mkdirtemp case: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	homeDir := filepath.Join(base, "home")
 	origRepo = filepath.Join(base, "orig-repo")
-	tmpDir := filepath.Join(base, "tmpdir")
-	for _, d := range []string{homeDir, origRepo, tmpDir} {
+	for _, d := range []string{homeDir, origRepo} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("TMPDIR", tmpDir)
 
 	runGit := func(args ...string) string {
 		t.Helper()
@@ -119,9 +150,9 @@ func setupEngineEnv(t *testing.T) (origRepo, baseSHA string, cfg config.Config) 
 	return origRepo, baseSHA, cfg
 }
 
-var (
-	promptSHAExtractRe  = regexp.MustCompile("目标 Checkpoint SHA`?：?\\s*`([0-9a-f]{40})`")
-	promptHashExtractRe = regexp.MustCompile("目标 Design Hash（SHA-256）\\*\\*：`([0-9a-f]{64})`")
+const (
+	fastPlainTestCmd   = `printf 'ok  \tsample\t0.001s\n'`
+	fastVerboseTestCmd = `printf '=== RUN   TestDiv\n--- PASS: TestDiv (0.00s)\nPASS\nok  \tsample\t0.001s\n'`
 )
 
 func extractCheckpointFromPrompt(t *testing.T, p string) string {
@@ -231,6 +262,7 @@ func newTestEngine(cfg config.Config, dev, rev provider.Provider, extra ...func(
 }
 
 func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	const decision = "# Decision\nKeep integer division.\n"
 
@@ -263,7 +295,7 @@ func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
 		Template:        "bug",
 		Goal:            "Fix division by zero",
 		DecisionContent: decision,
-		TestCmd:         "go test -v ./...",
+		TestCmd:         fastVerboseTestCmd,
 	})
 	if err != nil {
 		t.Fatalf("Init: %v", err)
@@ -304,6 +336,7 @@ func TestBugTemplateNormalLoopOneFixAndPass(t *testing.T) {
 }
 
 func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	cfg.Hooks.PreContext = []config.HookSpec{{Name: "design-context", Cmd: "echo design-context-marker"}}
 
@@ -384,7 +417,7 @@ func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {
 		EnableDesignStage: true,
 		PauseAfterDesign:  true,
 		Goal:              "Feature requiring human design sign-off",
-		TestCmd:           "go test ./...",
+		TestCmd:           fastPlainTestCmd,
 	}); err != nil {
 		t.Fatalf("Init pause: %v", err)
 	}
@@ -398,6 +431,7 @@ func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {
 }
 
 func TestBoundedRevisionsZeroAndTwoAndBudgetExhaustion(t *testing.T) {
+	t.Parallel()
 	// 1. max_revisions = 2: reviewer keeps reporting HIGH -> must stop at code_revision_count == 2, never run round 3.
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	cfg.MaxRevisions = 2
@@ -411,7 +445,7 @@ func TestBoundedRevisionsZeroAndTwoAndBudgetExhaustion(t *testing.T) {
 		return makeCodeReviewJSON("deepseek-v4.1-flash", sha, true), nil
 	})
 	eng := newTestEngine(cfg, dev, rev)
-	if _, err := eng.Init(InitRequest{TaskID: "T-CAP-2", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "cap2", TestCmd: "go test ./..."}); err != nil {
+	if _, err := eng.Init(InitRequest{TaskID: "T-CAP-2", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "cap2", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := eng.Run(context.Background(), "T-CAP-2")
@@ -434,7 +468,7 @@ func TestBoundedRevisionsZeroAndTwoAndBudgetExhaustion(t *testing.T) {
 		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), true), nil
 	})
 	eng0 := newTestEngine(cfg0, dev0, rev0)
-	if _, err := eng0.Init(InitRequest{TaskID: "T-CAP-0", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "cap0", TestCmd: "go test ./..."}); err != nil {
+	if _, err := eng0.Init(InitRequest{TaskID: "T-CAP-0", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "cap0", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	st0, err0 := eng0.Run(context.Background(), "T-CAP-0")
@@ -454,7 +488,7 @@ func TestBoundedRevisionsZeroAndTwoAndBudgetExhaustion(t *testing.T) {
 		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), true), nil
 	})
 	engB := newTestEngine(cfgB, devB, revB)
-	if _, err := engB.Init(InitRequest{TaskID: "T-BUDGET", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "budget", TestCmd: "go test ./..."}); err != nil {
+	if _, err := engB.Init(InitRequest{TaskID: "T-BUDGET", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "budget", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	stB, errB := engB.Run(context.Background(), "T-BUDGET")
@@ -468,6 +502,7 @@ func TestBoundedRevisionsZeroAndTwoAndBudgetExhaustion(t *testing.T) {
 }
 
 func TestBudgetRetainedAfterProbeAndRetryExhaustion(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	for _, budget := range []int{1, 5} {
 		t.Run(fmt.Sprint(budget), func(t *testing.T) {
@@ -505,6 +540,7 @@ func TestBudgetRetainedAfterProbeAndRetryExhaustion(t *testing.T) {
 }
 
 func TestDesignRevisionLimitNeverStartsImplementation(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	for _, limit := range []int{0, 1, 2} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
@@ -542,6 +578,7 @@ func TestDesignRevisionLimitNeverStartsImplementation(t *testing.T) {
 }
 
 func TestBidirectionalTamperDetectionAndRestore(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
 	// 1. Code reviewer tampers with repo/ -> invalidated, tamper.diff saved, repo restored clean.
@@ -554,7 +591,7 @@ func TestBidirectionalTamperDetectionAndRestore(t *testing.T) {
 		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), false), nil
 	})
 	eng := newTestEngine(cfg, dev, rev)
-	if _, err := eng.Init(InitRequest{TaskID: "T-TAMPER-CODE", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "code tamper", TestCmd: "go test ./..."}); err != nil {
+	if _, err := eng.Init(InitRequest{TaskID: "T-TAMPER-CODE", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "code tamper", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := eng.Run(context.Background(), "T-TAMPER-CODE")
@@ -584,7 +621,7 @@ func TestBidirectionalTamperDetectionAndRestore(t *testing.T) {
 		return makeDesignReviewJSON("deepseek-v4.1-flash", extractDesignHashFromPrompt(t, req.Prompt), "v1/design.md", false), nil
 	})
 	engD := newTestEngine(cfg, devD, revD)
-	if _, err := engD.Init(InitRequest{TaskID: "T-TAMPER-DES", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "feature", EnableDesignStage: true, Goal: "design tamper", TestCmd: "go test ./..."}); err != nil {
+	if _, err := engD.Init(InitRequest{TaskID: "T-TAMPER-DES", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "feature", EnableDesignStage: true, Goal: "design tamper", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	stD, errD := engD.Run(context.Background(), "T-TAMPER-DES")
@@ -601,6 +638,7 @@ func TestBidirectionalTamperDetectionAndRestore(t *testing.T) {
 }
 
 func TestModelAdmissionAndRuntimeDriftIsolation(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
 	// 1. Read-only provider assigned as Dev rejected at Init with exit code 2.
@@ -658,7 +696,7 @@ func TestModelAdmissionAndRuntimeDriftIsolation(t *testing.T) {
 		},
 	}
 	engDrift := newTestEngine(cfg, driftDev, standardRevProvider(nil))
-	if _, err := engDrift.Init(InitRequest{TaskID: "T-DRIFT", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "drift", TestCmd: "go test ./..."}); err != nil {
+	if _, err := engDrift.Init(InitRequest{TaskID: "T-DRIFT", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "drift", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	stDrift, errDrift := engDrift.Run(context.Background(), "T-DRIFT")
@@ -676,6 +714,7 @@ func TestModelAdmissionAndRuntimeDriftIsolation(t *testing.T) {
 }
 
 func TestVerificationTrackedDistTamperAndZeroTests(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
 	// 1. Verification command modifies tracked file under dist/* (in ignore_build_globs!) and exits 0 -> MUST FAIL and preserve diff.
@@ -733,6 +772,7 @@ func TestVerificationTrackedDistTamperAndZeroTests(t *testing.T) {
 }
 
 func TestTaskLockContentionFailClosedLeavesStateUntouched(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	eng := newTestEngine(cfg, standardDevProvider(nil), standardRevProvider(nil))
 	if _, err := eng.Init(InitRequest{
@@ -741,7 +781,7 @@ func TestTaskLockContentionFailClosedLeavesStateUntouched(t *testing.T) {
 		BaseSHA:  baseSHA,
 		Template: "bug",
 		Goal:     "lock test",
-		TestCmd:  "go test ./...",
+		TestCmd:  fastPlainTestCmd,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -770,12 +810,12 @@ func TestTaskLockContentionFailClosedLeavesStateUntouched(t *testing.T) {
 		t.Fatalf("lock contention must never modify state.json or events.jsonl")
 	}
 
-	// Verify Release does NOT unlink task.lock.
+	// Verify Release does NOT unlink task.lock and lock metadata JSON preserves boot_id.
 	if err := lock.Release(); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	if _, err := os.Stat(LockPath(taskDir)); err != nil {
-		t.Fatalf("task.lock must never be unlinked on Release: %v", err)
+	if lockRaw, err := os.ReadFile(LockPath(taskDir)); err != nil || !strings.Contains(string(lockRaw), `"boot_id"`) {
+		t.Fatalf("task.lock must remain with boot_id metadata after Release: %q, err=%v", string(lockRaw), err)
 	}
 }
 
@@ -870,15 +910,8 @@ func TestParseTestEvidenceParsers(t *testing.T) {
 
 func intPtr(v int) *int { return &v }
 
-// Verify JSON marshaling of LockMetadata stays stable.
-func TestLockMetadataJSON(t *testing.T) {
-	b, err := json.Marshal(LockMetadata{PID: 42, Command: "run", StartedAt: "2026-12-05T10:00:00+08:00", BootID: "boot-1"})
-	if err != nil || !strings.Contains(string(b), `"boot_id":"boot-1"`) {
-		t.Fatalf("unexpected LockMetadata JSON: %s err=%v", string(b), err)
-	}
-}
-
 func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	cfg.StageTimeouts = map[string]int{
 		state.StageDesignReview: 12,
@@ -942,7 +975,7 @@ func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) 
 			switch call {
 			case 1:
 				// Design review v1: 1 HIGH + 1 MEDIUM
-				hash := extractPromptHash(t, req.Prompt, "目标 Design Hash")
+				hash := extractDesignHashFromPrompt(t, req.Prompt)
 				out := fmt.Sprintf(`{"reviewer_model":"claude-model","design_hash":%q,"summary":"needs fix","findings":[`+
 					`{"id":"D-001","severity":"HIGH","location":{"file":"v1/design.md","section":"## 接口契约与状态变更","paragraph":"1"},"claim":"design-v1-blocking-claim","evidence":"missing contract","suggestion":"add contract","status":"OPEN"},`+
 					`{"id":"D-002","severity":"MEDIUM","location":{"file":"v1/design.md","section":"## 总体架构与数据流","paragraph":"1"},"claim":"design-v1-medium-advisory","evidence":"boundary test","suggestion":"update boundary test","status":"OPEN"}`+
@@ -956,14 +989,14 @@ func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) 
 				designReviewV2Budget = req.Budget
 				designReviewDeadline = time.Until(dl)
 				mu.Unlock()
-				hash := extractPromptHash(t, req.Prompt, "目标 Design Hash")
+				hash := extractDesignHashFromPrompt(t, req.Prompt)
 				out := fmt.Sprintf(`{"reviewer_model":"claude-model","design_hash":%q,"summary":"passed with advisory","findings":[`+
 					`{"id":"D-003","severity":"MEDIUM","location":{"file":"v2/design.md","section":"## 验收映射与测试策略","paragraph":"1"},"claim":"dev-stage-medium-advisory","evidence":"note for dev","suggestion":"remember test","status":"OPEN"}`+
 					`]}`, hash)
 				return provider.RunResult{Identity: id, OutputText: out}, nil
 			case 3:
 				// Code review v2: 1 HIGH
-				sha := extractPromptHash(t, req.Prompt, "目标 Checkpoint SHA")
+				sha := extractCheckpointFromPrompt(t, req.Prompt)
 				out := fmt.Sprintf(`{"reviewer_model":"claude-model","checkpoint_sha":%q,"summary":"code needs fix","findings":[`+
 					`{"id":"F-001","severity":"HIGH","location":{"file":"calc.go","line":3},"claim":"code-v2-blocking-claim","evidence":"missing doc","suggestion":"add comment","status":"OPEN"}`+
 					`]}`, sha)
@@ -974,7 +1007,7 @@ func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) 
 				codeReviewV3Prompt = req.Prompt
 				codeReviewV3Budget = req.Budget
 				mu.Unlock()
-				sha := extractPromptHash(t, req.Prompt, "目标 Checkpoint SHA")
+				sha := extractCheckpointFromPrompt(t, req.Prompt)
 				out := fmt.Sprintf(`{"reviewer_model":"claude-model","checkpoint_sha":%q,"summary":"passed","findings":[]}`, sha)
 				return provider.RunResult{Identity: id, OutputText: out}, nil
 			}
@@ -989,7 +1022,7 @@ func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) 
 		Template:          "feature",
 		EnableDesignStage: true,
 		Goal:              "Add safe division",
-		TestCmd:           "go test -v ./...",
+		TestCmd:           fastVerboseTestCmd,
 	})
 	if err != nil {
 		t.Fatalf("Init: %v", err)
@@ -1029,6 +1062,7 @@ func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) 
 }
 
 func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
+	t.Parallel()
 	t.Run("token budget exhausted", func(t *testing.T) {
 		origRepo, baseSHA, cfg := setupEngineEnv(t)
 		cfg.MaxTaskTokens = 1000
@@ -1063,7 +1097,7 @@ func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
 			Template:          "feature",
 			EnableDesignStage: true,
 			Goal:              "Check token cap",
-			TestCmd:           "go test -v ./...",
+			TestCmd:           fastVerboseTestCmd,
 		})
 		if err != nil {
 			t.Fatalf("Init: %v", err)
@@ -1103,7 +1137,7 @@ func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
 			caps: provider.RoleCapabilities{CanReadOnlyReview: true},
 			runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
 				id := provider.ModelIdentity{CLI: "claude", Version: "1.0.0", ActualModel: "claude-model", RawModel: "claude-model", MetadataSource: "fake_meta"}
-				hash := extractPromptHash(t, req.Prompt, "目标 Design Hash")
+				hash := extractDesignHashFromPrompt(t, req.Prompt)
 				out := fmt.Sprintf(`{"reviewer_model":"claude-model","design_hash":%q,"summary":"needs fix","findings":[{"id":"D-001","severity":"HIGH","location":{"file":"v1/design.md","section":"## 目标与非目标","paragraph":"1"},"claim":"gap","evidence":"e","suggestion":"s","status":"OPEN"}]}`, hash)
 				return provider.RunResult{
 					Identity:   id,
@@ -1121,7 +1155,7 @@ func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
 			Template:          "feature",
 			EnableDesignStage: true,
 			Goal:              "Check cost cap",
-			TestCmd:           "go test -v ./...",
+			TestCmd:           fastVerboseTestCmd,
 		})
 		if err != nil {
 			t.Fatalf("Init: %v", err)
@@ -1135,14 +1169,4 @@ func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
 			t.Fatalf("unexpected state after cost block: status=%s design_revisions=%d", st.TaskStatus, st.DesignRevisionCount)
 		}
 	})
-}
-
-func extractPromptHash(t *testing.T, promptText, label string) string {
-	t.Helper()
-	re := regexp.MustCompile(regexp.QuoteMeta(label) + `[^` + "`" + `]*` + "`([0-9a-f]+)`")
-	m := re.FindStringSubmatch(promptText)
-	if len(m) != 2 {
-		t.Fatalf("failed to extract %q from prompt:\n%s", label, promptText)
-	}
-	return m[1]
 }

@@ -78,6 +78,7 @@ printf 'stderr-marker\n' >&2`,
 }
 
 func TestReadOnlyHookTruncatesUTF8ButKeepsFullLog(t *testing.T) {
+	t.Parallel()
 	eng, st, in := setupHookRun(t, hookPreContext)
 	raw := strings.Repeat("a", 255) + "中tail"
 	in.Specs = []config.HookSpec{{Name: "long", Cmd: "printf '%s' '" + raw + "'", MaxOutputBytes: 256}}
@@ -96,6 +97,7 @@ func TestReadOnlyHookTruncatesUTF8ButKeepsFullLog(t *testing.T) {
 }
 
 func TestReadOnlyHookErrorPolicies(t *testing.T) {
+	t.Parallel()
 	eng, st, in := setupHookRun(t, hookPreCodeReview)
 	longDiagnostic := strings.Repeat("a", 255) + "中tail"
 	for _, tc := range []struct {
@@ -165,6 +167,7 @@ func TestReadOnlyHookErrorPolicies(t *testing.T) {
 }
 
 func TestReadOnlyHooksDetectAndRestoreWorkspaceTampering(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{hookPreContext, hookPreCodeReview} {
 		for _, policy := range []string{config.HookOnErrorWarn, config.HookOnErrorFail} {
 			t.Run(stage+"/"+policy, func(t *testing.T) {
@@ -207,6 +210,7 @@ func TestReadOnlyHooksDetectAndRestoreWorkspaceTampering(t *testing.T) {
 }
 
 func TestPreContextTamperPreservesExistingEdits(t *testing.T) {
+	t.Parallel()
 	eng, st, in := setupHookRun(t, hookPreContext)
 	manual := filepath.Join(in.RepoDir, "manual.txt")
 	if err := os.WriteFile(manual, []byte("manual edit"), 0o600); err != nil {
@@ -221,6 +225,7 @@ func TestPreContextTamperPreservesExistingEdits(t *testing.T) {
 }
 
 func TestWorkflowPreReviewHooks(t *testing.T) {
+	t.Parallel()
 	for _, block := range []bool{false, true} {
 		name := "passes"
 		if block {
@@ -255,7 +260,7 @@ func TestWorkflowPreReviewHooks(t *testing.T) {
 			const taskID = "T-HOOKS"
 			if _, err := eng.Init(InitRequest{
 				TaskID: taskID, OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug",
-				Goal: "Improve division", TestCmd: "go test -v ./...",
+				Goal: "Improve division", TestCmd: fastVerboseTestCmd,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -340,7 +345,7 @@ func TestWorkflowPreContextPersistsAcrossStages(t *testing.T) {
 			const taskID = "T-PRE-CONTEXT"
 			if _, err := eng.Init(InitRequest{
 				TaskID: taskID, OrigRepo: origRepo, BaseSHA: baseSHA, Template: "feature",
-				Goal: "Improve division", TestCmd: "go test -v ./...",
+				Goal: "Improve division", TestCmd: fastVerboseTestCmd,
 				EnableDesignStage: design, PauseAfterDesign: design,
 				HookEnv: map[string]string{"FUGA_TARGET_FILES": "calc.go,calc_test.go"},
 			}); err != nil {

@@ -134,7 +134,8 @@ echo '{"type":"result","subtype":"success","result":"{\"verdict\":\"PASS\"}","se
 		}
 	}
 
-	// Verify mid-run timeout still retains already-streamed events and stdout.log lines.
+	// Verify mid-run cancellation/interruption retains already-streamed events and stdout.log lines
+	// without relying on a racy wall-clock sleep vs subprocess startup race.
 	slowClaude := writeFakeExecutable(t, tmp, "slow-claude", `
 if [ "$1" = "--version" ]; then
   echo "2.1.337 (Claude Code)"
@@ -143,10 +144,10 @@ fi
 cat >/dev/null
 echo '{"type":"system","subtype":"init","model":"workbuddy/deepseek-v4.1-flash[1m]","session_id":"sess-slow"}'
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.go"}}]}}'
-sleep 5
+exec sleep 30
 `)
 	slowAdapter, _ := newClaudeReadOnlyAdapterWithBinary(slowClaude, RoleReview, config.ProviderConfig{CLI: "claude"})
-	tctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var slowEvents []StreamEvent
 	_, err = slowAdapter.Run(tctx, RunRequest{
@@ -157,17 +158,21 @@ sleep 5
 		OnEvent: func(ev StreamEvent) {
 			mu.Lock()
 			slowEvents = append(slowEvents, ev)
+			n := len(slowEvents)
 			mu.Unlock()
+			if n >= 2 {
+				cancel()
+			}
 		},
 	})
 	if err == nil {
-		t.Fatalf("expected timeout error from slow-claude")
+		t.Fatalf("expected cancellation/timeout error from slow-claude")
 	}
 	mu.Lock()
 	gotCount := len(slowEvents)
 	mu.Unlock()
 	if gotCount < 2 {
-		t.Fatalf("expected streamed events preserved before timeout, got %d", gotCount)
+		t.Fatalf("expected streamed events preserved before cancel, got %d (err=%v)", gotCount, err)
 	}
 }
 

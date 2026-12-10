@@ -220,6 +220,7 @@ func TestConfigValidationBounds(t *testing.T) {
 		{"max_agent_calls == 0", `{"max_agent_calls": 0}`, "invalid max_agent_calls"},
 		{"max_agent_calls < 0", `{"max_agent_calls": -5}`, "invalid max_agent_calls"},
 		{"stage_timeout_sec <= 0", `{"stage_timeout_sec": 0}`, "invalid stage_timeout_sec"},
+		{"stage_idle_timeout_sec < 0", `{"stage_idle_timeout_sec": -1}`, "invalid stage_idle_timeout_sec"},
 		{"invalid test_evidence_regex", `{"test_evidence_regex": "[unclosed"}`, "invalid test_evidence_regex"},
 		{"unknown field", `{"does_not_exist": true}`, "unknown field"},
 		{"empty dev cli", `{"dev_provider": {"cli": ""}}`, "invalid dev_provider.cli"},
@@ -320,21 +321,6 @@ func TestProjectConfigRejectsRemoteSection(t *testing.T) {
 				t.Errorf("error should mention remote: %v", err)
 			}
 		})
-	}
-}
-
-func TestRemotePollIntervalBounds(t *testing.T) {
-	for _, bad := range []int{100, 30001} {
-		c := Default()
-		c.Remote.PollInterval = bad
-		if err := c.Validate(); err == nil {
-			t.Errorf("PollInterval %d should be rejected", bad)
-		}
-	}
-	c := Default()
-	c.Remote.PollInterval = 200
-	if err := c.Validate(); err != nil {
-		t.Errorf("PollInterval 200 should be valid: %v", err)
 	}
 }
 
@@ -539,22 +525,19 @@ func TestValidateAllowedRepos(t *testing.T) {
 }
 
 func TestBudgetAndEffortConfigMergeAndValidation(t *testing.T) {
-	base := t.TempDir()
-	homeDir := filepath.Join(base, "home")
-	repoDir := filepath.Join(base, "repo")
-	tmpDir := filepath.Join(base, "tmpdir")
-	for _, d := range []string{filepath.Join(homeDir, ".fuga"), repoDir, tmpDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if got := Default().StageIdleTimeout(); got != 300*time.Second {
+		t.Fatalf("Default().StageIdleTimeout() = %v, want 300s", got)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("TMPDIR", tmpDir)
+	homeDir, repoDir, _ := setupSafeEnv(t)
+	if err := os.MkdirAll(filepath.Join(homeDir, ".fuga"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	globalJSON := `{
   "max_task_tokens": 2000000,
   "max_task_cost_usd": 8.5,
   "stage_timeout_sec": 600,
+  "stage_idle_timeout_sec": 240,
   "stage_timeouts": {
     "design-review": 300
   },
@@ -576,6 +559,7 @@ func TestBudgetAndEffortConfigMergeAndValidation(t *testing.T) {
 	}
 
 	projJSON := `{
+  "stage_idle_timeout_sec": 0,
   "stage_timeouts": {
     "dev": 900
   },
@@ -596,6 +580,9 @@ func TestBudgetAndEffortConfigMergeAndValidation(t *testing.T) {
 	}
 	if cfg.MaxTaskTokens != 2000000 || cfg.MaxTaskCostUSD != 8.5 {
 		t.Fatalf("task budgets = (%d, %v), want (2000000, 8.5)", cfg.MaxTaskTokens, cfg.MaxTaskCostUSD)
+	}
+	if cfg.StageIdleTimeout() != 0 {
+		t.Fatalf("project override stage_idle_timeout_sec=0 should disable idle timeout, got %v", cfg.StageIdleTimeout())
 	}
 	if got := cfg.StageTimeout("design-review").Seconds(); got != 300 {
 		t.Fatalf("StageTimeout(design-review) = %v, want 300", got)
@@ -624,12 +611,15 @@ func TestBudgetAndEffortConfigMergeAndValidation(t *testing.T) {
 	}{
 		{"negative tokens", func(c *Config) { c.MaxTaskTokens = -1 }, "max_task_tokens"},
 		{"negative cost", func(c *Config) { c.MaxTaskCostUSD = -0.1 }, "max_task_cost_usd"},
+		{"negative idle timeout", func(c *Config) { c.StageIdleTimeoutSec = -1 }, "stage_idle_timeout_sec"},
 		{"unknown timeout stage", func(c *Config) { c.StageTimeouts = map[string]int{"bogus": 60} }, "stage_timeouts"},
 		{"zero timeout value", func(c *Config) { c.StageTimeouts = map[string]int{"dev": 0} }, "stage_timeouts"},
 		{"effort on test stage", func(c *Config) { c.StageEfforts = map[string]string{"test": "low"} }, "stage_efforts"},
 		{"invalid effort value", func(c *Config) { c.StageEfforts = map[string]string{"review": "extreme"} }, "stage_efforts"},
 		{"negative provider budget", func(c *Config) { c.ReviewProvider.MaxBudgetUSD = -1 }, "review_provider.max_budget_usd"},
 		{"invalid provider effort", func(c *Config) { c.DevProvider.Effort = "max" }, "dev_provider.effort"},
+		{"poll interval too low", func(c *Config) { c.Remote.PollInterval = 100 }, "poll_interval_ms"},
+		{"poll interval too high", func(c *Config) { c.Remote.PollInterval = 30001 }, "poll_interval_ms"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -688,6 +678,9 @@ func TestProjectProviderCommandBlockedAndGlobalCommandAllowed(t *testing.T) {
 	if cfg.ReviewProvider.Mode != "read-only" || cfg.ReviewProvider.AllowedTools != "read" {
 		t.Fatalf("project provider overrides not merged: %+v", cfg.ReviewProvider)
 	}
+	if cfg.ReviewProvider.DisallowedTools != "" {
+		t.Fatalf("switching review CLI away from default claude must clear default Edit,Write,Bash, got %q", cfg.ReviewProvider.DisallowedTools)
+	}
 
 	// Project config must reject any casing of command under dev_provider or review_provider (ADR-004).
 	for _, evil := range []string{
@@ -708,63 +701,5 @@ func TestProjectProviderCommandBlockedAndGlobalCommandAllowed(t *testing.T) {
 	bad.DevProvider.Command = []string{"   "}
 	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "dev_provider.command") {
 		t.Fatalf("expected error for blank command[0], got: %v", err)
-	}
-}
-
-func TestSwitchingReviewCLIClearsDefaultClaudeDisallowedTools(t *testing.T) {
-	homeDir, repoDir, _ := setupSafeEnv(t)
-	globalDir := filepath.Join(homeDir, ".fuga")
-	if err := os.MkdirAll(globalDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(`{
-  "review_provider": {
-    "cli": "pi",
-    "provider": "magpie",
-    "model": "workbuddy/deepseek-v4.1-flash"
-  }
-}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := Load(repoDir)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-	if cfg.ReviewProvider.CLI != "pi" {
-		t.Fatalf("ReviewProvider.CLI = %q, want pi", cfg.ReviewProvider.CLI)
-	}
-	if cfg.ReviewProvider.DisallowedTools != "" {
-		t.Fatalf("ReviewProvider.DisallowedTools = %q, want empty so pi adapter applies its own read-only defaults", cfg.ReviewProvider.DisallowedTools)
-	}
-}
-
-func TestStageIdleTimeoutConfigMergeAndValidation(t *testing.T) {
-	if got := Default().StageIdleTimeout(); got != 300*time.Second {
-		t.Fatalf("Default().StageIdleTimeout() = %v, want 300s", got)
-	}
-
-	homeDir, repoDir, _ := setupSafeEnv(t)
-	globalDir := filepath.Join(homeDir, ".fuga")
-	if err := os.MkdirAll(globalDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(`{"stage_idle_timeout_sec": 240}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(`{"stage_idle_timeout_sec": 0}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := Load(repoDir)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-	if cfg.StageIdleTimeout() != 0 {
-		t.Fatalf("project override stage_idle_timeout_sec=0 should disable idle timeout, got %v", cfg.StageIdleTimeout())
-	}
-
-	bad := Default()
-	bad.StageIdleTimeoutSec = -1
-	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "stage_idle_timeout_sec") {
-		t.Fatalf("expected error for negative stage_idle_timeout_sec, got: %v", err)
 	}
 }

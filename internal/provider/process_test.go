@@ -103,6 +103,7 @@ func TestRunProcessGroupOnStartFailureTerminatesGroup(t *testing.T) {
 }
 
 func TestRunProcessGroupTimeoutEscalatesToSIGKILL(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -146,6 +147,7 @@ func TestRunProcessGroupStartError(t *testing.T) {
 }
 
 func TestRunProcessGroupIdleTimeoutAllowsActiveOutputAndKillsSilentHang(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 
 	// 1. Actively outputting process runs longer than IdleTimeout (total ~450ms > 250ms idle) and must succeed.

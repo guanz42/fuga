@@ -124,6 +124,7 @@ func writeTestFile(t *testing.T, p, content string, mode os.FileMode) {
 }
 
 func TestCloneIsolatedRepoAndOrigUntouched(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	before := snapshotRepo(t, origRepo)
 
@@ -199,6 +200,7 @@ func TestCloneIsolatedRepoAndOrigUntouched(t *testing.T) {
 }
 
 func TestCheckWorkspaceConsistencyAndRestore(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
 	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
@@ -298,6 +300,7 @@ func TestCheckWorkspaceConsistencyAndRestore(t *testing.T) {
 }
 
 func TestExportAndVerifyPatchFullLifecycle(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	beforeOrig := snapshotRepo(t, origRepo)
 
@@ -426,6 +429,7 @@ func TestExportAndVerifyPatchFullLifecycle(t *testing.T) {
 }
 
 func TestCheckWorkspaceConsistencyModeOnlyWithCoreFileModeFalse(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
 	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
@@ -503,6 +507,7 @@ func TestExportAndVerifyPatchPreservesWhitespaceUnderApplyWhitespaceFix(t *testi
 }
 
 func TestRestoreCheckpointCleanFailsOnLeftoverNestedGitRepo(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
 	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {

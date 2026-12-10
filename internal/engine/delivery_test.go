@@ -16,6 +16,7 @@ import (
 )
 
 func TestFindingDispositionsFollowStageTargetAndAttempt(t *testing.T) {
+	t.Parallel()
 	origRepo, base, cfg := setupEngineEnv(t)
 	cfg.MaxRevisions = 0
 	const id = "T-DISPOSITIONS"
@@ -39,7 +40,7 @@ func TestFindingDispositionsFollowStageTargetAndAttempt(t *testing.T) {
 	ctx := context.Background()
 	_, err := eng.Init(InitRequest{
 		TaskID: id, OrigRepo: origRepo, BaseSHA: base, Template: "feature",
-		EnableDesignStage: true, Goal: "Design and implement change", TestCmd: "go test -v ./...",
+		EnableDesignStage: true, Goal: "Design and implement change", TestCmd: fastVerboseTestCmd,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +121,7 @@ func TestFindingDispositionsFollowStageTargetAndAttempt(t *testing.T) {
 }
 
 func TestForceExportRetainsFailedVerificationAndTaskStatus(t *testing.T) {
+	t.Parallel()
 	origRepo, base, cfg := setupEngineEnv(t)
 	const id = "T-FAILED-EXPORT"
 	dev := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
@@ -176,6 +178,7 @@ func TestForceExportRetainsFailedVerificationAndTaskStatus(t *testing.T) {
 }
 
 func TestExportRefreshRebuildsModifiedPatch(t *testing.T) {
+	t.Parallel()
 	origRepo, base, cfg := setupEngineEnv(t)
 	const id = "T-PATCH-REFRESH"
 	dev := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
@@ -187,7 +190,7 @@ func TestExportRefreshRebuildsModifiedPatch(t *testing.T) {
 	eng := newTestEngine(cfg, dev, rev)
 	_, err := eng.Init(InitRequest{
 		TaskID: id, OrigRepo: origRepo, BaseSHA: base,
-		Template: "bug", Goal: "Exercise patch refresh", TestCmd: "go test -v ./...",
+		Template: "bug", Goal: "Exercise patch refresh", TestCmd: fastVerboseTestCmd,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -241,86 +244,59 @@ func readDeliveryArtifact(t *testing.T, path string) []byte {
 	return data
 }
 
-func TestSelectReviewSkipsRejectedTypeMismatchHistory(t *testing.T) {
-	taskDir := t.TempDir()
+func TestSelectReviewSkipsRejectedMalformedHistory(t *testing.T) {
 	const sha = "deadbeef"
 	const model = "deepseek-v4.1-flash"
-
-	// Current, valid code review with a blocking finding F-002.
 	current := `{"reviewer_model":"` + model + `","checkpoint_sha":"` + sha + `","summary":"s","findings":[
 		{"id":"F-002","severity":"HIGH","location":{"file":"a.go","line":3},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`
-	if err := os.WriteFile(filepath.Join(taskDir, "current.json"), []byte(current), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// A rejected historical attempt whose JSON has a type mismatch ("findings" is a string).
-	if err := os.WriteFile(filepath.Join(taskDir, "bad.json"), []byte(`{"reviewer_model":"`+model+`","checkpoint_sha":"`+sha+`","summary":"s","findings":"none"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
-	st := state.TaskState{
-		TaskID:        "T-SELECT",
-		CheckpointSHA: sha,
-		Evidence: state.EvidenceState{CodeReview: &state.ReviewEvidence{
-			AttemptID:          "attempt-cur",
-			ReportPath:         "current.json",
-			TargetHash:         sha,
-			ReviewerModel:      model,
-			Valid:              true,
-			BlockingFindingIDs: []string{"F-002"},
-		}},
-		StageHistory: []state.StageRecord{
-			{Stage: state.StageReview, AttemptID: "attempt-bad", ReportPath: "bad.json", Result: state.StageResultFailed},
+	for _, tc := range []struct {
+		name      string
+		stage     string
+		badReport string
+	}{
+		{
+			name:      "type mismatch findings field",
+			stage:     state.StageReview,
+			badReport: `{"reviewer_model":"` + model + `","checkpoint_sha":"` + sha + `","summary":"s","findings":"none"}`,
 		},
-	}
-
-	review, err := selectReview(taskDir, st, "", "F-002")
-	if err != nil {
-		t.Fatalf("rejected type-mismatch history should be skipped, got: %v", err)
-	}
-	if review.AttemptID != "attempt-cur" {
-		t.Fatalf("selected attempt = %q, want attempt-cur", review.AttemptID)
-	}
-}
-
-func TestSelectReviewSkipsRejectedInvalidParagraphHistory(t *testing.T) {
-	taskDir := t.TempDir()
-	const sha = "deadbeef"
-	const model = "deepseek-v4.1-flash"
-
-	current := `{"reviewer_model":"` + model + `","checkpoint_sha":"` + sha + `","summary":"s","findings":[
-		{"id":"F-002","severity":"HIGH","location":{"file":"a.go","line":3},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`
-	if err := os.WriteFile(filepath.Join(taskDir, "current.json"), []byte(current), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// A rejected historical design report with an invalid paragraph (0), which
-	// unmarshals into validator.ErrInvalidLocationParagraph rather than a JSON syntax/type error.
-	if err := os.WriteFile(filepath.Join(taskDir, "bad-para.json"),
-		[]byte(`{"reviewer_model":"`+model+`","design_hash":"h","summary":"s","findings":[
-			{"id":"D-001","severity":"HIGH","location":{"file":"design.md","paragraph":0},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	st := state.TaskState{
-		TaskID:        "T-SELECT-PARA",
-		CheckpointSHA: sha,
-		Evidence: state.EvidenceState{CodeReview: &state.ReviewEvidence{
-			AttemptID:          "attempt-cur",
-			ReportPath:         "current.json",
-			TargetHash:         sha,
-			ReviewerModel:      model,
-			Valid:              true,
-			BlockingFindingIDs: []string{"F-002"},
-		}},
-		StageHistory: []state.StageRecord{
-			{Stage: state.StageDesignReview, AttemptID: "attempt-bad-para", ReportPath: "bad-para.json", Result: state.StageResultFailed},
+		{
+			name:  "invalid paragraph value 0",
+			stage: state.StageDesignReview,
+			badReport: `{"reviewer_model":"` + model + `","design_hash":"h","summary":"s","findings":[
+				{"id":"D-001","severity":"HIGH","location":{"file":"design.md","paragraph":0},"claim":"c","evidence":"e","suggestion":"s","status":"OPEN"}]}`,
 		},
-	}
-
-	review, err := selectReview(taskDir, st, "", "F-002")
-	if err != nil {
-		t.Fatalf("rejected invalid-paragraph history should be skipped, got: %v", err)
-	}
-	if review.AttemptID != "attempt-cur" {
-		t.Fatalf("selected attempt = %q, want attempt-cur", review.AttemptID)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taskDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(taskDir, "current.json"), []byte(current), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(taskDir, "bad.json"), []byte(tc.badReport), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			st := state.TaskState{
+				TaskID:        "T-SELECT",
+				CheckpointSHA: sha,
+				Evidence: state.EvidenceState{CodeReview: &state.ReviewEvidence{
+					AttemptID:          "attempt-cur",
+					ReportPath:         "current.json",
+					TargetHash:         sha,
+					ReviewerModel:      model,
+					Valid:              true,
+					BlockingFindingIDs: []string{"F-002"},
+				}},
+				StageHistory: []state.StageRecord{
+					{Stage: tc.stage, AttemptID: "attempt-bad", ReportPath: "bad.json", Result: state.StageResultFailed},
+				},
+			}
+			review, err := selectReview(taskDir, st, "", "F-002")
+			if err != nil {
+				t.Fatalf("rejected malformed history should be skipped, got: %v", err)
+			}
+			if review.AttemptID != "attempt-cur" {
+				t.Fatalf("selected attempt = %q, want attempt-cur", review.AttemptID)
+			}
+		})
 	}
 }

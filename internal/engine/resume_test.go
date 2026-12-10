@@ -36,7 +36,7 @@ func TestResumeProcessGuardBlocksAliveGrandchildAndAllowsAfterExit(t *testing.T)
 		BaseSHA:  baseSHA,
 		Template: "bug",
 		Goal:     "process guard test",
-		TestCmd:  "go test ./...",
+		TestCmd:  fastPlainTestCmd,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +96,7 @@ func TestResumeProcessGuardBlocksAliveGrandchildAndAllowsAfterExit(t *testing.T)
 }
 
 func TestResumeLaunchingUnknownAndRebootClearance(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 	dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
 		_ = os.WriteFile(filepath.Join(req.WorkDir, "calc.go"), []byte("package sample\n\nfunc Div(a, b int) int {\n\tif b == 0 { return 0 }\n\treturn a / b\n}\n"), 0o644)
@@ -109,7 +110,7 @@ func TestResumeLaunchingUnknownAndRebootClearance(t *testing.T) {
 	eng := newTestEngine(cfg, dev, rev, func(o *Options) {
 		o.BootID = func() (string, error) { return currentBoot, nil }
 	})
-	if _, err := eng.Init(InitRequest{TaskID: "T-LAUNCH", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "launching guard", TestCmd: "go test ./..."}); err != nil {
+	if _, err := eng.Init(InitRequest{TaskID: "T-LAUNCH", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "launching guard", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 	taskDir := eng.TaskDir("T-LAUNCH")
@@ -163,6 +164,7 @@ func TestResumeLaunchingUnknownAndRebootClearance(t *testing.T) {
 }
 
 func TestResumeMultiChangeEarliestStageAndManualCodeCheckpoint(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
 	// Scenario A: Design review interrupted, user edits code -> Resume must NOT skip design-review!
@@ -193,7 +195,7 @@ func TestResumeMultiChangeEarliestStageAndManualCodeCheckpoint(t *testing.T) {
 		Template:          "feature",
 		EnableDesignStage: true,
 		Goal:              "multi change test A",
-		TestCmd:           "go test ./...",
+		TestCmd:           fastPlainTestCmd,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +230,7 @@ func TestResumeMultiChangeEarliestStageAndManualCodeCheckpoint(t *testing.T) {
 	callsBeforeTestEdit := stA.AgentCallsUsed
 	taskMDPath := filepath.Join(engA.TaskDir("T-MULTICHG-A"), "task.md")
 	oldTaskMD, _ := os.ReadFile(taskMDPath)
-	newTaskMD := strings.Replace(string(oldTaskMD), "go test ./...", "go test -v ./...", 1)
+	newTaskMD := strings.Replace(string(oldTaskMD), fastPlainTestCmd, fastVerboseTestCmd, 1)
 	if err := os.WriteFile(taskMDPath, []byte(newTaskMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +296,7 @@ func TestResumeMultiChangeEarliestStageAndManualCodeCheckpoint(t *testing.T) {
 }
 
 func TestResumeIdempotentDeliveryAndPendingRevisionRetry(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
 	// Fail on the 2nd Dev call (first fix attempt) so PendingCodeRevision=1 stays pending, then succeed on 3rd Dev call.
@@ -314,7 +317,7 @@ func TestResumeIdempotentDeliveryAndPendingRevisionRetry(t *testing.T) {
 	})
 
 	eng := newTestEngine(cfg, dev, rev)
-	if _, err := eng.Init(InitRequest{TaskID: "T-RETRY", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "retry pending revision", TestCmd: "go test ./..."}); err != nil {
+	if _, err := eng.Init(InitRequest{TaskID: "T-RETRY", OrigRepo: origRepo, BaseSHA: baseSHA, Template: "bug", Goal: "retry pending revision", TestCmd: fastPlainTestCmd}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -374,6 +377,7 @@ func TestResumeIdempotentDeliveryAndPendingRevisionRetry(t *testing.T) {
 }
 
 func TestResumeRebindModels(t *testing.T) {
+	t.Parallel()
 	origRepo, baseSHA, cfg := setupEngineEnv(t)
 
 	devCalls := 0
@@ -398,7 +402,7 @@ func TestResumeRebindModels(t *testing.T) {
 		BaseSHA:           baseSHA,
 		Template:          "feature",
 		Goal:              "test rebind",
-		TestCmd:           "go test ./...",
+		TestCmd:           fastPlainTestCmd,
 		EnableDesignStage: true,
 	}); err != nil {
 		t.Fatal(err)

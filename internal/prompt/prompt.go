@@ -305,7 +305,8 @@ func RenderDev(in DevInput) (string, error) {
 
 	sb.WriteString("## 执行与交接要求（必须严格遵守）\n\n")
 	sb.WriteString("1. **边界纪律**：仅修改当前工作目录（隔离仓库副本）内的文件，不得执行 `git push` 或修改仓库外部文件；无需手动 `git commit`（引擎会在你完成后自动创建 checkpoint commit）。\n")
-	sb.WriteString("2. **最终回复作为结构化 `handoff.md`**：你的最终消息将被引擎直接落盘为 ")
+	sb.WriteString("2. **测试克制**：新增或更新测试时聚焦契约、不变量与关键边界，优先并入已有表驱动测试并复用夹具，避免跨层重复验证、脆弱文案断言或依赖紧绷 `sleep` 的不稳定用例。\n")
+	sb.WriteString("3. **最终回复作为结构化 `handoff.md`**：你的最终消息将被引擎直接落盘为 ")
 	if strings.TrimSpace(in.HandoffPath) != "" {
 		sb.WriteString("`" + strings.TrimSpace(in.HandoffPath) + "`")
 	} else {

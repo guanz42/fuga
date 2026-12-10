@@ -19,6 +19,7 @@
 - **状态、锁与进程组**：`state.json` 走 `.tmp → Sync → os.Rename` 原子落盘并同步追加 `events.jsonl`；写入命令持有 `<task-dir>/task.lock` 非阻塞 `flock`；子进程必须 `Setpgid: true` 并在启动前登记 `LAUNCHING`，恢复前确认整组已退出。
 - **闭环与证据诚实**：设计/代码修订均受 `revision_count < max_revisions`（默认 `< 2`）与调用预算约束；`resume` 取未完成与输入失效的最早阶段；评审与验证前后核对一致性（`ignore_build_globs` 仅豁免 `??` 未跟踪产物）；补丁须在独立 `verify-tmp/` 验证 `git write-tree == checkpoint_tree`；`task_status` 与 `quality_status` 严格分离，未知用量/费用记 `null`/`unknown`。
 
-## 3. 验证命令
+## 3. 测试纪律与验证命令
 
-- 改动 Go 代码时运行 `go vet ./...` 与 `go test -race ./...`；改动 `.ket/` 时运行 `ket check --worktree`。
+- **测试克制**：聚焦契约与安全不变量而非文案细节；同类逻辑在最底层单点覆全、上层只做接线冒烟；优先并入已有表驱动测试并复用夹具，主动清理冗余测试；纯逻辑毫秒级，编排测试避免无必要嵌套跑真实 `go test ./...`，禁用紧绷 `sleep` 赌调度超时。
+- **验证命令**：改动 Go 代码时运行 `go vet ./...` 与 `go test -race ./...`；改动 `.ket/` 时运行 `ket check --worktree`。

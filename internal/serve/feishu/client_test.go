@@ -16,6 +16,8 @@ import (
 	"fuga/internal/serve"
 )
 
+var _ serve.Notifier = (*CardNotifier)(nil)
+
 func TestBuildCardContentIncludesBlockingAndConsole(t *testing.T) {
 	n := serve.Notification{
 		TaskID:        "task-abc",
@@ -127,14 +129,13 @@ func TestNewLongConnValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLongConn: %v", err)
 	}
+	if err := lc.InstallHandler(nil); err == nil {
+		t.Errorf("expected InstallHandler(nil) to return an error")
+	}
 	// Start without installing a handler must error (no network attempted).
 	if err := lc.Start(context.Background()); err == nil {
 		t.Errorf("expected Start to error when handler not installed")
 	}
-}
-
-func TestCardNotifierSatisfiesServeNotifier(t *testing.T) {
-	var _ serve.Notifier = (*CardNotifier)(nil)
 }
 
 // fakeHTTPClient mocks larkcore.HttpClient by dispatching canned responses on request path,
@@ -215,20 +216,6 @@ func TestLongConnStartReturnsOnCancel(t *testing.T) {
 		// returned promptly — good
 	case <-time.After(3 * time.Second):
 		t.Fatalf("LongConn.Start did not return after ctx cancellation (would hang graceful shutdown)")
-	}
-}
-
-// TestInstallHandlerRejectsNil guards against nil handler panics on first inbound message.
-func TestInstallHandlerRejectsNil(t *testing.T) {
-	lc, err := NewLongConn("app", "secret")
-	if err != nil {
-		t.Fatalf("NewLongConn: %v", err)
-	}
-	if err := lc.InstallHandler(nil); err == nil {
-		t.Errorf("expected InstallHandler(nil) to return an error")
-	}
-	if err := lc.Start(context.Background()); err == nil {
-		t.Errorf("expected Start to error after rejected nil handler")
 	}
 }
 
