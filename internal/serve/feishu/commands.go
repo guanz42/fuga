@@ -52,6 +52,7 @@ type CommandHandler struct {
 	replyCard          ReplyCardFunc
 	menuChatRestricted bool
 	menuPushCard       PushCardFunc
+	menuPushText       SendTextFunc
 	menuTracker        serve.AsyncTracker
 }
 
@@ -701,7 +702,7 @@ func BuildEventDispatcher(h *CommandHandler, cardHandlers ...*CardActionHandler)
 		}
 		return nil
 	})
-	if h != nil && h.menuPushCard != nil {
+	if h != nil && (h.menuPushCard != nil || h.menuPushText != nil) {
 		disp.OnCustomizedEvent("application.bot.menu_v6", h.handleSDKBotMenu)
 	}
 	if len(cardHandlers) > 0 && cardHandlers[0] != nil {

@@ -148,7 +148,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			feishu.NewSDKReplyFunc(sdkClient),
 		)
 		cmdHandler.SetCardReply(feishu.NewSDKReplyCardFunc(sdkClient))
-		cmdHandler.SetMenuCardPush(feishu.NewSDKPushCardFunc(sdkClient), actions.Jobs())
+		sendText := feishu.NewSDKSendTextFunc(sdkClient)
+		cmdHandler.SetMenuPush(feishu.NewSDKPushCardFunc(sdkClient), sendText, actions.Jobs())
 		cardHandler := feishu.NewCardActionHandler(
 			cmdCfg,
 			srv.Watcher(),
@@ -159,7 +160,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				TaskChats:      srv.Watcher(),
 				HasNotifyChat:  strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID) != "",
 				PatchCard:      feishu.NewSDKPatchCardFunc(sdkClient),
-				SendText:       feishu.NewSDKSendTextFunc(sdkClient),
+				SendText:       sendText,
 				SendCard:       feishu.NewSDKSendCardFunc(sdkClient),
 			},
 		)

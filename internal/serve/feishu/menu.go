@@ -14,12 +14,13 @@ import (
 // PushCardFunc sends an interactive card to a user by open_id and reports transport or API errors.
 type PushCardFunc func(ctx context.Context, openID, cardJSON string) error
 
-// SetMenuCardPush configures proactive menu card delivery before building the dispatcher.
-func (h *CommandHandler) SetMenuCardPush(push PushCardFunc, tracker serve.AsyncTracker) {
-	h.menuPushCard = push
+// SetMenuPush configures proactive menu replies before building the dispatcher.
+func (h *CommandHandler) SetMenuPush(card PushCardFunc, text SendTextFunc, tracker serve.AsyncTracker) {
+	h.menuPushCard = card
+	h.menuPushText = text
 	h.menuTracker = tracker
-	if push != nil && h.menuChatRestricted {
-		slog.Warn("feishu: bot menu card push disabled (allowed_chat_ids is non-empty; use new in an allowed chat)")
+	if (card != nil || text != nil) && h.menuChatRestricted {
+		slog.Warn("feishu: bot menu replies disabled (allowed_chat_ids is non-empty; use new or list in an allowed chat)")
 	}
 }
 
@@ -43,11 +44,12 @@ func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.Even
 		return nil
 	}
 	eventID := strings.TrimSpace(ev.Header.EventID)
-	if ev.Event.Key == "" {
+	key := ev.Event.Key
+	if key == "" {
 		slog.Warn("feishu: bot menu event missing event_key", "event_id", eventID)
 		return nil
 	}
-	if ev.Event.Key != "new" {
+	if key != "new" && key != "list" {
 		return nil
 	}
 	openID := strings.TrimSpace(ev.Event.Operator.ID.OpenID)
@@ -64,13 +66,35 @@ func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.Even
 		return nil
 	}
 	if h.svc == nil || h.deduper == nil || h.menuTracker == nil {
-		slog.Warn("feishu: bot menu card push is not configured", "event_id", eventID)
+		slog.Warn("feishu: bot menu replies are not configured", "event_id", eventID)
 		return nil
 	}
-	aliases := h.svc.AllowedRepoAliases()
-	if len(aliases) == 0 {
-		slog.Warn("feishu: bot menu card push requires remote.allowed_repos", "event_id", eventID)
-		return nil
+
+	var send func(context.Context) error
+	switch key {
+	case "new":
+		if h.menuPushCard == nil {
+			return nil
+		}
+		aliases := h.svc.AllowedRepoAliases()
+		if len(aliases) == 0 {
+			slog.Warn("feishu: bot menu card push requires remote.allowed_repos", "event_id", eventID)
+			return nil
+		}
+		send = func(ctx context.Context) error {
+			cardJSON, err := BuildCreateTaskCard(aliases)
+			if err != nil {
+				return err
+			}
+			return h.menuPushCard(ctx, openID, cardJSON)
+		}
+	case "list":
+		if h.menuPushText == nil {
+			return nil
+		}
+		send = func(ctx context.Context) error {
+			return h.menuPushText(ctx, openID, h.executeCommand(ParsedCommand{Name: "list"}))
+		}
 	}
 
 	// Disk and REST work belong to the service lifetime, outside the event acknowledgement window.
@@ -86,15 +110,11 @@ func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.Even
 		if already {
 			return
 		}
-		cardJSON, err := BuildCreateTaskCard(aliases)
-		if err == nil {
-			err = h.menuPushCard(ctx, openID, cardJSON)
-		}
-		if err != nil {
-			slog.Warn("feishu: bot menu card push failed", "event_id", eventID, "error", err)
+		if err := send(ctx); err != nil {
+			slog.Warn("feishu: bot menu reply failed", "event_id", eventID, "event_key", key, "error", err)
 		}
 	}) {
-		slog.Info("feishu: bot menu card push skipped during shutdown", "event_id", eventID)
+		slog.Info("feishu: bot menu reply skipped during shutdown", "event_id", eventID, "event_key", key)
 	}
 	return nil
 }

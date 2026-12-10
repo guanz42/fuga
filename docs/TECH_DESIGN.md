@@ -372,9 +372,9 @@ func ComputeQualityStatus(ev QualityEvidence) string {
    - `ignore`：同步调用 `Ignore` 后重读任务详情原地刷新原卡片——仍有阻塞项时更新为最新 `transition_seq` 与剩余下拉项，全部清空时自动去掉忽略表单并保留最新 `transition_seq` 的一键 `Resume` 按钮；
    - `resume`：同步完成 `StartResume` 前置校验，返回 `Toast` 并回刷原卡片（移除按钮、附加结果 note）；
    - `export`：在受管异步 goroutine（随 `SIGTERM` 优雅等待）中执行，回调主路径等待 `1500ms` 同步窗口（互斥锁协调切换防止边界竞态）：窗口内完成则直接返回终态 `Toast` + 更新卡片；超时未完先返回「已受理导出」`Toast` 与进行中卡片，后台完成后异步调用 `Im.Message.Patch` 回刷原卡片（Patch 失败则降级补发文本结果消息）。
-4. **菜单推送建单表单（`application.bot.menu_v6`）**：精确匹配 `event.event_key == "new"`，校验非空 `header.event_id` 和 `event.operator.operator_id.open_id`，并检查 `allowed_open_ids` 与仓库别名。事件缺少 `chat_id`，所以 `allowed_chat_ids` 非空时 Fail-Closed 拒绝并记录启动诊断。
+4. **菜单推送（`application.bot.menu_v6`）**：精确匹配事件键 `new` 或 `list`，校验非空 `header.event_id` 和 `event.operator.operator_id.open_id`，并检查 `allowed_open_ids`。`new` 还要求有可选仓库。事件缺少 `chat_id`，所以 `allowed_chat_ids` 非空时 Fail-Closed 拒绝并记录启动诊断。
    - 由 `ActionService.Jobs()` 受理后台任务，事件回调随即结束，由 SDK 应答。停机时若任务未受理，记录事件 ID 并结束。后台任务调用 `Watcher.ClaimEvent` 原子落盘，去重或落盘失败时结束处理。
-   - 认领成功后复用 `BuildCreateTaskCard` 和现有 REST 客户端，按点击者 `open_id` 发送 `interactive` 消息。发卡命令随服务停机取消。出站失败记录事件 ID 和可用的飞书错误码，保留认领记录。用户提交后走独立鉴权的 `create_task` 卡片回调。
+   - 认领成功后，`new` 复用 `BuildCreateTaskCard` 发送交互表单，提交后走独立鉴权的 `create_task` 卡片回调。`list` 复用文本指令的任务查询和格式化逻辑。两种响应都通过现有 REST 客户端按点击者 `open_id` 发送，随服务停机取消。出站失败记录事件 ID 和可用的飞书错误码，保留认领记录。
 
 ---
 
