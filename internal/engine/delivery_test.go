@@ -452,8 +452,10 @@ func TestDesignReviewAutoRetriesOnceOnFormatValidationFailure(t *testing.T) {
 	t.Parallel()
 	origRepo, base, cfg := setupEngineEnv(t)
 
+	var lastDesignPrompt string
 	dev := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
 		if strings.Contains(req.OutputPath, "design.md") {
+			lastDesignPrompt = req.Prompt
 			return "# Design\n\n## Architecture\nSimple design.\n", nil
 		}
 		return "handoff", os.WriteFile(filepath.Join(req.WorkDir, "impl.txt"), []byte("ok\n"), 0o644)
@@ -498,5 +500,16 @@ func TestDesignReviewAutoRetriesOnceOnFormatValidationFailure(t *testing.T) {
 	}
 	if !st.CompletedStages[state.StageDesignReview] {
 		t.Fatalf("design-review should be marked completed after retry")
+	}
+
+	// Submitting human design feedback writes decision.md and causes Resume to re-run design with it.
+	if _, err := eng.UpdateDecision("T-VAL-RETRY", "必须拆分独立守卫函数"); err != nil {
+		t.Fatalf("UpdateDecision: %v", err)
+	}
+	if _, err := eng.Resume(context.Background(), "T-VAL-RETRY", ""); err != nil {
+		t.Fatalf("Resume after UpdateDecision: %v", err)
+	}
+	if !strings.Contains(lastDesignPrompt, "必须拆分独立守卫函数") {
+		t.Errorf("expected resumed design prompt to receive decision.md feedback, got %q", lastDesignPrompt)
 	}
 }

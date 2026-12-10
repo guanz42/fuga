@@ -268,7 +268,7 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("COMPLETED PASSED with candidate shows local commit, branch, and non-force Export", func(t *testing.T) {
+	t.Run("COMPLETED PASSED with candidate shows local commit, branch, diff preview, and non-force Export", func(t *testing.T) {
 		c, err := BuildCardContent(serve.Notification{
 			TaskID: "t-2", TaskTitle: "优化通知卡片", TransitionSeq: 9, TaskStatus: "COMPLETED", QualityStatus: "PASSED", CandidateAvailable: true,
 		})
@@ -276,8 +276,8 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
 		acts := extractActions(t, c)
-		if len(acts) != 3 {
-			t.Fatalf("expected 3 buttons (commit, branch, export), got %d: %+v", len(acts), acts)
+		if len(acts) != 4 {
+			t.Fatalf("expected 4 buttons (commit, branch, diff, export), got %d: %+v", len(acts), acts)
 		}
 		v0 := acts[0]["value"].(map[string]any)
 		if v0["fuga_action"] != "commit_local" || v0["mode"] != "merge" || acts[0]["confirm"] == nil {
@@ -288,11 +288,41 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 			t.Errorf("unexpected local branch button: %+v", acts[1])
 		}
 		v2 := acts[2]["value"].(map[string]any)
-		if v2["fuga_action"] != "export" || v2["force"] != "false" || acts[2]["confirm"] != nil {
-			t.Errorf("unexpected normal export button: %+v", acts[2])
+		if v2["fuga_action"] != "preview" || v2["kind"] != "diff" {
+			t.Errorf("unexpected diff preview button: %+v", acts[2])
+		}
+		v3 := acts[3]["value"].(map[string]any)
+		if v3["fuga_action"] != "export" || v3["force"] != "false" || acts[3]["confirm"] != nil {
+			t.Errorf("unexpected normal export button: %+v", acts[3])
 		}
 		if !strings.Contains(c, "优化通知卡片 · 已完成") {
 			t.Errorf("card header should use task title, got %s", c)
+		}
+	})
+
+	t.Run("awaiting_design_confirmation renders summary, preview, view-design button, and feedback form", func(t *testing.T) {
+		c, err := BuildCardContent(serve.Notification{
+			TaskID: "t-des", TaskTitle: "菜单推送设计", TransitionSeq: 11,
+			Stage: state.StageDesignReview, Event: "awaiting_design_confirmation",
+			TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending,
+			IsDesignConfirm: true, DesignReviewSummary: "设计通过（非阻塞建议：中 2）", DesignPreview: "# 菜单设计\n正文概要",
+		})
+		if err != nil {
+			t.Fatalf("BuildCardContent: %v", err)
+		}
+		acts := extractActions(t, c)
+		if len(acts) != 2 {
+			t.Fatalf("expected 2 buttons (confirm-resume + view-design), got %d: %+v", len(acts), acts)
+		}
+		if acts[0]["text"].(map[string]any)["content"] != "确认设计并进入开发" {
+			t.Errorf("expected confirm design button text, got %+v", acts[0]["text"])
+		}
+		v1 := acts[1]["value"].(map[string]any)
+		if v1["fuga_action"] != "preview" || v1["kind"] != "design" {
+			t.Errorf("expected design preview button, got %+v", v1)
+		}
+		if !strings.Contains(c, "设计通过") || !strings.Contains(c, "菜单设计") || !strings.Contains(c, "fuga_design_feedback_form") {
+			t.Errorf("design confirmation card missing summary/preview/feedback form: %s", c)
 		}
 	})
 

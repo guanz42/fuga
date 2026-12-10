@@ -650,3 +650,81 @@ func TestCardActionCommitLocalAndCancel(t *testing.T) {
 		t.Fatalf("cancel action unexpected: toast=%+v calls=%d", cancelRes.Toast, svc.cancelCalls)
 	}
 }
+
+func TestCardActionPreviewAndDesignFeedback(t *testing.T) {
+	dir := t.TempDir()
+	w := serve.NewWatcher(filepath.Join(dir, "runs"), filepath.Join(dir, "serve-state.json"), time.Hour, nil, nil)
+	svc := &fakeCommandService{
+		previewText: strings.Repeat("设计段落内容\n", 500),
+		detail: serve.TaskDetail{
+			TaskID: "t-des",
+			State: state.TaskState{
+				TaskID:            "t-des",
+				Title:             "设计待确认任务",
+				TransitionSeq:     11,
+				TaskStatus:        state.TaskWaitingUser,
+				QualityStatus:     state.QualityPending,
+				CurrentStage:      state.StageDesignReview,
+				EnableDesignStage: true,
+				PauseAfterDesign:  true,
+				CompletedStages:   map[string]bool{state.StageDesign: true, state.StageDesignReview: true},
+			},
+		},
+	}
+
+	var sentCards []string
+	done := make(chan struct{}, 4)
+	h := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, CardActionOptions{
+		SendCard: func(_ context.Context, chatID, cardJSON string) error {
+			if chatID != "oc_mobile" {
+				t.Errorf("chatID = %q, want oc_mobile", chatID)
+			}
+			sentCards = append(sentCards, cardJSON)
+			done <- struct{}{}
+			return nil
+		},
+	})
+
+	// 1. Clicking preview sends chunked cards and leaves the original card intact (UpdatedCard == nil).
+	prevRes := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-prev-1",
+		OpenChatID:     "oc_mobile",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "preview", "kind": "design", "task_id": "t-des", "transition_seq": "11"},
+	})
+	if prevRes.Toast == nil || prevRes.Toast.Type != "info" || prevRes.UpdatedCard != nil {
+		t.Fatalf("preview must keep original card intact and show info toast: %+v", prevRes)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for preview card delivery")
+	}
+
+	// 2. Empty design feedback warns without claiming event_id or replacing the card.
+	emptyFB := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-fb-1",
+		OpenChatID:     "oc_mobile",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "design_feedback", "task_id": "t-des", "transition_seq": "11"},
+		FormValue:      map[string]string{"feedback": "   "},
+	})
+	if emptyFB.Toast == nil || emptyFB.Toast.Type != "warning" || emptyFB.UpdatedCard != nil || svc.feedbackCalls != 0 {
+		t.Fatalf("empty feedback should warn without executing: %+v calls=%d", emptyFB, svc.feedbackCalls)
+	}
+
+	// 3. Valid design feedback with same event_id succeeds and resolves the card.
+	okFB := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-fb-1",
+		OpenChatID:     "oc_mobile",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "design_feedback", "task_id": "t-des", "transition_seq": "11"},
+		FormValue:      map[string]string{"feedback": "菜单入口跳过会话白名单校验"},
+	})
+	if okFB.Toast == nil || okFB.Toast.Type != "success" || okFB.UpdatedCard == nil {
+		t.Fatalf("valid feedback failed: %+v", okFB)
+	}
+	if svc.feedbackCalls != 1 || svc.lastFeedback.text != "菜单入口跳过会话白名单校验" {
+		t.Fatalf("unexpected feedback dispatch: calls=%d %+v", svc.feedbackCalls, svc.lastFeedback)
+	}
+}

@@ -50,6 +50,9 @@ type PatchCardFunc func(ctx context.Context, openMessageID, cardJSON string) err
 // SendTextFunc sends a fallback plain-text message to a chat when asynchronous card patching fails.
 type SendTextFunc func(ctx context.Context, chatID, text string) error
 
+// SendCardFunc sends a standalone interactive card message to a chat_id or open_id (e.g. full design preview).
+type SendCardFunc func(ctx context.Context, chatID, cardJSON string) error
+
 // CardActionOptions configures optional async/rendering dependencies of CardActionHandler.
 type CardActionOptions struct {
 	ConsoleBaseURL string
@@ -59,12 +62,13 @@ type CardActionOptions struct {
 	HasNotifyChat  bool
 	PatchCard      PatchCardFunc
 	SendText       SendTextFunc
+	SendCard       SendCardFunc
 	Now            func() time.Time
 }
 
 // CardActionHandler processes Feishu interactive card button callbacks per docs/TECH_DESIGN.md §8.2
 // and Q-009: Fail-Closed whitelist, persistent event_id dedupe, transition_seq staleness guard,
-// Resume/Export/Cancel/CommitLocal execution, and 3-second timeout protection.
+// Resume/Export/Cancel/CommitLocal/Preview/DesignFeedback execution, and 3-second timeout protection.
 type CardActionHandler struct {
 	allowedOpenIDs map[string]struct{}
 	allowedChatIDs map[string]struct{}
@@ -77,6 +81,7 @@ type CardActionHandler struct {
 	hasNotifyChat  bool
 	patchCard      PatchCardFunc
 	sendText       SendTextFunc
+	sendCard       SendCardFunc
 	now            func() time.Time
 }
 
@@ -115,6 +120,7 @@ func NewCardActionHandler(cfg CommandConfig, deduper serve.EventDeduper, svc ser
 		hasNotifyChat:  opts.HasNotifyChat,
 		patchCard:      opts.PatchCard,
 		sendText:       opts.SendText,
+		sendCard:       opts.SendCard,
 		now:            nowFn,
 	}
 }
@@ -162,6 +168,10 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 		return h.handleCreateTaskCallback(act, eventID, openID)
 	case "ignore":
 		return h.handleIgnoreCallback(act, eventID)
+	case "design_feedback":
+		return h.handleDesignFeedbackCallback(act, eventID, openID)
+	case "preview":
+		return h.handlePreviewCallback(act, eventID)
 	case "resume", "export", "cancel", "commit_local":
 		return h.handleTaskButtonCallback(act, eventID, openID, action)
 	default:
@@ -452,6 +462,176 @@ func (h *CardActionHandler) handleIgnoreCallback(act InboundCardAction, eventID 
 		Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("已忽略 %s，所有阻塞项已清空，可点击恢复任务", findingID)},
 		UpdatedCard: BuildCardObject(updatedNotif, ""),
 	}
+}
+
+func (h *CardActionHandler) handleDesignFeedbackCallback(act InboundCardAction, eventID, openID string) CardActionResult {
+	taskID := strings.TrimSpace(act.Value["task_id"])
+	seqRaw := strings.TrimSpace(act.Value["transition_seq"])
+	if taskID == "" || seqRaw == "" {
+		return toastResult("error", "无效的卡片按钮载荷")
+	}
+	cardSeq, err := strconv.ParseInt(seqRaw, 10, 64)
+	if err != nil || cardSeq < 0 {
+		return toastResult("error", "无效的卡片版本号")
+	}
+
+	detail, err := h.svc.TaskDetail(taskID)
+	if err != nil {
+		return toastResult("error", fmt.Sprintf("查询任务 %s 失败。%s", taskID, serve.ActionErrorText(err)))
+	}
+	notif := h.notificationFromDetail(detail)
+	if detail.State.TransitionSeq != cardSeq {
+		note := fmt.Sprintf("卡片已过期（卡片 seq=%d，当前 seq=%d），操作已忽略。", cardSeq, detail.State.TransitionSeq)
+		return CardActionResult{
+			Toast:       &CardToast{Type: "warning", Content: fmt.Sprintf("卡片已过期（当前 seq=%d），请查看最新状态", detail.State.TransitionSeq)},
+			UpdatedCard: BuildCardObject(notif, note),
+		}
+	}
+
+	feedback := strings.TrimSpace(act.FormValue["feedback"])
+	if feedback == "" {
+		// Do not claim event_id or replace card so user can fill feedback and retry.
+		return toastResult("warning", "请填写设计修改意见")
+	}
+	if res, ok := h.claimEvent(eventID); !ok {
+		return res
+	}
+	if err := h.svc.SubmitDecisionAndResume(taskID, feedback); err != nil {
+		return toastResult("error", fmt.Sprintf("提交设计意见失败。%s", serve.ActionErrorText(err)))
+	}
+	note := fmt.Sprintf("已写入设计意见并触发重写设计（操作者：%s · %s）：%s",
+		openID, h.now().Format("15:04:05"), truncateRunes(feedback, 100))
+	return CardActionResult{
+		Toast:       &CardToast{Type: "success", Content: "已提交设计意见，正在重写设计稿"},
+		UpdatedCard: BuildCardObject(notif, note),
+	}
+}
+
+func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID string) CardActionResult {
+	taskID := strings.TrimSpace(act.Value["task_id"])
+	kind := strings.ToLower(strings.TrimSpace(act.Value["kind"]))
+	if taskID == "" || (kind != "design" && kind != "diff" && kind != "delivery" && kind != "logs") {
+		return toastResult("error", "无效的预览按钮载荷")
+	}
+	targetChat := strings.TrimSpace(act.OpenChatID)
+	if targetChat == "" {
+		targetChat = strings.TrimSpace(act.OperatorOpenID)
+	}
+	if targetChat == "" || (h.sendCard == nil && h.sendText == nil) {
+		return toastResult("warning", fmt.Sprintf("无法推送到聊天，请发送 show %s %s 查看", taskID, kind))
+	}
+
+	content, err := h.svc.TaskFullPreview(taskID, kind)
+	if err != nil {
+		return toastResult("error", fmt.Sprintf("读取内容失败。%s", serve.ActionErrorText(err)))
+	}
+	if res, ok := h.claimEvent(eventID); !ok {
+		return res
+	}
+
+	label := "设计稿"
+	switch kind {
+	case "diff":
+		label = "代码 Diff"
+	case "delivery":
+		label = "交付报告"
+	case "logs":
+		label = "验证日志"
+	}
+	chunks := splitTextChunks(content, 2800)
+	sendAll := func(bgCtx context.Context) {
+		for idx, chunk := range chunks {
+			sendCtx, cancel := context.WithTimeout(bgCtx, sdkReqTimeout)
+			title := fmt.Sprintf("%s · %s", taskID, label)
+			note := fmt.Sprintf("第 %d/%d 段", idx+1, len(chunks))
+			if len(chunks) == 1 {
+				note = "完整内容"
+			}
+			sent := false
+			if h.sendCard != nil {
+				md := chunk
+				if kind == "diff" || kind == "logs" {
+					md = "```text\n" + chunk + "\n```"
+				}
+				if cardJSON, merr := BuildDocumentPreviewCard(title, md, note); merr == nil {
+					if serr := h.sendCard(sendCtx, targetChat, cardJSON); serr == nil {
+						sent = true
+					} else {
+						slog.Warn("feishu: send preview card failed, falling back to text",
+							"task_id", taskID, "kind", kind, "chunk", idx+1, "error", serr)
+					}
+				}
+			}
+			if !sent && h.sendText != nil {
+				text := fmt.Sprintf("%s（%s）\n\n%s", title, note, chunk)
+				if serr := h.sendText(sendCtx, targetChat, text); serr != nil {
+					slog.Warn("feishu: send preview text failed",
+						"task_id", taskID, "kind", kind, "chunk", idx+1, "error", serr)
+				}
+			}
+			cancel()
+		}
+	}
+
+	if h.tracker != nil {
+		if !h.tracker.Go(sendAll) {
+			return toastResult("error", "服务正在停机，暂无法发送预览")
+		}
+	} else {
+		go sendAll(context.Background())
+	}
+
+	// Keep the original confirmation/completion card intact so the user can act right after reading.
+	return toastResult("info", fmt.Sprintf("已将%s发送至当前聊天（共 %d 段）", label, len(chunks)))
+}
+
+func splitTextChunks(s string, maxRunes int) []string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+	if s == "" {
+		return []string{"（内容为空）"}
+	}
+	if maxRunes <= 0 {
+		maxRunes = 2800
+	}
+	var chunks []string
+	var cur strings.Builder
+	curLen := 0
+	flush := func() {
+		if cur.Len() > 0 {
+			chunks = append(chunks, strings.TrimRight(cur.String(), "\n"))
+			cur.Reset()
+			curLen = 0
+		}
+	}
+	for _, line := range strings.Split(s, "\n") {
+		lineRunes := []rune(line)
+		if len(lineRunes) > maxRunes {
+			flush()
+			for len(lineRunes) > maxRunes {
+				chunks = append(chunks, string(lineRunes[:maxRunes]))
+				lineRunes = lineRunes[maxRunes:]
+			}
+			if len(lineRunes) > 0 {
+				cur.WriteString(string(lineRunes))
+				curLen = len(lineRunes)
+			}
+			continue
+		}
+		if curLen > 0 && curLen+1+len(lineRunes) > maxRunes {
+			flush()
+		}
+		if curLen > 0 {
+			cur.WriteByte('\n')
+			curLen++
+		}
+		cur.WriteString(line)
+		curLen += len(lineRunes)
+	}
+	flush()
+	if len(chunks) == 0 {
+		return []string{s}
+	}
+	return chunks
 }
 
 func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, eventID, openID, action string) CardActionResult {
@@ -836,6 +1016,31 @@ func NewSDKSendTextFunc(client *lark.Client) SendTextFunc {
 		}
 		if !resp.Success() {
 			return fmt.Errorf("feishu: send text failed: code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		return nil
+	}
+}
+
+// NewSDKSendCardFunc returns a SendCardFunc sending an interactive card message to a chat_id/open_id.
+func NewSDKSendCardFunc(client *lark.Client) SendCardFunc {
+	return func(ctx context.Context, chatID, cardJSON string) error {
+		if client == nil || strings.TrimSpace(chatID) == "" {
+			return nil
+		}
+		req := larkim.NewCreateMessageReqBuilder().
+			ReceiveIdType(receiveIDTypeFor(chatID)).
+			Body(&larkim.CreateMessageReqBody{
+				ReceiveId: buildStrPtr(chatID),
+				MsgType:   buildStrPtr(larkim.MsgTypeInteractive),
+				Content:   buildStrPtr(cardJSON),
+			}).
+			Build()
+		resp, err := client.Im.Message.Create(ctx, req)
+		if err != nil {
+			return fmt.Errorf("feishu: send card: %w", err)
+		}
+		if !resp.Success() {
+			return fmt.Errorf("feishu: send card failed: code=%d msg=%s", resp.Code, resp.Msg)
 		}
 		return nil
 	}

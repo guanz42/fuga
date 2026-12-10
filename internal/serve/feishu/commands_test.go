@@ -24,10 +24,13 @@ type fakeCommandService struct {
 	ignoreCalls  int
 	exportCalls  int
 	resumeCalls  int
-	cancelCalls  int
-	commitCalls  int
-	previewCalls int
-	lastCancel   string
+	cancelCalls   int
+	commitCalls   int
+	previewCalls  int
+	feedbackCalls int
+	lastFeedback  struct{ taskID, text string }
+	feedbackErr   error
+	lastCancel    string
 	lastPreview  struct{ taskID, kind string }
 	previewText  string
 	previewErr   error
@@ -72,6 +75,15 @@ func (f *fakeCommandService) TaskPreview(taskID, kind string) (string, error) {
 		return f.previewText, nil
 	}
 	return "preview:" + kind + ":" + taskID, nil
+}
+func (f *fakeCommandService) TaskFullPreview(taskID, kind string) (string, error) {
+	return f.TaskPreview(taskID, kind)
+}
+func (f *fakeCommandService) SubmitDecisionAndResume(taskID, feedback string) error {
+	f.feedbackCalls++
+	f.lastFeedback.taskID = taskID
+	f.lastFeedback.text = feedback
+	return f.feedbackErr
 }
 func (f *fakeCommandService) Cancel(taskID string) error {
 	f.cancelCalls++
@@ -336,6 +348,7 @@ func TestCommandHandlerNewMobileCommands(t *testing.T) {
 	for _, m := range []InboundMessage{
 		{EventID: "ev-diff", OpenID: "ou_owner", ChatID: "oc_1", Text: "diff t1"},
 		{EventID: "ev-show", OpenID: "ou_owner", ChatID: "oc_1", Text: "show t1 delivery"},
+		{EventID: "ev-fb", OpenID: "ou_owner", ChatID: "oc_1", Text: `feedback t1 "拆分菜单守卫到独立函数"`},
 		{EventID: "ev-cancel", OpenID: "ou_owner", ChatID: "oc_1", Text: "cancel t1"},
 		{EventID: "ev-commit", OpenID: "ou_owner", ChatID: "oc_1", Text: `commit t1 --message "feat: done"`},
 		{EventID: "ev-commit-br", OpenID: "ou_owner", ChatID: "oc_1", Text: `commit t1 --branch fuga/custom`},
@@ -355,11 +368,14 @@ func TestCommandHandlerNewMobileCommands(t *testing.T) {
 	if svc.commitCalls != 2 || svc.lastCommit.opts.Branch != "fuga/custom" {
 		t.Fatalf("unexpected commit calls: %d %+v", svc.commitCalls, svc.lastCommit)
 	}
-	if !strings.Contains(replies[3], "未 push") || !strings.Contains(replies[5], "支持本地提交") || !strings.Contains(replies[5], "codex / gpt-5.3-codex") {
+	if svc.feedbackCalls != 1 || svc.lastFeedback.text != "拆分菜单守卫到独立函数" {
+		t.Fatalf("unexpected feedback calls: %d %+v", svc.feedbackCalls, svc.lastFeedback)
+	}
+	if !strings.Contains(replies[4], "未 push") || !strings.Contains(replies[6], "支持本地提交") || !strings.Contains(replies[6], "codex / gpt-5.3-codex") {
 		t.Errorf("unexpected replies: %q", replies)
 	}
-	if !strings.Contains(replies[6], "支持本地提交（t1）") {
-		t.Errorf("list reply missing title: %q", replies[6])
+	if !strings.Contains(replies[7], "支持本地提交（t1）") {
+		t.Errorf("list reply missing title: %q", replies[7])
 	}
 }
 

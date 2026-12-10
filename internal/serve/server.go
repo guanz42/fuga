@@ -312,6 +312,8 @@ func (s *Server) handleAPITaskSubtree(w http.ResponseWriter, r *http.Request) {
 		s.handleCancel(w, r, taskID)
 	case "commit":
 		s.handleCommit(w, r, taskID)
+	case "decision":
+		s.handleDecision(w, r, taskID)
 	default:
 		if strings.HasPrefix(parts[1], "attempts/") {
 			s.handleAttemptSubtree(w, r, taskID, strings.TrimPrefix(parts[1], "attempts/"))
@@ -496,6 +498,36 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, taskID str
 		"commit_message":    res.CommitMessage,
 		"already_committed": res.AlreadyCommitted,
 		"state":             res.State,
+	})
+}
+
+func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request, taskID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
+		return
+	}
+	var req struct {
+		Feedback string `json:"feedback"`
+	}
+	if err := decodeActionPayload(r, &req, func(r *http.Request) {
+		req.Feedback = r.PostFormValue("feedback")
+	}); err != nil {
+		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	if err := s.actions.SubmitDecisionAndResume(taskID, req.Feedback); err != nil {
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":  "accepted",
+		"task_id": taskID,
 	})
 }
 

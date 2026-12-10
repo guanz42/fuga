@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -398,6 +399,62 @@ func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, e
 		CommitSHA:     commitSHA,
 		CommitMessage: message,
 	}, nil
+}
+
+// UpdateDecision atomically appends human architectural feedback to <task-dir>/decision.md while
+// holding task.lock and verifying IDLE process state. It intentionally leaves st.Hashes.DecisionMD
+// unchanged so a subsequent Resume naturally detects the input hash change and re-runs from the
+// earliest affected stage (design when enabled, else dev).
+func (e *Engine) UpdateDecision(taskID, feedback string) (state.TaskState, error) {
+	feedback = strings.TrimSpace(feedback)
+	if feedback == "" {
+		return state.TaskState{}, newUsageErr(CodeInvalidInput, "decision feedback must not be empty", nil)
+	}
+	taskDir, st, lock, err := e.openDeliveryTask(taskID, "decision")
+	if err != nil {
+		return st, err
+	}
+	defer lock.Release()
+
+	decisionPath := filepath.Join(taskDir, "decision.md")
+	var existing string
+	if data, rerr := os.ReadFile(decisionPath); rerr == nil {
+		existing = strings.TrimRight(string(data), "\n")
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return st, fmt.Errorf("read decision.md: %w", rerr)
+	}
+
+	var next strings.Builder
+	if existing != "" {
+		next.WriteString(existing)
+		next.WriteString("\n\n")
+	}
+	fmt.Fprintf(&next, "## 人工反馈 (%s)\n\n%s\n", e.opts.Now().Format(time.RFC3339), feedback)
+
+	tmpPath := decisionPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return st, fmt.Errorf("open temp decision.md: %w", err)
+	}
+	if _, err := f.WriteString(next.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return st, fmt.Errorf("write temp decision.md: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return st, fmt.Errorf("sync temp decision.md: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return st, fmt.Errorf("close temp decision.md: %w", err)
+	}
+	if err := os.Rename(tmpPath, decisionPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return st, fmt.Errorf("rename temp decision.md: %w", err)
+	}
+	return st, nil
 }
 
 func (e *Engine) openDeliveryTask(taskID, command string) (string, state.TaskState, *TaskLock, error) {

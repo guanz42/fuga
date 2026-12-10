@@ -195,10 +195,12 @@ type CommandService interface {
 	ListTasks() ([]TaskSummary, error)
 	TaskDetail(taskID string) (TaskDetail, error)
 	TaskPreview(taskID, kind string) (string, error)
+	TaskFullPreview(taskID, kind string) (string, error)
 	AllowedRepoAliases() []string
 	CreateAndStart(req CreateTaskRequest) (state.TaskState, error)
 	Cancel(taskID string) error
 	Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error)
+	SubmitDecisionAndResume(taskID, feedback string) error
 	Export(taskID string, force bool) (engine.ExportResult, error)
 	CommitLocal(taskID string, opts engine.CommitOptions) (engine.CommitResult, error)
 	StartResume(taskID, fromStage string) error
@@ -255,6 +257,11 @@ func (a *ActionService) TaskDetail(taskID string) (TaskDetail, error) {
 // TaskPreview implements CommandService.
 func (a *ActionService) TaskPreview(taskID, kind string) (string, error) {
 	return BuildTaskPreview(a.runsRoot, taskID, kind)
+}
+
+// TaskFullPreview implements CommandService.
+func (a *ActionService) TaskFullPreview(taskID, kind string) (string, error) {
+	return BuildTaskFullPreview(a.runsRoot, taskID, kind)
 }
 
 // AllowedRepoAliases returns the sorted list of repository aliases configured in global
@@ -463,6 +470,19 @@ func (a *ActionService) Ignore(taskID, reportAttemptID, findingID, reason string
 	}
 	eng := engine.New(a.baseCfg, nil, nil)
 	return eng.Ignore(taskID, reportAttemptID, findingID, reason)
+}
+
+// SubmitDecisionAndResume atomically records human feedback into decision.md and immediately
+// starts an asynchronous resume so the engine re-runs from the invalidated stage (e.g. design).
+func (a *ActionService) SubmitDecisionAndResume(taskID, feedback string) error {
+	if _, err := resolveTaskDir(a.runsRoot, taskID); err != nil {
+		return err
+	}
+	eng := engine.New(a.baseCfg, nil, nil)
+	if _, err := eng.UpdateDecision(taskID, feedback); err != nil {
+		return err
+	}
+	return a.StartResume(taskID, "")
 }
 
 // Export synchronously rebuilds and verifies candidate.patch via engine.Export.

@@ -159,6 +159,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				HasNotifyChat:  strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID) != "",
 				PatchCard:      feishu.NewSDKPatchCardFunc(sdkClient),
 				SendText:       feishu.NewSDKSendTextFunc(sdkClient),
+				SendCard:       feishu.NewSDKSendCardFunc(sdkClient),
 			},
 		)
 		if err := longConn.InstallHandler(feishu.BuildEventDispatcher(cmdHandler, cardHandler)); err != nil {

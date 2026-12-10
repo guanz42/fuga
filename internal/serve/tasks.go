@@ -287,11 +287,24 @@ func trimTaskID(raw string) string {
 	return strings.TrimSpace(strings.TrimSuffix(raw, "/"))
 }
 
-const maxPreviewRunes = 2800
+const (
+	maxPreviewRunes  = 2800
+	maxFullReadRunes = 24000
+)
 
 // BuildTaskPreview returns a read-only truncated text preview of task artifacts ("diff", "design",
 // "delivery", or "logs") for mobile inspection without exposing arbitrary host paths.
 func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
+	return buildTaskPreviewWithLimit(runsRoot, taskID, kind, maxPreviewRunes)
+}
+
+// BuildTaskFullPreview returns a larger read-only text view (up to 24k runes) suitable for chunked
+// delivery into Feishu chat when the user clicks "View full design" or "View code diff".
+func BuildTaskFullPreview(runsRoot, taskID, kind string) (string, error) {
+	return buildTaskPreviewWithLimit(runsRoot, taskID, kind, maxFullReadRunes)
+}
+
+func buildTaskPreviewWithLimit(runsRoot, taskID, kind string, limit int) (string, error) {
 	taskDir, err := resolveTaskDir(runsRoot, taskID)
 	if err != nil {
 		return "", err
@@ -319,7 +332,7 @@ func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
 		}
 		if strings.TrimSpace(diffText) != "" {
 			b.WriteString("补丁摘录：\n")
-			b.WriteString(truncatePreviewHead(diffText, maxPreviewRunes))
+			b.WriteString(truncatePreviewHead(diffText, limit))
 		}
 		if b.Len() == 0 {
 			return "基线与当前检查点之间无代码变更。", nil
@@ -334,7 +347,7 @@ func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return truncatePreviewHead(text, maxPreviewRunes), nil
+		return truncatePreviewHead(text, limit), nil
 
 	case "delivery":
 		text, err := readLocalRegularFile(taskDir, "delivery.md")
@@ -344,7 +357,7 @@ func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
 			}
 			return "", err
 		}
-		return truncatePreviewHead(text, maxPreviewRunes), nil
+		return truncatePreviewHead(text, limit), nil
 
 	case "logs":
 		rel := ""
@@ -366,7 +379,7 @@ func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("文件：%s\n\n%s", rel, truncatePreviewTail(text, maxPreviewRunes)), nil
+		return fmt.Sprintf("文件：%s\n\n%s", rel, truncatePreviewTail(text, limit)), nil
 
 	default:
 		return "", fmt.Errorf("不支持的查看类型 %q（支持 diff / design / delivery / logs）", kind)

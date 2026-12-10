@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"fuga/internal/gitops"
 	"fuga/internal/report"
 	"fuga/internal/state"
+	"fuga/internal/validator"
 )
 
 const (
@@ -62,9 +64,12 @@ type Notification struct {
 	MaxAgentCalls      int
 	TokensUsed         *int64
 	CostUSD            *float64
-	StageTimeline      []StageTimelineItem
-	ChangeSummary      string
-	DeliveryModeLabel  string
+	StageTimeline       []StageTimelineItem
+	ChangeSummary       string
+	DesignReviewSummary string
+	DesignPreview       string
+	IsDesignConfirm     bool
+	DeliveryModeLabel   string
 	DeliveryBranch     string
 	DeliveryCommitSHA  string
 	Blocking           []BlockingItem
@@ -350,6 +355,9 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 	n.StageExecutor, n.StageDurationMS = resolveStageExecutor(st, n.Stage, n.Event, n.TransitionSeq)
 	n.StageTimeline = buildStageTimeline(st)
 	n.Stale = n.TransitionSeq != 0 && n.TransitionSeq != st.TransitionSeq
+	n.IsDesignConfirm = n.Event == "awaiting_design_confirmation" ||
+		(st.PauseAfterDesign && st.TaskStatus == state.TaskWaitingUser &&
+			st.IsStageValidlyCompleted(state.StageDesignReview) && !st.IsStageValidlyCompleted(state.StageDev))
 	if active != nil {
 		n.CanCancel = st.TaskStatus == state.TaskRunning && active(st.TaskID)
 	}
@@ -410,7 +418,41 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 				n.ChangeSummary = strings.TrimSpace(summary)
 			}
 		}
+
+		if n.IsDesignConfirm {
+			if rev := st.Evidence.DesignReview; rev != nil && rev.ReportPath != "" {
+				if raw, rerr := report.ReadReview(taskDir, rev.ReportPath); rerr == nil {
+					counts := raw.SeverityCounts()
+					var notes []string
+					if counts[validator.SeverityMedium] > 0 {
+						notes = append(notes, fmt.Sprintf("中 %d", counts[validator.SeverityMedium]))
+					}
+					if counts[validator.SeverityLow] > 0 {
+						notes = append(notes, fmt.Sprintf("低 %d", counts[validator.SeverityLow]))
+					}
+					sum := strings.TrimSpace(raw.Summary)
+					if len(notes) > 0 {
+						sum += "（非阻塞建议：" + strings.Join(notes, " · ") + "）"
+					}
+					n.DesignReviewSummary = strings.TrimSpace(sum)
+				}
+			}
+			if st.ActiveDesignPath != "" && filepath.IsLocal(st.ActiveDesignPath) {
+				if data, rerr := os.ReadFile(filepath.Join(taskDir, st.ActiveDesignPath)); rerr == nil {
+					n.DesignPreview = truncateDesignPreview(string(data), 550)
+				}
+			}
+		}
 	}
+}
+
+func truncateDesignPreview(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxRunes])) + "\n…（点击下方「查看完整设计稿」阅读全文）"
 }
 
 func populateTaskNotificationFacts(taskDir string, n *Notification, active jobActive) {

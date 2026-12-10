@@ -348,6 +348,16 @@ func BuildProgressCardObject(n serve.Notification, actionNote string) map[string
 	}
 	fmt.Fprintf(&b, "\n最新事件：%s · 序号 %d\n", escapeMarkdown(presentation.EventLabel(n.Event)), n.TransitionSeq)
 	appendDiagnosticAndSummary(&b, n)
+	if strings.TrimSpace(n.DesignReviewSummary) != "" {
+		b.WriteString("\n**设计评审结论**\n")
+		b.WriteString(escapeMarkdown(truncateRunes(n.DesignReviewSummary, 400)))
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(n.DesignPreview) != "" {
+		b.WriteString("\n**设计方案概要**\n")
+		b.WriteString(escapeMarkdown(truncateRunesPreserveNewlines(n.DesignPreview, 650)))
+		b.WriteString("\n")
+	}
 	if n.DeliveryBranch != "" {
 		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
 			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
@@ -411,6 +421,16 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		fmt.Fprintf(&b, "%s\n", escapeMarkdown(metrics))
 	}
 	appendDiagnosticAndSummary(&b, n)
+	if strings.TrimSpace(n.DesignReviewSummary) != "" {
+		b.WriteString("\n**设计评审结论**\n")
+		b.WriteString(escapeMarkdown(truncateRunes(n.DesignReviewSummary, 400)))
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(n.DesignPreview) != "" {
+		b.WriteString("\n**设计方案概要**\n")
+		b.WriteString(escapeMarkdown(truncateRunesPreserveNewlines(n.DesignPreview, 650)))
+		b.WriteString("\n")
+	}
 	if n.DeliveryBranch != "" {
 		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
 			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
@@ -456,6 +476,11 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 			elements = append(elements,
 				map[string]any{"tag": "hr"},
 				buildIgnoreBlockingForm(n),
+			)
+		} else if n.TaskID != "" && n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" && len(n.Blocking) == 0 {
+			elements = append(elements,
+				map[string]any{"tag": "hr"},
+				buildDesignFeedbackForm(n),
 			)
 		}
 	}
@@ -592,6 +617,41 @@ func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
 	}
 }
 
+func buildDesignFeedbackForm(n serve.Notification) map[string]any {
+	feedbackInput := map[string]any{
+		"tag":         "input",
+		"name":        "feedback",
+		"required":    true,
+		"label":       map[string]any{"tag": "plain_text", "content": "设计修改意见"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "输入需要调整的架构/契约意见，提交后写入 decision.md 并自动重写设计"},
+	}
+	submitBtn := map[string]any{
+		"tag":         "button",
+		"name":        "submit_design_feedback",
+		"action_type": "form_submit",
+		"type":        "default",
+		"text":        map[string]any{"tag": "plain_text", "content": "提交意见并重写设计"},
+		"value": map[string]string{
+			"fuga_action":    "design_feedback",
+			"task_id":        n.TaskID,
+			"transition_seq": strconv.FormatInt(n.TransitionSeq, 10),
+		},
+	}
+	return map[string]any{
+		"tag":  "form",
+		"name": "fuga_design_feedback_form",
+		"elements": []map[string]any{
+			feedbackInput,
+			submitBtn,
+		},
+	}
+}
+
+// BuildDocumentPreviewCard renders a read-only Feishu card carrying a chunk of design.md or code diff.
+func BuildDocumentPreviewCard(title, contentMarkdown, note string) (string, error) {
+	return marshalCard(BuildCreateTaskResultCard(title, "blue", contentMarkdown, note))
+}
+
 func buildCancelButton(n serve.Notification) map[string]any {
 	return map[string]any{
 		"tag":  "button",
@@ -648,10 +708,14 @@ func buildCardActions(n serve.Notification) []map[string]any {
 	var actions []map[string]any
 
 	if n.TaskStatus == "WAITING_USER" || n.TaskStatus == "FAILED" {
+		resumeLabel := "恢复任务"
+		if n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" {
+			resumeLabel = "确认设计并进入开发"
+		}
 		actions = append(actions, map[string]any{
 			"tag":  "button",
 			"type": "primary",
-			"text": map[string]any{"tag": "plain_text", "content": "恢复任务"},
+			"text": map[string]any{"tag": "plain_text", "content": resumeLabel},
 			"value": map[string]string{
 				"fuga_action":    "resume",
 				"task_id":        n.TaskID,
@@ -659,6 +723,19 @@ func buildCardActions(n serve.Notification) []map[string]any {
 				"force":          "false",
 			},
 		})
+		if n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" {
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "查看完整设计稿"},
+				"value": map[string]string{
+					"fuga_action":    "preview",
+					"kind":           "design",
+					"task_id":        n.TaskID,
+					"transition_seq": seqStr,
+				},
+			})
+		}
 	}
 
 	if n.CandidateAvailable {
@@ -697,6 +774,17 @@ func buildCardActions(n serve.Notification) []map[string]any {
 					},
 				})
 			}
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "查看代码 Diff"},
+				"value": map[string]string{
+					"fuga_action":    "preview",
+					"kind":           "diff",
+					"task_id":        n.TaskID,
+					"transition_seq": seqStr,
+				},
+			})
 			actions = append(actions, map[string]any{
 				"tag":  "button",
 				"type": "default",

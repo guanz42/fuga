@@ -326,6 +326,12 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 		}
 		return fmt.Sprintf("任务 %s（%s）：\n%s", cmd.TaskID, cmd.PreviewKind, preview)
 
+	case "feedback":
+		if err := h.svc.SubmitDecisionAndResume(cmd.TaskID, cmd.Reason); err != nil {
+			return fmt.Sprintf("提交任务 %s 修改意见失败。%s", cmd.TaskID, serve.ActionErrorText(err))
+		}
+		return fmt.Sprintf("已写入任务 %s 的设计修改意见并开始重写设计，后续进度将在主卡片实时更新。", cmd.TaskID)
+
 	default:
 		return commandHelp()
 	}
@@ -379,6 +385,7 @@ func commandHelp() string {
 - status <task-id>
 - diff <task-id>（查看代码变更统计与摘要）
 - show <task-id> <design|delivery|logs>（查看设计稿/交付报告/日志摘要）
+- feedback <task-id> "<意见>"（写入 decision.md 并自动重跑设计/开发）
 - cancel <task-id>（中止运行中的托管任务）
 - resume <task-id> [--from <stage>] [--rebind-models]
 - ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]
@@ -582,6 +589,16 @@ func ParseCommand(raw string) (ParsedCommand, error) {
 		default:
 			return ParsedCommand{}, fmt.Errorf("show 类型仅支持 design / delivery / logs，收到 %q", args[1])
 		}
+
+	case "feedback", "decide":
+		if len(args) < 2 {
+			return ParsedCommand{}, fmt.Errorf(`用法：feedback <task-id> "<修改意见>"`)
+		}
+		text := strings.TrimSpace(strings.Join(args[1:], " "))
+		if text == "" {
+			return ParsedCommand{}, fmt.Errorf("修改意见不能为空")
+		}
+		return ParsedCommand{Name: "feedback", TaskID: args[0], Reason: text}, nil
 
 	default:
 		return ParsedCommand{Name: "help"}, nil
