@@ -18,14 +18,15 @@ import (
 //  4. internal/serve and internal/serve/feishu never read os.Stdin or call os.Exit.
 func TestArchitectureAndDependencyBoundaries(t *testing.T) {
 	corePackages := map[string]bool{
-		"fuga/internal/config":    true,
-		"fuga/internal/state":     true,
-		"fuga/internal/gitops":    true,
-		"fuga/internal/provider":  true,
-		"fuga/internal/validator": true,
-		"fuga/internal/prompt":    true,
-		"fuga/internal/engine":    true,
-		"fuga/internal/report":    true,
+		"fuga/internal/config":       true,
+		"fuga/internal/state":        true,
+		"fuga/internal/gitops":       true,
+		"fuga/internal/provider":     true,
+		"fuga/internal/validator":    true,
+		"fuga/internal/prompt":       true,
+		"fuga/internal/engine":       true,
+		"fuga/internal/report":       true,
+		"fuga/internal/presentation": true,
 	}
 
 	cmd := exec.Command("go", "list", "-json", "../../internal/...")

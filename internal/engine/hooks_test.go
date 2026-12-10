@@ -291,7 +291,7 @@ func TestWorkflowPreReviewHooks(t *testing.T) {
 				t.Fatalf("task=%s, quality=%s, budget used=%d", st.TaskStatus, st.QualityStatus, st.AgentCallsUsed)
 			}
 			delivery := readHookTestFile(t, filepath.Join(taskDir, "delivery.md"))
-			if !strings.Contains(delivery, "## External checks") || !strings.Contains(delivery, "[log]("+hook.LogPath+")") {
+			if !strings.Contains(delivery, "## 外部检查") || !strings.Contains(delivery, "[日志]("+hook.LogPath+")") {
 				t.Fatalf("delivery missing hook evidence: %s", delivery)
 			}
 		})

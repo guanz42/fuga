@@ -3,9 +3,11 @@ package serve
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	"html/template"
 	"net/http"
 
+	"fuga/internal/presentation"
 	"fuga/internal/state"
 )
 
@@ -33,6 +35,9 @@ type detailView struct {
 	CSRFToken      string
 	ActionsEnabled bool
 	ShowLogout     bool
+	I18n           string
+	Test           *state.TestEvidence
+	Patch          *state.PatchEvidence
 }
 
 // loginView is the data model rendered by the non-loopback token login page.
@@ -46,10 +51,16 @@ type loginView struct {
 
 func newConsoleTemplates() (*consoleTemplates, error) {
 	funcs := template.FuncMap{
-		// execCount renders a nullable executed count as "unknown" when nil, else its value.
+		"taskStatus":    presentation.TaskStatusLabel,
+		"qualityStatus": presentation.QualityStatusLabel,
+		"processState":  presentation.ProcessStateLabel,
+		"stage":         presentation.StageLabel,
+		"severity":      presentation.SeverityLabel,
+		"disposition":   presentation.DispositionLabel,
+		"yesNo":         presentation.YesNo,
 		"execCount": func(n *int) string {
 			if n == nil {
-				return "unknown"
+				return "未知"
 			}
 			return itoa(int64(*n))
 		},
@@ -70,7 +81,7 @@ func (c *consoleTemplates) renderIndex(w http.ResponseWriter, tasks []TaskSummar
 		ShowLogout: showLogout,
 	}
 	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
-		http.Error(w, "render error", http.StatusInternalServerError)
+		http.Error(w, "页面加载失败", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -79,6 +90,23 @@ func (c *consoleTemplates) renderIndex(w http.ResponseWriter, tasks []TaskSummar
 
 func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail, csrfToken string, actionsEnabled, showLogout bool) {
 	var buf bytes.Buffer
+	labels, err := json.Marshal(consoleI18n{
+		Labels:       presentation.BrowserLabels(),
+		ActionErrors: actionErrors,
+		HTTP:         actionHTTP,
+		Messages: map[string]string{
+			"rawDetails": "原始详情", "unrecorded": "未记录",
+			"taskStatus": "任务状态", "qualityStatus": "质量结论",
+			"resume": "已受理恢复任务", "ignore": "已忽略评审问题",
+			"export": "候选已导出", "patch": "补丁", "delivery": "交付报告",
+			"failed": "操作失败，请稍后重试。", "network": "请求失败，请检查网络连接后重试。",
+			"invalidResponse": "收到无效的操作响应，请刷新任务状态确认结果。",
+		},
+	})
+	if err != nil {
+		http.Error(w, "页面加载失败", http.StatusInternalServerError)
+		return
+	}
 	view := detailView{
 		Page:           "detail",
 		Detail:         detail,
@@ -86,9 +114,18 @@ func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail
 		CSRFToken:      csrfToken,
 		ActionsEnabled: actionsEnabled,
 		ShowLogout:     showLogout,
+		I18n:           string(labels),
+	}
+	st := detail.State
+	evidence := st.QualityEvidence()
+	if evidence.TestsRan {
+		view.Test = st.Evidence.Test
+	}
+	if evidence.PatchAttempted {
+		view.Patch = st.Evidence.Patch
 	}
 	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
-		http.Error(w, "render error", http.StatusInternalServerError)
+		http.Error(w, "页面加载失败", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -104,7 +141,7 @@ func (c *consoleTemplates) renderLogin(w http.ResponseWriter, status int, nextPa
 		Error:     errMsg,
 	}
 	if err := c.tpl.ExecuteTemplate(&buf, "layout.html", view); err != nil {
-		http.Error(w, "render error", http.StatusInternalServerError)
+		http.Error(w, "页面加载失败", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

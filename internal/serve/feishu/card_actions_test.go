@@ -257,7 +257,7 @@ func TestCardActionFastAndSlowExportWithPatchFallbackAndShutdown(t *testing.T) {
 	if patchedMsgID != "om_slow" {
 		t.Errorf("patchedMsgID = %q, want om_slow", patchedMsgID)
 	}
-	if fallbackChat != "oc_slow" || !strings.Contains(fallbackText, "导出成功") || !strings.Contains(fallbackText, "FAILED") {
+	if fallbackChat != "oc_slow" || !strings.Contains(fallbackText, "导出成功") || !strings.Contains(fallbackText, "质量未通过（FAILED）") {
 		t.Errorf("unexpected fallback text: chat=%q text=%q", fallbackChat, fallbackText)
 	}
 }

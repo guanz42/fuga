@@ -16,26 +16,42 @@
     return e;
   }
 
-  function render(ev) {
+  function lookup(words, key) {
+    return Object.prototype.hasOwnProperty.call(words, key) ? words[key] : "";
+  }
+
+  function label(i18n, domain, value) {
+    return lookup(i18n.labels[domain], value) || value || i18n.messages.unrecorded;
+  }
+
+  function render(ev, i18n) {
     var line = el("div", "ev");
     var head = "[" + (ev.transition_seq != null ? ev.transition_seq : "?") + "] " +
-      (ev.event || "") + " · " + (ev.stage || "");
+      label(i18n, "event", ev.event) + " · " + label(i18n, "stage", ev.stage);
     line.appendChild(el("span", "muted", ev.ts ? ev.ts + "  " : ""));
     line.appendChild(el("strong", null, head));
     if (ev.task_status) {
-      line.appendChild(document.createTextNode("  task=" + ev.task_status));
+      line.appendChild(document.createTextNode("  " + i18n.messages.taskStatus + "：" + label(i18n, "taskStatus", ev.task_status)));
     }
     if (ev.quality_status) {
-      line.appendChild(document.createTextNode("  quality=" + ev.quality_status));
+      line.appendChild(document.createTextNode("  " + i18n.messages.qualityStatus + "：" + label(i18n, "qualityStatus", ev.quality_status)));
     }
-    if (ev.summary) {
-      line.appendChild(document.createTextNode("  — " + ev.summary));
+    var reason = lookup(i18n.labels.reason, ev.reason_code);
+    var diagnosis = reason || ev.summary;
+    if (diagnosis) {
+      line.appendChild(el("div", null, diagnosis));
+    }
+    if (reason && ev.summary) {
+      var details = el("details");
+      details.appendChild(el("summary", null, i18n.messages.rawDetails));
+      details.appendChild(el("pre", null, ev.summary));
+      line.appendChild(details);
     }
     return line;
   }
 
-  function appendRow(box, ev) {
-    box.appendChild(render(ev));
+  function appendRow(box, ev, i18n) {
+    box.appendChild(render(ev, i18n));
     while (box.childNodes.length > MAX_ROWS) {
       box.removeChild(box.firstChild);
     }
@@ -69,7 +85,7 @@
     };
   }
 
-  function startTimeline(box, taskId) {
+  function startTimeline(box, taskId, i18n) {
     var lastID = null;
     var abort = new AbortController();
 
@@ -90,7 +106,7 @@
           var feed = makeSSEParser(function (data, id) {
             try {
               var ev = JSON.parse(data);
-              appendRow(box, ev);
+              appendRow(box, ev, i18n);
               if (id != null) lastID = id;
             } catch (e) {
               // ignore malformed frame
@@ -120,9 +136,40 @@
     window.addEventListener("beforeunload", function () { abort.abort(); });
   }
 
-  function wireActions(container) {
+  function actionResult(i18n, action, taskId, status, ok, payload) {
+    var msg = i18n.messages;
+    if (!ok) {
+      var code = payload && payload.code;
+      var diagnosis = lookup(i18n.actionErrors, code) || lookup(i18n.http, status) || msg.failed;
+      return diagnosis + "（HTTP " + status + (lookup(i18n.actionErrors, code) ? " · " + code : "") + "）";
+    }
+    if (!payload || payload.task_id !== taskId) return msg.invalidResponse;
+    if (action === "resume" && status === 202 && payload.status === "accepted") {
+      return msg.resume + " " + payload.task_id;
+    }
+    if (action === "ignore" && typeof payload.finding_id === "string" && payload.finding_id) {
+      return msg.ignore + " " + payload.finding_id;
+    }
+    if (action === "export") {
+      var fields = ["patch_path", "delivery_path", "task_status", "quality_status"];
+      if (fields.every(function (field) { return typeof payload[field] === "string" && payload[field]; })) {
+        return msg.export + "\n" + msg.patch + "：" + payload.patch_path +
+          "\n" + msg.delivery + "：" + payload.delivery_path +
+          "\n" + msg.taskStatus + "：" + label(i18n, "taskStatus", payload.task_status) +
+          "\n" + msg.qualityStatus + "：" + label(i18n, "qualityStatus", payload.quality_status);
+      }
+    }
+    return msg.invalidResponse;
+  }
+
+  function wireActions(container, i18n) {
     var csrf = container.getAttribute("data-csrf") || "";
     var out = document.getElementById("action-result");
+    var taskId = container.getAttribute("data-task");
+    function show(text) {
+      out.style.display = "block";
+      out.textContent = text;
+    }
     var forms = container.querySelectorAll("form.action-form");
     for (var i = 0; i < forms.length; i++) {
       forms[i].addEventListener("submit", function (evt) {
@@ -133,19 +180,14 @@
         if (csrf) headers["X-Fuga-CSRF"] = csrf;
         fetch(form.action, { method: "POST", headers: headers, body: body.toString() })
           .then(function (resp) {
-            return resp.text().then(function (txt) { return { status: resp.status, text: txt }; });
+            return resp.text().then(function (txt) {
+              var payload = null;
+              try { payload = JSON.parse(txt); } catch (_) { /* a plain HTTP error can have no JSON */ }
+              show(actionResult(i18n, form.dataset.action, taskId, resp.status, resp.ok, payload));
+            });
           })
-          .then(function (res) {
-            if (out) {
-              out.style.display = "block";
-              out.textContent = "HTTP " + res.status + "\n" + res.text;
-            }
-          })
-          .catch(function (err) {
-            if (out) {
-              out.style.display = "block";
-              out.textContent = "Request failed: " + err;
-            }
+          .catch(function () {
+            show(i18n.messages.network);
           });
       });
     }
@@ -153,12 +195,12 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     var box = document.getElementById("timeline");
-    if (box) {
-      startTimeline(box, box.getAttribute("data-task"));
-    }
+    if (!box) return;
+    var i18n = JSON.parse(box.getAttribute("data-i18n"));
+    startTimeline(box, box.getAttribute("data-task"), i18n);
     var actions = document.getElementById("actions");
     if (actions) {
-      wireActions(actions);
+      wireActions(actions, i18n);
     }
   });
 })();

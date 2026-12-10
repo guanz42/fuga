@@ -18,8 +18,10 @@ import (
 
 	"fuga/internal/config"
 	"fuga/internal/engine"
+	"fuga/internal/presentation"
 	"fuga/internal/provider"
 	"fuga/internal/report"
+	"fuga/internal/serve"
 	"fuga/internal/state"
 )
 
@@ -32,30 +34,30 @@ const (
 )
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, `fuga — personal multi-agent R&D collaboration CLI
+	fmt.Fprintln(w, `fuga — 个人多智能体研发协作工具
 
-Usage:
+用法
   fuga <command> [options]
 
-Commands:
+命令
   init <repo> --base <sha> --template <bug|feature> (--goal <text> | --goal-file <path>)
       [--decision-file <path>] [--env KEY=VAL ...] [--design] [--pause-after-design]
       [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
   run <task-id>
   resume <task-id> [--from <stage>] [--rebind-models]
   ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
-  status <task-id>
-  list [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
+  status <task-id> [--raw]
+  list [--raw] [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
   prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]
   export <task-id> [--force]
   serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]
   version
 
-Run task commands from the source repository when it sets a project-specific runs_root.
+若原仓库设置了项目级 runs_root，请在该仓库中运行任务命令。
 
-Flags:
-  -h, --help     Show this help message
-  -v, --version  Print fuga version`)
+选项
+  -h, --help     显示帮助
+  -v, --version  显示 Fuga 版本`)
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
@@ -78,7 +80,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		return runServeCommand(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "fuga: unknown command %q\n\n", args[0])
+		fmt.Fprintf(stderr, "fuga: 未知命令 %q\n\n", args[0])
 		usage(stderr)
 		return exitUsageOrBl
 	}
@@ -87,23 +89,24 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 func runCommand(args []string, stdout, stderr io.Writer) int {
 	command := args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
 
 	var initReq engine.InitRequest
 	var goalFile, decisionFile string
 	var from, reason, reportID string
-	var force, rebindModels bool
+	var force, raw, rebindModels bool
 	switch command {
 	case "init":
-		flags.StringVar(&initReq.BaseSHA, "base", "", "base Git commit or ref")
-		flags.StringVar(&initReq.Template, "template", "", "bug or feature")
-		flags.StringVar(&initReq.Goal, "goal", "", "task goal")
-		flags.StringVar(&goalFile, "goal-file", "", "read the task goal from a file")
-		flags.StringVar(&decisionFile, "decision-file", "", "copy a file to decision.md")
-		flags.Func("env", "task hook environment KEY=VAL (repeatable)", func(entry string) error {
+		flags.StringVar(&initReq.BaseSHA, "base", "", "基线 Git 提交或引用")
+		flags.StringVar(&initReq.Template, "template", "", "流程模板（bug 或 feature）")
+		flags.StringVar(&initReq.Goal, "goal", "", "任务目标")
+		flags.StringVar(&goalFile, "goal-file", "", "从文件读取任务目标")
+		flags.StringVar(&decisionFile, "decision-file", "", "将文件复制为 decision.md")
+		flags.Func("env", "任务钩子环境变量 KEY=VAL（可重复）", func(entry string) error {
 			key, value, ok := strings.Cut(entry, "=")
 			if !ok {
-				return errors.New("expected KEY=VAL")
+				return errors.New("应使用 KEY=VAL 格式")
 			}
 			if initReq.HookEnv == nil {
 				initReq.HookEnv = make(map[string]string)
@@ -111,31 +114,31 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			initReq.HookEnv[key] = value
 			return nil
 		})
-		flags.BoolVar(&initReq.EnableDesignStage, "design", false, "enable design and design review")
-		flags.BoolVar(&initReq.PauseAfterDesign, "pause-after-design", false, "pause after design review")
-		flags.StringVar(&initReq.TestCmd, "test-cmd", "", "engineering verification command")
-		flags.Func("accept", "acceptance criterion (repeatable)", func(value string) error {
+		flags.BoolVar(&initReq.EnableDesignStage, "design", false, "启用设计和设计评审")
+		flags.BoolVar(&initReq.PauseAfterDesign, "pause-after-design", false, "设计评审后暂停")
+		flags.StringVar(&initReq.TestCmd, "test-cmd", "", "工程验证命令")
+		flags.Func("accept", "验收条件（可重复）", func(value string) error {
 			initReq.AcceptanceCriteria = append(initReq.AcceptanceCriteria, value)
 			return nil
 		})
-		flags.Func("non-goal", "out-of-scope item (repeatable)", func(value string) error {
+		flags.Func("non-goal", "不做事项（可重复）", func(value string) error {
 			initReq.NonGoals = append(initReq.NonGoals, value)
 			return nil
 		})
 	case "resume":
-		flags.StringVar(&from, "from", "", "resume stage")
-		flags.BoolVar(&rebindModels, "rebind-models", false, "re-probe and rebind configured dev/review providers and models")
+		flags.StringVar(&from, "from", "", "恢复起始阶段")
+		flags.BoolVar(&rebindModels, "rebind-models", false, "重新探测并绑定当前配置的开发/评审后端和模型")
 	case "ignore":
-		flags.StringVar(&reason, "reason", "", "reason for accepting the finding")
-		flags.StringVar(&reportID, "report", "", "current review attempt ID")
+		flags.StringVar(&reason, "reason", "", "忽略评审问题的理由")
+		flags.StringVar(&reportID, "report", "", "当前评审报告尝试 ID")
+	case "status":
+		flags.BoolVar(&raw, "raw", false, "保留原有的脚本输出格式")
 	case "export":
-		flags.BoolVar(&force, "force", false, "export a verified patch even when candidate quality has not passed")
+		flags.BoolVar(&force, "force", false, "强制重建和校验补丁，并导出交付报告")
 	}
 
 	if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
-		flags.SetOutput(stdout)
-		usage(stdout)
-		flags.PrintDefaults()
+		printCommandHelp(stdout, flags)
 		return exitOK
 	}
 	requiredArgs := 1
@@ -143,17 +146,19 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		requiredArgs++
 	}
 	if len(args) <= requiredArgs {
-		fmt.Fprintf(stderr, "fuga %s: missing required argument\n", command)
+		fmt.Fprintf(stderr, "fuga %s: 缺少必填参数\n", command)
 		return exitUsageOrBl
 	}
 	if err := flags.Parse(args[1+requiredArgs:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printCommandHelp(stdout, flags)
 			return exitOK
 		}
-		return exitUsageOrBl
+		printCommandHelp(stderr, flags)
+		return cliError(stderr, command, fmt.Errorf("参数无效：%w", err), exitUsageOrBl)
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintf(stderr, "fuga %s: unexpected argument %q\n", command, flags.Arg(0))
+		fmt.Fprintf(stderr, "fuga %s: 多余的参数 %q\n", command, flags.Arg(0))
 		return exitUsageOrBl
 	}
 
@@ -235,7 +240,11 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	case "status":
 		st, err = e.Status(operand)
 		if err == nil {
-			if err := report.Status(stdout, e.TaskDir(st.TaskID), st); err != nil {
+			formatStatus := report.Status
+			if raw {
+				formatStatus = report.StatusRaw
+			}
+			if err := formatStatus(stdout, e.TaskDir(st.TaskID), st); err != nil {
 				return cliError(stderr, command, err, exitFailed)
 			}
 			return exitOK
@@ -253,26 +262,33 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	return cliError(stderr, command, err, engine.ExitCode(st, err))
 }
 
+func printCommandHelp(w io.Writer, flags *flag.FlagSet) {
+	usage(w)
+	flags.VisitAll(func(f *flag.Flag) {
+		fmt.Fprintf(w, "  --%s  %s\n", f.Name, f.Usage)
+	})
+}
+
 func readInitFiles(flags *flag.FlagSet, req *engine.InitRequest, goalFile, decisionFile string) error {
 	supplied := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
 	if supplied["goal"] == supplied["goal-file"] {
-		return errors.New("supply exactly one of --goal or --goal-file")
+		return errors.New("请提供 --goal 或 --goal-file，两者只能选一项")
 	}
 	if supplied["goal-file"] {
 		data, err := os.ReadFile(goalFile)
 		if err != nil {
-			return fmt.Errorf("read --goal-file: %w", err)
+			return fmt.Errorf("读取 --goal-file 失败： %w", err)
 		}
 		req.Goal = string(data)
 	}
 	if strings.TrimSpace(req.Goal) == "" {
-		return errors.New("goal is required")
+		return errors.New("任务目标不能为空")
 	}
 	if supplied["decision-file"] {
 		data, err := os.ReadFile(decisionFile)
 		if err != nil {
-			return fmt.Errorf("read --decision-file: %w", err)
+			return fmt.Errorf("读取 --decision-file 失败： %w", err)
 		}
 		req.DecisionContent = string(data)
 		req.HasDecisionContent = true
@@ -319,7 +335,12 @@ func cliProgressOptions(w io.Writer) func(*engine.Options) {
 			mu.Lock()
 			defer mu.Unlock()
 			ts := time.Now().Format("15:04:05")
-			fmt.Fprintf(w, "[%s] %s · %s: %s\n", ts, ev.Stage, ev.Event, ev.Summary)
+			fmt.Fprintf(w, "[%s] %s · %s",
+				ts, presentation.StageLabel(ev.Stage), presentation.EventLabel(ev.Event))
+			if diagnosis := presentation.Diagnostic(ev.ReasonCode, ev.Summary); diagnosis != "" {
+				fmt.Fprintf(w, "。%s", diagnosis)
+			}
+			fmt.Fprintln(w)
 		}
 		o.OnStageEvent = func(stage, _ string, ev provider.StreamEvent) {
 			if w == nil {
@@ -333,34 +354,68 @@ func cliProgressOptions(w io.Writer) func(*engine.Options) {
 				}
 				lastDeltaAt = time.Now()
 			}
-			ts := time.Now().Format("15:04:05")
+			var action string
+			var detail string
 			switch ev.Type {
+			case provider.EventTurnStarted:
+				action = "会话已开始"
 			case provider.EventToolStart:
-				fmt.Fprintf(w, "[%s]   %s · tool %s\n", ts, stage, ev.Summary)
+				action, detail = "调用工具", ev.Summary
+			case provider.EventToolEnd:
+				action, detail = "工具调用结束", ev.Summary
 			case provider.EventModelResolved:
-				fmt.Fprintf(w, "[%s]   %s · model %s\n", ts, stage, ev.RawModel)
+				action, detail = "已识别模型", ev.RawModel
+			case provider.EventTextDelta:
+				action, detail = "模型输出", ev.Summary
+				if strings.TrimSpace(detail) == "" {
+					return
+				}
 			case provider.EventUsageUpdate:
-				if ev.TokensUsed != nil {
-					fmt.Fprintf(w, "[%s]   %s · tokens=%d\n", ts, stage, *ev.TokensUsed)
-				}
+				action = "更新用量"
 			case provider.EventResult:
-				if ev.TokensUsed != nil && ev.CostUSD != nil {
-					fmt.Fprintf(w, "[%s]   %s · done (tokens=%d, cost=$%.4f)\n", ts, stage, *ev.TokensUsed, *ev.CostUSD)
-				} else if ev.TokensUsed != nil {
-					fmt.Fprintf(w, "[%s]   %s · done (tokens=%d)\n", ts, stage, *ev.TokensUsed)
-				}
-			case provider.EventTurnStarted, provider.EventTextDelta, provider.EventWarning, provider.EventError:
-				if strings.TrimSpace(ev.Summary) != "" {
-					fmt.Fprintf(w, "[%s]   %s · %s\n", ts, stage, ev.Summary)
-				}
+				action = "后端执行结束"
+			case provider.EventWarning:
+				action, detail = "后端警告", ev.Summary
+			case provider.EventError:
+				action, detail = "后端错误", ev.Summary
+			default:
+				return
 			}
+			if ev.Type == provider.EventResult || ev.Type == provider.EventUsageUpdate {
+				tokens, cost := "未知", "未知"
+				if ev.TokensUsed != nil {
+					tokens = fmt.Sprint(*ev.TokensUsed)
+				}
+				if ev.CostUSD != nil {
+					cost = fmt.Sprintf("$%.4f", *ev.CostUSD)
+				}
+				detail = fmt.Sprintf("词元 %s，费用 %s", tokens, cost)
+			}
+			fmt.Fprintf(w, "[%s]   %s · %s", time.Now().Format("15:04:05"), presentation.StageLabel(stage), action)
+			if detail != "" {
+				fmt.Fprintf(w, "：%s", detail)
+			}
+			fmt.Fprintln(w)
 		}
 	}
 }
 
 func cliError(stderr io.Writer, command string, err error, code int) int {
 	if err != nil {
-		fmt.Fprintf(stderr, "fuga %s: %v\n", command, err)
+		var engineErr *engine.EngineError
+		if errors.As(err, &engineErr) {
+			if diagnosis := serve.ActionCodeText(engineErr.Code); diagnosis != "" {
+				fmt.Fprintf(stderr, "fuga %s [%s] %s\n", command, engineErr.Code, diagnosis)
+				if msg := strings.TrimSpace(engineErr.Message); msg != "" {
+					fmt.Fprintf(stderr, "详情：%s\n", msg)
+				}
+				if engineErr.Cause != nil {
+					fmt.Fprintf(stderr, "原始原因：%v\n", engineErr.Cause)
+				}
+				return code
+			}
+		}
+		fmt.Fprintf(stderr, "fuga %s 执行失败：%v\n", command, err)
 	}
 	return code
 }

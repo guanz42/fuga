@@ -93,7 +93,7 @@ func (e *Engine) Ignore(taskID, reportAttemptID, findingID, reason string) (stat
 		st.CompletedStages[review.Stage] = true
 	}
 	summary := fmt.Sprintf("%s ignored for report %s (target %s): %s", findingID, review.AttemptID, review.TargetHash, reason)
-	err = e.commitState(taskDir, &st, "finding_ignored", review.Stage, summary)
+	err = e.commitState(taskDir, &st, "finding_ignored", state.ReasonFindingIgnored, review.Stage, summary)
 	return st, err
 }
 
@@ -215,7 +215,7 @@ func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 		return result, err
 	}
 	if err := rebuildPatch(taskDir, &st); err != nil {
-		if saveErr := e.commitState(taskDir, &st, "patch_verify_failed", "patch", err.Error()); saveErr != nil {
+		if saveErr := e.commitState(taskDir, &st, "patch_verify_failed", state.ReasonPatchVerifyFailed, "patch", err.Error()); saveErr != nil {
 			err = saveErr
 		}
 		result.State = st
@@ -227,7 +227,7 @@ func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 	if err := writeDelivery(taskDir, st); err != nil {
 		return result, err
 	}
-	if err := e.commitState(taskDir, &st, "candidate_exported", "delivery", "rebuilt and verified candidate.patch; refreshed delivery.md"); err != nil {
+	if err := e.commitState(taskDir, &st, "candidate_exported", state.ReasonCandidateExported, "delivery", "rebuilt and verified candidate.patch; refreshed delivery.md"); err != nil {
 		result.State = st
 		return result, err
 	}

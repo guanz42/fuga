@@ -227,6 +227,12 @@ func TestCommandHandlerPersistentEventDedupeAndEndToEndCommands(t *testing.T) {
 		t.Errorf("status reply missing blocking finding/attempt: %q", replies[3])
 	}
 
+	if !strings.Contains(replies[3], "等待人工处理（WAITING_USER）") ||
+		!strings.Contains(replies[4], "代码评审（review）") ||
+		!strings.Contains(commandHelp(), "--report <attempt-id>") {
+		t.Fatalf("expected localized status, list, and copyable help: %q", replies)
+	}
+
 	// Replaying ev-res (same process AND after reloading serve-state.json) must NOT re-execute resume!
 	if err := h.HandleMessage(context.Background(), msgs[2]); err != nil {
 		t.Fatalf("replay HandleMessage: %v", err)

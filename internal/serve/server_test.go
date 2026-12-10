@@ -36,6 +36,10 @@ func newTestServer(t *testing.T) (*Server, string) {
 func TestAPIListAndDetail(t *testing.T) {
 	srv, runsRoot := newTestServer(t)
 	st := mkState("task-http", "2026-12-01T10:00:00Z")
+	st.StageHistory = []state.StageRecord{{
+		Stage: state.StageDesign, Result: state.StageResultFailed, AttemptID: "a1",
+		ReasonCode: state.ReasonDesignOutputEmpty, Summary: "design output is empty",
+	}}
 	writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-http", TransitionSeq: 1, Stage: state.StageDev, Event: "stage_started", TaskStatus: state.TaskRunning, QualityStatus: state.QualityPending},
 	)
@@ -69,6 +73,10 @@ func TestAPIListAndDetail(t *testing.T) {
 		t.Errorf("unexpected detail: %+v", detail)
 	}
 
+	if len(detail.State.StageHistory) != 1 || detail.State.StageHistory[0] != st.StageHistory[0] {
+		t.Errorf("detail did not preserve the raw attempt: %+v", detail.State.StageHistory)
+	}
+
 	// 404 for unknown.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tasks/nope", nil))
@@ -83,7 +91,8 @@ func TestAPIEventsJSONAndAfterSeq(t *testing.T) {
 	writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-ev", TransitionSeq: 1, Event: "a", TaskStatus: state.TaskRunning},
 		state.Event{TS: "t2", TaskID: "task-ev", TransitionSeq: 2, Event: "b", TaskStatus: state.TaskRunning},
-		state.Event{TS: "t3", TaskID: "task-ev", TransitionSeq: 3, Event: "c", TaskStatus: state.TaskWaitingUser},
+		state.Event{TS: "t3", TaskID: "task-ev", TransitionSeq: 3, Event: "stage_blocked", TaskStatus: state.TaskWaitingUser,
+			ReasonCode: state.ReasonVerificationCommandMissing, Summary: "verification command is empty"},
 	)
 	h := srv.Handler()
 
@@ -99,8 +108,10 @@ func TestAPIEventsJSONAndAfterSeq(t *testing.T) {
 	if len(events) != 2 || events[0].TransitionSeq != 2 || events[1].TransitionSeq != 3 {
 		t.Fatalf("unexpected events: %+v", events)
 	}
-	if events[1].TaskStatus != state.TaskWaitingUser {
-		t.Errorf("task_status not serialized: %+v", events[1])
+	if events[0].ReasonCode != "" || events[1].TaskStatus != state.TaskWaitingUser ||
+		events[1].ReasonCode != state.ReasonVerificationCommandMissing || events[1].Summary != "verification command is empty" ||
+		strings.Count(rec.Body.String(), "\"reason_code\"") != 1 {
+		t.Errorf("event fields changed: %s", rec.Body.String())
 	}
 }
 
@@ -109,7 +120,8 @@ func TestSSEStreamReplaysHistory(t *testing.T) {
 	st := mkState("task-sse", "2026-12-01T10:00:00Z")
 	writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-sse", TransitionSeq: 1, Event: "stage_started", Stage: state.StageDev, TaskStatus: state.TaskRunning},
-		state.Event{TS: "t2", TaskID: "task-sse", TransitionSeq: 2, Event: "stage_completed", Stage: state.StageDev, TaskStatus: state.TaskRunning},
+		state.Event{TS: "t2", TaskID: "task-sse", TransitionSeq: 2, Event: "stage_completed", Stage: state.StageDev, TaskStatus: state.TaskRunning,
+			ReasonCode: state.ReasonCheckpointCreated},
 	)
 	h := srv.Handler()
 
@@ -148,6 +160,10 @@ func TestSSEStreamReplaysHistory(t *testing.T) {
 	}
 	if !strings.Contains(body, "event: stage_completed") {
 		t.Errorf("expected named event, body=%q", body)
+	}
+
+	if !strings.Contains(body, "\"reason_code\":\"checkpoint_created\"") {
+		t.Errorf("SSE did not preserve reason_code: %s", body)
 	}
 
 	// Verify each data line is valid JSON with a transition_seq.

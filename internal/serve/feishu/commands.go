@@ -13,6 +13,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"fuga/internal/engine"
+	"fuga/internal/presentation"
 	"fuga/internal/serve"
 	"fuga/internal/validator"
 )
@@ -186,41 +187,48 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 	case "list":
 		tasks, err := h.svc.ListTasks()
 		if err != nil {
-			return fmt.Sprintf("读取任务列表失败：%v", err)
+			return fmt.Sprintf("读取任务列表失败。%s", serve.ActionErrorText(err))
 		}
 		if len(tasks) == 0 {
-			return "当前 runs_root 下无任务。"
+			return "暂无任务。"
 		}
 		var b strings.Builder
 		b.WriteString(fmt.Sprintf("任务列表（共 %d 个）：\n", len(tasks)))
 		for _, t := range tasks {
 			if t.Corrupt {
-				b.WriteString(fmt.Sprintf("- %s [CORRUPT] %s\n", t.TaskID, t.Error))
+				b.WriteString(fmt.Sprintf("- %s：任务状态无法读取\n", t.TaskID))
 				continue
 			}
-			b.WriteString(fmt.Sprintf("- %s | %s | quality=%s | stage=%s | calls=%d/%d\n",
-				t.TaskID, t.TaskStatus, t.QualityStatus, t.CurrentStage, t.AgentCallsUsed, t.MaxAgentCalls))
+			b.WriteString(fmt.Sprintf("- %s | %s | 质量结论 %s | 当前阶段 %s | 模型调用 %d/%d\n",
+				t.TaskID, taskStatus(t.TaskStatus), qualityStatus(t.QualityStatus),
+				presentation.WithRaw(presentation.StageLabel(t.CurrentStage), t.CurrentStage), t.AgentCallsUsed, t.MaxAgentCalls))
 		}
 		return strings.TrimRight(b.String(), "\n")
 
 	case "status":
 		d, err := h.svc.TaskDetail(cmd.TaskID)
 		if err != nil {
-			return fmt.Sprintf("查询任务 %s 失败：%v", cmd.TaskID, err)
+			return fmt.Sprintf("查询任务 %s 失败。%s", cmd.TaskID, serve.ActionErrorText(err))
 		}
 		var b strings.Builder
 		st := d.State
-		b.WriteString(fmt.Sprintf("任务 %s\nstatus=%s | quality=%s | stage=%s | process=%s\n",
-			st.TaskID, st.TaskStatus, st.QualityStatus, st.CurrentStage, st.ProcessState))
-		b.WriteString(fmt.Sprintf("revisions: design %d/%d, code %d/%d | calls=%d/%d | active_job=%t\n",
+		b.WriteString(fmt.Sprintf("任务 %s\n任务状态 %s | 质量结论 %s | 当前阶段 %s | 进程状态 %s\n",
+			st.TaskID, taskStatus(st.TaskStatus), qualityStatus(st.QualityStatus),
+			presentation.WithRaw(presentation.StageLabel(st.CurrentStage), st.CurrentStage),
+			presentation.WithRaw(presentation.ProcessStateLabel(st.ProcessState), st.ProcessState)))
+		b.WriteString(fmt.Sprintf("修订次数：设计 %d/%d，代码 %d/%d | 模型调用 %d/%d | 正在恢复：%s\n",
 			st.DesignRevisionCount, st.MaxRevisions, st.CodeRevisionCount, st.MaxRevisions,
-			st.AgentCallsUsed, st.MaxAgentCalls, d.ActiveJob))
+			st.AgentCallsUsed, st.MaxAgentCalls, presentation.YesNo(d.ActiveJob)))
 		var blockingLines []string
 		for _, rev := range d.ActiveReviews {
+			if rev.Error != "" {
+				fmt.Fprintf(&b, "评审报告无法读取（%s，--report %s）\n", rev.ReportPath, rev.AttemptID)
+				continue
+			}
 			for _, f := range rev.Findings {
 				if f.Disposition == validator.StatusOpen {
 					blockingLines = append(blockingLines, fmt.Sprintf("- [%s] %s (%s) --report %s: %s",
-						f.Severity, f.ID, rev.Stage, rev.AttemptID, f.Claim))
+						presentation.SeverityLabel(f.Severity), f.ID, presentation.StageLabel(rev.Stage), rev.AttemptID, f.Claim))
 				}
 			}
 		}
@@ -243,39 +251,54 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 			err = h.svc.StartResume(cmd.TaskID, cmd.FromStage)
 		}
 		if err != nil {
-			return fmt.Sprintf("恢复任务 %s 被拒绝：%v", cmd.TaskID, err)
+			return fmt.Sprintf("恢复任务 %s 被拒绝。%s", cmd.TaskID, serve.ActionErrorText(err))
 		}
 		var opts []string
 		if cmd.FromStage != "" {
-			opts = append(opts, "from="+cmd.FromStage)
+			opts = append(opts, "起始阶段 "+cmd.FromStage)
 		}
 		if cmd.RebindModels {
-			opts = append(opts, "rebind_models=true")
+			opts = append(opts, "已请求重绑模型")
 		}
 		if len(opts) > 0 {
-			return fmt.Sprintf("已受理恢复任务 %s（%s），后续进度将通过卡片通知。", cmd.TaskID, strings.Join(opts, ", "))
+			return fmt.Sprintf("已受理恢复任务 %s（%s），后续进度将通过卡片通知。", cmd.TaskID, strings.Join(opts, "，"))
 		}
 		return fmt.Sprintf("已受理恢复任务 %s，后续进度将通过卡片通知。", cmd.TaskID)
 
 	case "ignore":
 		st, err := h.svc.Ignore(cmd.TaskID, cmd.ReportID, cmd.FindingID, cmd.Reason)
 		if err != nil {
-			return fmt.Sprintf("忽略 %s/%s 失败：%v", cmd.TaskID, cmd.FindingID, err)
+			return fmt.Sprintf("忽略 %s/%s 失败。%s", cmd.TaskID, cmd.FindingID, serve.ActionErrorText(err))
 		}
-		return fmt.Sprintf("已记录忽略 %s（task=%s, status=%s, quality=%s）",
-			cmd.FindingID, st.TaskID, st.TaskStatus, st.QualityStatus)
+		return fmt.Sprintf("已记录忽略 %s（任务 %s，任务状态 %s，质量结论 %s）",
+			cmd.FindingID, st.TaskID, taskStatus(st.TaskStatus), qualityStatus(st.QualityStatus))
 
 	case "export":
 		res, err := h.svc.Export(cmd.TaskID, cmd.Force)
 		if err != nil {
-			return fmt.Sprintf("导出任务 %s 失败：%v", cmd.TaskID, err)
+			return fmt.Sprintf("导出任务 %s 失败。%s", cmd.TaskID, serve.ActionErrorText(err))
 		}
-		return fmt.Sprintf("导出成功：%s\npatch=%s\ndelivery=%s\ntask_status=%s | quality_status=%s",
-			res.State.TaskID, res.PatchPath, res.DeliveryPath, res.State.TaskStatus, res.State.QualityStatus)
+		return exportText(res.State.TaskID, res)
 
 	default:
 		return commandHelp()
 	}
+}
+
+func taskStatus(value string) string {
+	return presentation.WithRaw(presentation.TaskStatusLabel(value), value)
+}
+
+func qualityStatus(value string) string {
+	return presentation.WithRaw(presentation.QualityStatusLabel(value), value)
+}
+
+func exportText(taskID string, result engine.ExportResult) string {
+	return fmt.Sprintf(
+		"任务 %s 导出成功\n补丁：%s\n交付报告：%s\n任务状态 %s | 质量结论 %s",
+		taskID, result.PatchPath, result.DeliveryPath,
+		taskStatus(result.State.TaskStatus), qualityStatus(result.State.QualityStatus),
+	)
 }
 
 func commandHelp() string {

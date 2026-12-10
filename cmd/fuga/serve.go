@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"fuga/internal/config"
+	"fuga/internal/presentation"
 	"fuga/internal/serve"
 	"fuga/internal/serve/feishu"
 )
@@ -28,23 +29,26 @@ func runServeCommand(args []string, stdout, stderr io.Writer) int {
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
 
 	var listenFlag, runsRootFlag, tokenFileFlag string
 	var noFeishu bool
-	flags.StringVar(&listenFlag, "listen", "", "listen address (default from remote.listen_addr or 127.0.0.1:7788)")
-	flags.StringVar(&runsRootFlag, "runs-root", "", "override runs_root directory")
-	flags.StringVar(&tokenFileFlag, "token-file", "", "token file path (mode 0600, required when listening on non-loopback without FUGA_SERVE_TOKEN)")
-	flags.BoolVar(&noFeishu, "no-feishu", false, "disable Feishu outbound notifications and long connection")
+	flags.StringVar(&listenFlag, "listen", "", "监听地址（默认读取 remote.listen_addr 或使用 127.0.0.1:7788）")
+	flags.StringVar(&runsRootFlag, "runs-root", "", "覆盖 runs_root 目录")
+	flags.StringVar(&tokenFileFlag, "token-file", "", "服务令牌文件路径（权限 0600，监听非回环地址且未设置 FUGA_SERVE_TOKEN 时必填）")
+	flags.BoolVar(&noFeishu, "no-feishu", false, "禁用飞书通知和长连接")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printCommandHelp(stdout, flags)
 			return exitOK
 		}
-		return exitUsageOrBl
+		printCommandHelp(stderr, flags)
+		return cliError(stderr, "serve", fmt.Errorf("参数无效：%w", err), exitUsageOrBl)
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintf(stderr, "fuga serve: unexpected argument %q\n", flags.Arg(0))
+		fmt.Fprintf(stderr, "fuga serve: 多余的参数 %q\n", flags.Arg(0))
 		return exitUsageOrBl
 	}
 
@@ -96,7 +100,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		appSecret := strings.TrimSpace(cfg.Remote.Feishu.AppSecret)
 		if appID == "" || appSecret == "" {
 			return cliError(stderr, "serve",
-				errors.New("remote.feishu.enabled is true but app_id or app_secret is missing; configure ~/.fuga/config.json / FUGA_FEISHU_* or pass --no-feishu"),
+				errors.New("已启用 remote.feishu.enabled，但缺少 app_id 或 app_secret。请检查 ~/.fuga/config.json 或 FUGA_FEISHU_*，也可使用 --no-feishu"),
 				exitUsageOrBl)
 		}
 		if notifyChat := strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID); notifyChat != "" {
@@ -163,7 +167,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return cliError(stderr, "serve", fmt.Errorf("listen %s: %w", listenAddr, err), exitFailed)
+		return cliError(stderr, "serve", fmt.Errorf("监听 %s 失败： %w", listenAddr, err), exitFailed)
 	}
 
 	httpServer := &http.Server{
@@ -185,7 +189,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		go func() {
 			defer bgWG.Done()
 			if lerr := longConn.Start(runCtx); lerr != nil && !errors.Is(lerr, context.Canceled) {
-				fmt.Fprintf(stderr, "fuga serve: feishu long connection stopped: %v\n", lerr)
+				fmt.Fprintf(stderr, "fuga serve: 飞书长连接已停止： %v\n", lerr)
 			}
 		}()
 	}
@@ -200,15 +204,15 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		serveErrCh <- nil
 	}()
 
-	fmt.Fprintf(stdout, "fuga serve listening on http://%s (runs_root=%s, loopback=%t, feishu=%t)\n",
-		ln.Addr().String(), runsRoot, loopback, longConn != nil)
+	fmt.Fprintf(stdout, "Fuga 控制台已启动 http://%s（runs_root=%s，仅回环访问：%s，飞书：%s）\n",
+		ln.Addr().String(), runsRoot, presentation.YesNo(loopback), presentation.YesNo(longConn != nil))
 
 	var exitCode = exitOK
 	select {
 	case <-ctx.Done():
 	case err := <-serveErrCh:
 		if err != nil {
-			fmt.Fprintf(stderr, "fuga serve: http server error: %v\n", err)
+			fmt.Fprintf(stderr, "fuga serve: HTTP 服务出错： %v\n", err)
 			exitCode = exitFailed
 		}
 	}
@@ -221,8 +225,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	_ = httpServer.Shutdown(shutdownCtx)
 	bgWG.Wait()
 	if err := actions.Jobs().CancelAllAndWait(30 * time.Second); err != nil {
-		fmt.Fprintf(stderr, "fuga serve: graceful shutdown warning: %v\n", err)
+		fmt.Fprintf(stderr, "fuga serve: 服务关闭异常： %v\n", err)
 		exitCode = exitFailed
 	}
+	fmt.Fprintln(stdout, "Fuga 控制台已停止")
 	return exitCode
 }

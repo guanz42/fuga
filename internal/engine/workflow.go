@@ -196,9 +196,10 @@ func (e *Engine) runDesignStage(
 	if runErr != nil {
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
+		rec.ReasonCode = state.ReasonStageExecutionFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", state.StageDesign, runErr.Error())
+		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageDesign, runErr.Error())
 		return "", newBlockedErr(CodeStageBlocked, "design stage execution failed", runErr)
 	}
 
@@ -209,9 +210,10 @@ func (e *Engine) runDesignStage(
 		}
 		rec.Result = state.StageResultBlocked
 		rec.Summary = idErr.Error()
+		rec.ReasonCode = state.ReasonModelIdentityViolation
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "model_identity_violation", state.StageDesign, idErr.Error())
+		_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageDesign, idErr.Error())
 		return "", identityBlockedErr(idErr)
 	}
 
@@ -219,9 +221,10 @@ func (e *Engine) runDesignStage(
 		e.isolateAndRestoreRepo(repoDir, st, attemptDir, "design-tamper.diff")
 		rec.Result = state.StageResultBlocked
 		rec.Summary = "design stage modified repository files"
+		rec.ReasonCode = state.ReasonDesignWorkspaceChanged
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_blocked", state.StageDesign, rec.Summary)
+		_ = e.commitState(taskDir, st, "stage_blocked", rec.ReasonCode, state.StageDesign, rec.Summary)
 		return "", newBlockedErr(CodeTamperDetected, rec.Summary, nil)
 	}
 
@@ -229,9 +232,10 @@ func (e *Engine) runDesignStage(
 	if designContent == "" {
 		rec.Result = state.StageResultFailed
 		rec.Summary = "design output is empty"
+		rec.ReasonCode = state.ReasonDesignOutputEmpty
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", state.StageDesign, rec.Summary)
+		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageDesign, rec.Summary)
 		return "", newBlockedErr(CodeValidationFailed, rec.Summary, nil)
 	}
 
@@ -250,6 +254,7 @@ func (e *Engine) runDesignStage(
 	rec.Result = state.StageResultPassed
 	rec.ReportPath = designRelPath
 	rec.Summary = fmt.Sprintf("design written to %s (sha256=%s)", designRelPath, shortHash(designHash))
+	rec.ReasonCode = state.ReasonDesignSaved
 	st.StageHistory = append(st.StageHistory, rec)
 	st.ActiveDesignPath = designRelPath
 	st.Hashes.DesignMD = designHash
@@ -258,7 +263,7 @@ func (e *Engine) runDesignStage(
 	delete(st.CompletedStages, state.StageDesignReview)
 	st.Evidence.DesignReview = nil
 
-	if err := e.commitState(taskDir, st, "stage_completed", state.StageDesign, rec.Summary); err != nil {
+	if err := e.commitState(taskDir, st, "stage_completed", rec.ReasonCode, state.StageDesign, rec.Summary); err != nil {
 		return "", err
 	}
 	return state.StageDesignReview, nil
@@ -286,12 +291,12 @@ func (e *Engine) runDesignReviewStage(
 		openIDs := remainingOpenBlocking(st, state.StageDesignReview, st.Evidence.DesignReview)
 		if len(openIDs) == 0 {
 			st.CompletedStages[state.StageDesignReview] = true
-			if err := e.commitState(taskDir, st, "stage_completed", state.StageDesignReview, "design review cleared via existing valid report"); err != nil {
+			if err := e.commitState(taskDir, st, "stage_completed", state.ReasonReviewPassed, state.StageDesignReview, "design review cleared via existing valid report"); err != nil {
 				return "", err
 			}
 			if st.PauseAfterDesign {
 				st.TaskStatus = state.TaskWaitingUser
-				_ = e.commitState(taskDir, st, "awaiting_design_confirmation", state.StageDesignReview, "design review passed; paused per --pause-after-design")
+				_ = e.commitState(taskDir, st, "awaiting_design_confirmation", state.ReasonDesignConfirmationRequired, state.StageDesignReview, "design review passed; paused per --pause-after-design")
 				return "", nil
 			}
 			return state.StageDev, nil
@@ -398,27 +403,30 @@ func (e *Engine) runDesignReviewStage(
 		}
 		rec.Result = state.StageResultBlocked
 		rec.Summary = fmt.Sprintf("design reviewer tamper detected (design_tampered=%t, repo_tampered=%t); clean state restored", designTampered, repoTampered)
+		rec.ReasonCode = state.ReasonReviewWorkspaceChanged
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "tamper_detected", state.StageDesignReview, rec.Summary)
+		_ = e.commitState(taskDir, st, "tamper_detected", rec.ReasonCode, state.StageDesignReview, rec.Summary)
 		return "", newBlockedErr(CodeTamperDetected, rec.Summary, nil)
 	}
 
 	if runErr != nil {
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
+		rec.ReasonCode = state.ReasonStageExecutionFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", state.StageDesignReview, runErr.Error())
+		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageDesignReview, runErr.Error())
 		return "", newBlockedErr(CodeStageBlocked, "design-review execution failed", runErr)
 	}
 
 	if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
 		rec.Result = state.StageResultBlocked
 		rec.Summary = idErr.Error()
+		rec.ReasonCode = state.ReasonModelIdentityViolation
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "model_identity_violation", state.StageDesignReview, idErr.Error())
+		_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageDesignReview, idErr.Error())
 		return "", identityBlockedErr(idErr)
 	}
 
@@ -434,18 +442,20 @@ func (e *Engine) runDesignReviewStage(
 		rec.Result = state.StageResultFailed
 		rec.ReportPath = reportRelPath
 		rec.Summary = msg
+		rec.ReasonCode = state.ReasonReviewValidationFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", state.StageDesignReview, msg)
+		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, msg)
 		return "", newBlockedErr(CodeValidationFailed, msg, valErr)
 	}
 	if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
 		rec.Result = state.StageResultFailed
 		rec.ReportPath = reportRelPath
 		rec.Summary = err.Error()
+		rec.ReasonCode = state.ReasonReviewerModelMismatch
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", state.StageDesignReview, err.Error())
+		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, err.Error())
 		return "", newBlockedErr(CodeValidationFailed, err.Error(), err)
 	}
 
@@ -468,15 +478,16 @@ func (e *Engine) runDesignReviewStage(
 	if len(openIDs) == 0 {
 		rec.Result = state.StageResultPassed
 		rec.Summary = "design review passed with 0 open blocking findings"
+		rec.ReasonCode = state.ReasonReviewPassed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.CompletedStages[state.StageDesignReview] = true
-		if err := e.commitState(taskDir, st, "stage_completed", state.StageDesignReview, rec.Summary); err != nil {
+		if err := e.commitState(taskDir, st, "stage_completed", rec.ReasonCode, state.StageDesignReview, rec.Summary); err != nil {
 			return "", err
 		}
 		// Per Q-002: default proceeds automatically to dev; pause only when --pause-after-design is set.
 		if st.PauseAfterDesign {
 			st.TaskStatus = state.TaskWaitingUser
-			if err := e.commitState(taskDir, st, "awaiting_design_confirmation", state.StageDesignReview, "design review passed; paused per --pause-after-design"); err != nil {
+			if err := e.commitState(taskDir, st, "awaiting_design_confirmation", state.ReasonDesignConfirmationRequired, state.StageDesignReview, "design review passed; paused per --pause-after-design"); err != nil {
 				return "", err
 			}
 			return "", nil
@@ -486,8 +497,9 @@ func (e *Engine) runDesignReviewStage(
 
 	rec.Result = state.StageResultNeedsFix
 	rec.Summary = fmt.Sprintf("design review found %d open blocking finding(s): %s", len(openIDs), strings.Join(openIDs, ", "))
+	rec.ReasonCode = state.ReasonReviewNeedsFix
 	st.StageHistory = append(st.StageHistory, rec)
-	if err := e.commitState(taskDir, st, "stage_needs_fix", state.StageDesignReview, rec.Summary); err != nil {
+	if err := e.commitState(taskDir, st, "stage_needs_fix", rec.ReasonCode, state.StageDesignReview, rec.Summary); err != nil {
 		return "", err
 	}
 
@@ -505,13 +517,13 @@ func (e *Engine) handleDesignReviewBlocking(
 		st.TaskStatus = state.TaskWaitingUser
 		msg := fmt.Sprintf("design review has %d open blocking finding(s) (%s) and reached max_revisions=%d",
 			len(openIDs), strings.Join(openIDs, ", "), st.MaxRevisions)
-		_ = e.commitState(taskDir, st, "stage_blocked", state.StageDesignReview, msg)
+		_ = e.commitState(taskDir, st, "stage_blocked", state.ReasonReviewRevisionLimitReached, state.StageDesignReview, msg)
 		return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
 	}
 	if msg := checkTaskBudget(cfg, st); msg != "" {
 		st.TaskStatus = state.TaskWaitingUser
 		fullMsg := msg + " before design revision"
-		_ = e.commitState(taskDir, st, "budget_exhausted", state.StageDesignReview, fullMsg)
+		_ = e.commitState(taskDir, st, "budget_exhausted", state.ReasonBudgetExhausted, state.StageDesignReview, fullMsg)
 		return "", newBlockedErr(CodeBudgetExhausted, fullMsg, nil)
 	}
 	return e.runDesignStage(ctx, taskDir, st, cfg, true)
@@ -642,9 +654,10 @@ func (e *Engine) runDevOrFixStage(
 	if runErr != nil {
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
+		rec.ReasonCode = state.ReasonStageExecutionFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", state.StageDev, runErr.Error())
+		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageDev, runErr.Error())
 		return "", newBlockedErr(CodeStageBlocked, "dev/fix execution failed", runErr)
 	}
 
@@ -654,9 +667,10 @@ func (e *Engine) runDevOrFixStage(
 		e.isolateAndRestoreRepo(repoDir, st, attemptDir, "drifted.diff")
 		rec.Result = state.StageResultBlocked
 		rec.Summary = idErr.Error()
+		rec.ReasonCode = state.ReasonModelIdentityViolation
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "model_identity_violation", state.StageDev, idErr.Error())
+		_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageDev, idErr.Error())
 		return "", identityBlockedErr(idErr)
 	}
 
@@ -676,23 +690,26 @@ func (e *Engine) runDevOrFixStage(
 	if err != nil {
 		rec.Result = state.StageResultFailed
 		rec.Summary = err.Error()
+		rec.ReasonCode = state.ReasonCheckpointFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "checkpoint_failed", state.StageDev, err.Error())
+		_ = e.commitState(taskDir, st, "checkpoint_failed", rec.ReasonCode, state.StageDev, err.Error())
 		return "", err
 	}
 	if chkSHA == prevSHA {
 		rec.Result = state.StageResultBlocked
 		rec.Summary = "dev/fix produced no repository changes relative to previous snapshot"
+		rec.ReasonCode = state.ReasonDevNoChanges
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_blocked", state.StageDev, rec.Summary)
+		_ = e.commitState(taskDir, st, "stage_blocked", rec.ReasonCode, state.StageDev, rec.Summary)
 		return "", newBlockedErr(CodeStageBlocked, rec.Summary, nil)
 	}
 
 	rec.Result = state.StageResultPassed
 	rec.ReportPath = handoffRelPath
 	rec.Summary = fmt.Sprintf("checkpoint v%d created (%s)", st.Version, shortHash(chkSHA))
+	rec.ReasonCode = state.ReasonCheckpointCreated
 	st.StageHistory = append(st.StageHistory, rec)
 	st.CheckpointSHA = chkSHA
 	st.CheckpointTree = chkTree
@@ -701,7 +718,7 @@ func (e *Engine) runDevOrFixStage(
 	st.CompletedStages[state.StageDev] = true
 	st.InvalidateFromStage(state.StageReview)
 
-	if err := e.commitState(taskDir, st, "stage_completed", state.StageDev, rec.Summary); err != nil {
+	if err := e.commitState(taskDir, st, "stage_completed", rec.ReasonCode, state.StageDev, rec.Summary); err != nil {
 		return "", err
 	}
 	return state.StageReview, nil
@@ -722,7 +739,7 @@ func (e *Engine) runCodeReviewStage(
 		openIDs := remainingOpenBlocking(st, state.StageReview, st.Evidence.CodeReview)
 		if len(openIDs) == 0 {
 			st.CompletedStages[state.StageReview] = true
-			if err := e.commitState(taskDir, st, "stage_completed", state.StageReview, "code review cleared via existing valid report"); err != nil {
+			if err := e.commitState(taskDir, st, "stage_completed", state.ReasonReviewPassed, state.StageReview, "code review cleared via existing valid report"); err != nil {
 				return "", err
 			}
 			return state.StageTest, nil
@@ -737,7 +754,7 @@ func (e *Engine) runCodeReviewStage(
 	}
 	if !cleanBefore {
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "workspace_dirty", state.StageReview, "workspace inconsistent with checkpoint prior to review")
+		_ = e.commitState(taskDir, st, "workspace_dirty", state.ReasonWorkspaceCheckpointMismatch, state.StageReview, "workspace inconsistent with checkpoint prior to review")
 		return "", newBlockedErr(CodeTamperDetected, "workspace inconsistent with checkpoint before review:\n"+diffBefore, nil)
 	}
 
@@ -838,27 +855,30 @@ func (e *Engine) runCodeReviewStage(
 
 		rec.Result = state.StageResultBlocked
 		rec.Summary = "code reviewer modified workspace; saved tamper.diff and restored clean checkpoint"
+		rec.ReasonCode = state.ReasonReviewWorkspaceChanged
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "tamper_detected", state.StageReview, rec.Summary)
+		_ = e.commitState(taskDir, st, "tamper_detected", rec.ReasonCode, state.StageReview, rec.Summary)
 		return "", newBlockedErr(CodeTamperDetected, rec.Summary, consErr)
 	}
 
 	if runErr != nil {
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
+		rec.ReasonCode = state.ReasonStageExecutionFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "stage_failed", state.StageReview, runErr.Error())
+		_ = e.commitState(taskDir, st, "stage_failed", rec.ReasonCode, state.StageReview, runErr.Error())
 		return "", newBlockedErr(CodeStageBlocked, "code review execution failed", runErr)
 	}
 
 	if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
 		rec.Result = state.StageResultBlocked
 		rec.Summary = idErr.Error()
+		rec.ReasonCode = state.ReasonModelIdentityViolation
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "model_identity_violation", state.StageReview, idErr.Error())
+		_ = e.commitState(taskDir, st, "model_identity_violation", rec.ReasonCode, state.StageReview, idErr.Error())
 		return "", identityBlockedErr(idErr)
 	}
 
@@ -876,18 +896,20 @@ func (e *Engine) runCodeReviewStage(
 		rec.Result = state.StageResultFailed
 		rec.ReportPath = reportRelPath
 		rec.Summary = msg
+		rec.ReasonCode = state.ReasonReviewValidationFailed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", state.StageReview, msg)
+		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageReview, msg)
 		return "", newBlockedErr(CodeValidationFailed, msg, valErr)
 	}
 	if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
 		rec.Result = state.StageResultFailed
 		rec.ReportPath = reportRelPath
 		rec.Summary = err.Error()
+		rec.ReasonCode = state.ReasonReviewerModelMismatch
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "validation_failed", state.StageReview, err.Error())
+		_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageReview, err.Error())
 		return "", newBlockedErr(CodeValidationFailed, err.Error(), err)
 	}
 
@@ -910,9 +932,10 @@ func (e *Engine) runCodeReviewStage(
 	if len(openIDs) == 0 {
 		rec.Result = state.StageResultPassed
 		rec.Summary = "code review passed with 0 open blocking findings"
+		rec.ReasonCode = state.ReasonReviewPassed
 		st.StageHistory = append(st.StageHistory, rec)
 		st.CompletedStages[state.StageReview] = true
-		if err := e.commitState(taskDir, st, "stage_completed", state.StageReview, rec.Summary); err != nil {
+		if err := e.commitState(taskDir, st, "stage_completed", rec.ReasonCode, state.StageReview, rec.Summary); err != nil {
 			return "", err
 		}
 		return state.StageTest, nil
@@ -920,8 +943,9 @@ func (e *Engine) runCodeReviewStage(
 
 	rec.Result = state.StageResultNeedsFix
 	rec.Summary = fmt.Sprintf("code review found %d open blocking finding(s): %s", len(openIDs), strings.Join(openIDs, ", "))
+	rec.ReasonCode = state.ReasonReviewNeedsFix
 	st.StageHistory = append(st.StageHistory, rec)
-	if err := e.commitState(taskDir, st, "stage_needs_fix", state.StageReview, rec.Summary); err != nil {
+	if err := e.commitState(taskDir, st, "stage_needs_fix", rec.ReasonCode, state.StageReview, rec.Summary); err != nil {
 		return "", err
 	}
 
@@ -939,13 +963,13 @@ func (e *Engine) handleCodeReviewBlocking(
 		st.TaskStatus = state.TaskWaitingUser
 		msg := fmt.Sprintf("code review has %d open blocking finding(s) (%s) and reached max_revisions=%d",
 			len(openIDs), strings.Join(openIDs, ", "), st.MaxRevisions)
-		_ = e.commitState(taskDir, st, "stage_blocked", state.StageReview, msg)
+		_ = e.commitState(taskDir, st, "stage_blocked", state.ReasonReviewRevisionLimitReached, state.StageReview, msg)
 		return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
 	}
 	if msg := checkTaskBudget(cfg, st); msg != "" {
 		st.TaskStatus = state.TaskWaitingUser
 		fullMsg := msg + " before code revision"
-		_ = e.commitState(taskDir, st, "budget_exhausted", state.StageReview, fullMsg)
+		_ = e.commitState(taskDir, st, "budget_exhausted", state.ReasonBudgetExhausted, state.StageReview, fullMsg)
 		return "", newBlockedErr(CodeBudgetExhausted, fullMsg, nil)
 	}
 	return e.runDevOrFixStage(ctx, taskDir, st, cfg, true)
@@ -971,7 +995,7 @@ func (e *Engine) runTestStage(
 	if strings.TrimSpace(testCmd) == "" {
 		st.TaskStatus = state.TaskWaitingUser
 		msg := "verification command is empty; set ## Verification Command in task.md or default_test_cmd in config"
-		_ = e.commitState(taskDir, st, "stage_blocked", state.StageTest, msg)
+		_ = e.commitState(taskDir, st, "stage_blocked", state.ReasonVerificationCommandMissing, state.StageTest, msg)
 		return "", newBlockedErr(CodeTestsFailed, msg, nil)
 	}
 
@@ -983,7 +1007,7 @@ func (e *Engine) runTestStage(
 	if !cleanBefore {
 		st.TaskStatus = state.TaskWaitingUser
 		msg := "workspace inconsistent with checkpoint prior to verification:\n" + diffBefore
-		_ = e.commitState(taskDir, st, "workspace_dirty", state.StageTest, "workspace dirty before verification")
+		_ = e.commitState(taskDir, st, "workspace_dirty", state.ReasonWorkspaceCheckpointMismatch, state.StageTest, "workspace dirty before verification")
 		return "", newBlockedErr(CodeTamperDetected, msg, nil)
 	}
 
@@ -1089,30 +1113,34 @@ func (e *Engine) runTestStage(
 	if !consistent {
 		rec.Result = state.StageResultBlocked
 		rec.Summary = "verification command modified tracked files, index, or non-whitelisted untracked files; preserved diff for inspection"
+		rec.ReasonCode = state.ReasonVerificationWorkspaceChanged
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "verification_tamper", state.StageTest, rec.Summary)
+		_ = e.commitState(taskDir, st, "verification_tamper", rec.ReasonCode, state.StageTest, rec.Summary)
 		return "", newBlockedErr(CodeTamperDetected, rec.Summary, consErr)
 	}
 
 	if !st.Evidence.Test.IsPassed() || !st.Evidence.Test.IsExecutedConfirmed() {
 		rec.Result = state.StageResultFailed
 		if !st.Evidence.Test.IsPassed() {
+			rec.ReasonCode = state.ReasonVerificationExecutionFailed
 			rec.Summary = fmt.Sprintf("verification failed (exit_code=%d)", procRes.ExitCode)
 		} else {
+			rec.ReasonCode = state.ReasonVerificationExecutionUnconfirmed
 			rec.Summary = fmt.Sprintf("verification exited 0 but failed non-zero execution confirmation (%s)", parseRes.Detail)
 		}
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "verification_failed", state.StageTest, rec.Summary)
+		_ = e.commitState(taskDir, st, "verification_failed", rec.ReasonCode, state.StageTest, rec.Summary)
 		return "", newBlockedErr(CodeTestsFailed, rec.Summary, runErr)
 	}
 
 	rec.Result = state.StageResultPassed
 	rec.Summary = fmt.Sprintf("verification passed (%s)", parseRes.Detail)
+	rec.ReasonCode = state.ReasonVerificationPassed
 	st.StageHistory = append(st.StageHistory, rec)
 	st.CompletedStages[state.StageTest] = true
-	if err := e.commitState(taskDir, st, "stage_completed", state.StageTest, rec.Summary); err != nil {
+	if err := e.commitState(taskDir, st, "stage_completed", rec.ReasonCode, state.StageTest, rec.Summary); err != nil {
 		return "", err
 	}
 	return "", nil
@@ -1128,7 +1156,7 @@ func (e *Engine) ensurePatchAndFinalize(taskDir string, st *state.TaskState) (st
 	if !cacheValid {
 		if err := rebuildPatch(taskDir, st); err != nil {
 			st.TaskStatus = state.TaskWaitingUser
-			if saveErr := e.commitState(taskDir, st, "patch_verify_failed", "patch", err.Error()); saveErr != nil {
+			if saveErr := e.commitState(taskDir, st, "patch_verify_failed", state.ReasonPatchVerifyFailed, "patch", err.Error()); saveErr != nil {
 				return *st, saveErr
 			}
 			return *st, err
@@ -1146,12 +1174,12 @@ func (e *Engine) ensurePatchAndFinalize(taskDir string, st *state.TaskState) (st
 		if err := writeDelivery(taskDir, *st); err != nil {
 			return *st, err
 		}
-		err := e.commitState(taskDir, st, "task_completed", "delivery", "task completed with quality_status="+q)
+		err := e.commitState(taskDir, st, "task_completed", state.ReasonTaskCompleted, "delivery", "task completed with quality_status="+q)
 		return *st, err
 	}
 
 	st.TaskStatus = state.TaskWaitingUser
-	err := e.commitState(taskDir, st, "task_waiting", "delivery", "patch verified but quality_status="+q)
+	err := e.commitState(taskDir, st, "task_waiting", state.ReasonPatchVerifiedQualityPendingAction, "delivery", "patch verified but quality_status="+q)
 	return *st, err
 }
 

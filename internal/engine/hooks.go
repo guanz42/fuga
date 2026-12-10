@@ -83,14 +83,14 @@ func (e *Engine) runStageHooks(ctx context.Context, taskDir string, st *state.Ta
 			err = writeRenderedContext(filepath.Join(taskDir, rel), out.RenderedPrompt)
 			if err == nil {
 				st.Evidence.PreContextRenderedPath = rel
-				return out.RenderedPrompt, e.commitState(taskDir, st, "pre_context_saved", stage, rel)
+				return out.RenderedPrompt, e.commitState(taskDir, st, "pre_context_saved", state.ReasonPreContextSaved, stage, rel)
 			}
 			err = fmt.Errorf("save rendered pre_context: %w", err)
 		}
 	}
 	if err != nil {
 		st.TaskStatus = state.TaskWaitingUser
-		if saveErr := e.commitState(taskDir, st, "hook_blocked", stage, err.Error()); saveErr != nil {
+		if saveErr := e.commitState(taskDir, st, "hook_blocked", state.ReasonHookBlocked, stage, err.Error()); saveErr != nil {
 			return "", errors.Join(err, saveErr)
 		}
 	}

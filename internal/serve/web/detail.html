@@ -1,54 +1,54 @@
 {{define "detail"}}
-<p class="muted"><a href="/">← back to tasks</a></p>
+<p class="muted"><a href="/">← 返回任务列表</a></p>
 
 <div class="card">
   <dl class="kv">
-    <dt>task_id</dt><dd>{{.Detail.TaskID}}</dd>
-    <dt>task_status</dt><dd><span class="badge st-{{.Detail.State.TaskStatus}}">{{.Detail.State.TaskStatus}}</span></dd>
-    <dt>quality_status</dt><dd><span class="badge q-{{.Detail.State.QualityStatus}}">{{.Detail.State.QualityStatus}}</span></dd>
-    <dt>current_stage</dt><dd>{{.Detail.State.CurrentStage}}</dd>
-    <dt>process_state</dt><dd>{{.Detail.State.ProcessState}}</dd>
-    <dt>active_job</dt><dd>{{if .ActiveJob}}resume running (in-process){{else}}none{{end}}</dd>
-    <dt>revisions</dt><dd>design {{.Detail.State.DesignRevisionCount}}/{{.Detail.State.MaxRevisions}} · code {{.Detail.State.CodeRevisionCount}}/{{.Detail.State.MaxRevisions}}</dd>
-    <dt>agent_calls</dt><dd>{{.Detail.State.AgentCallsUsed}}/{{.Detail.State.MaxAgentCalls}}</dd>
-    <dt>transition_seq</dt><dd>{{.Detail.State.TransitionSeq}}</dd>
-    <dt>updated_at</dt><dd>{{.Detail.State.UpdatedAt}}</dd>
+    <dt>任务 ID</dt><dd>{{.Detail.TaskID}}</dd>
+    <dt>任务状态</dt><dd><span class="badge st-{{.Detail.State.TaskStatus}}">{{taskStatus .Detail.State.TaskStatus}}</span></dd>
+    <dt>质量结论</dt><dd><span class="badge q-{{.Detail.State.QualityStatus}}">{{qualityStatus .Detail.State.QualityStatus}}</span></dd>
+    <dt>当前阶段</dt><dd>{{stage .Detail.State.CurrentStage}}</dd>
+    <dt>进程状态</dt><dd>{{processState .Detail.State.ProcessState}}</dd>
+    <dt>恢复操作</dt><dd>{{if .ActiveJob}}正在恢复{{else}}无{{end}}</dd>
+    <dt>修订次数</dt><dd>设计 {{.Detail.State.DesignRevisionCount}}/{{.Detail.State.MaxRevisions}} · 代码 {{.Detail.State.CodeRevisionCount}}/{{.Detail.State.MaxRevisions}}</dd>
+    <dt>模型调用</dt><dd>{{.Detail.State.AgentCallsUsed}}/{{.Detail.State.MaxAgentCalls}}</dd>
+    <dt>事件序号</dt><dd>{{.Detail.State.TransitionSeq}}</dd>
+    <dt>更新时间</dt><dd>{{.Detail.State.UpdatedAt}}</dd>
   </dl>
 </div>
 
 {{range .Detail.ActiveReviews}}
 <div class="card">
-  <h3 style="margin-top:0">{{.Stage}} review <span class="muted">attempt {{.AttemptID}}</span></h3>
-  {{if .Error}}<p class="corrupt">Report unavailable: {{.Error}}</p>{{end}}
-  {{if .Findings}}
+  <h3 style="margin-top:0">{{stage .Stage}} <span class="muted">尝试 {{.AttemptID}}</span></h3>
+  {{if .Error}}<p class="corrupt">评审报告无法读取（{{.ReportPath}}）</p>
+  {{else if .Findings}}
     <table>
-      <thead><tr><th>ID</th><th>Severity</th><th>Disposition</th><th>Claim</th></tr></thead>
+      <thead><tr><th>ID</th><th>严重度</th><th>处置</th><th>问题描述</th></tr></thead>
       <tbody>
       {{range .Findings}}
         <tr>
           <td>{{.ID}}</td>
-          <td><span class="sev-{{.Severity}}">{{.Severity}}</span></td>
-          <td>{{.Disposition}}</td>
+          <td><span class="sev-{{.Severity}}">{{severity .Severity}}</span></td>
+          <td>{{disposition .Disposition}}</td>
           <td>{{.Claim}}</td>
         </tr>
       {{end}}
       </tbody>
     </table>
   {{else}}
-    <p class="muted">No findings recorded.</p>
+    <p class="muted">没有评审问题</p>
   {{end}}
 </div>
 {{end}}
 
 {{if .Detail.State.IgnoredFindings}}
 <div class="card">
-  <h3 style="margin-top:0">Ignored findings</h3>
+  <h3 style="margin-top:0">已忽略的评审问题</h3>
   <table>
-    <thead><tr><th>Stage</th><th>ID</th><th>Report</th><th>Reason</th><th>Decided</th></tr></thead>
+    <thead><tr><th>阶段</th><th>ID</th><th>报告尝试 ID</th><th>理由</th><th>处置时间</th></tr></thead>
     <tbody>
     {{range .Detail.State.IgnoredFindings}}
       <tr>
-        <td>{{.Stage}}</td>
+        <td>{{stage .Stage}}</td>
         <td>{{.FindingID}}</td>
         <td class="muted">{{.ReportAttemptID}}</td>
         <td>{{.Reason}}</td>
@@ -61,54 +61,55 @@
 {{end}}
 
 <div class="card">
-  <h3 style="margin-top:0">Verification &amp; patch evidence</h3>
+  <h3 style="margin-top:0">验证与补丁证据</h3>
   <dl class="kv">
-    {{with .Detail.State.Evidence.Test}}
-      <dt>test</dt>
-      <dd>exit {{.ExitCode}} · executed {{execCount .ExecutedCount}} · passed {{.Passed}} · consistent {{.Consistent}}</dd>
-      <dt>test checkpoint</dt><dd class="muted">{{.CheckpointSHA}}</dd>
-      <dt>test attempt</dt><dd class="muted">{{.AttemptID}}</dd>
+    {{with .Test}}
+      <dt>验证</dt>
+      <dd>退出码 {{.ExitCode}} · 用例数 {{execCount .ExecutedCount}} · 已确认执行 {{yesNo .IsExecutedConfirmed}} · 命令通过 {{yesNo .IsPassed}} · 工作区一致 {{yesNo .Consistent}}</dd>
+      <dt>验证检查点</dt><dd class="muted">{{.CheckpointSHA}}</dd>
+      <dt>验证尝试 ID</dt><dd class="muted">{{.AttemptID}}</dd>
+      {{if .LogPath}}<dt>验证日志</dt><dd class="muted">{{.LogPath}}</dd>{{end}}
     {{else}}
-      <dt>test</dt><dd class="muted">no test evidence bound to current snapshot</dd>
+      <dt>验证</dt><dd class="muted">缺少当前快照的验证证据</dd>
     {{end}}
-    {{with .Detail.State.Evidence.Patch}}
-      <dt>patch</dt>
-      <dd>{{if .Verified}}verified{{else}}unverified{{end}} · attempted {{.Attempted}}</dd>
-      <dt>patch tree</dt><dd class="muted">{{.CheckpointTree}}</dd>
-      <dt>patch path</dt><dd class="muted">{{.PatchPath}}</dd>
+    {{with .Patch}}
+      <dt>补丁</dt>
+      <dd>{{if .Verified}}校验通过{{else}}校验未通过{{end}} · 已尝试校验 {{yesNo .Attempted}}</dd>
+      <dt>补丁树 SHA</dt><dd class="muted">{{.CheckpointTree}}</dd>
+      <dt>补丁路径</dt><dd class="muted">{{.PatchPath}}</dd>
     {{else}}
-      <dt>patch</dt><dd class="muted">no patch evidence bound to current snapshot</dd>
+      <dt>补丁</dt><dd class="muted">缺少当前快照的补丁证据</dd>
     {{end}}
   </dl>
 </div>
 
 {{if .ActionsEnabled}}
 <div class="card" id="actions" data-task="{{.Detail.TaskID}}" data-csrf="{{.CSRFToken}}">
-  <h3 style="margin-top:0">Controlled actions</h3>
+  <h3 style="margin-top:0">任务操作</h3>
   <form class="action-form" data-action="resume" method="post" action="/api/tasks/{{.Detail.TaskID}}/resume" style="margin-bottom:.6rem">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <label>Resume from stage (optional): <input type="text" name="from" placeholder="design | dev | review | test"></label>
-    <button type="submit">Resume</button>
+    <label>恢复起始阶段（选填） <input type="text" name="from" placeholder="design | dev | review | test"></label>
+    <button type="submit">恢复任务</button>
   </form>
   <form class="action-form" data-action="ignore" method="post" action="/api/tasks/{{.Detail.TaskID}}/ignore" style="margin-bottom:.6rem">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <input type="text" name="finding_id" placeholder="F-001" required>
-    <input type="text" name="reason" placeholder="reason" required>
-    <input type="text" name="report" placeholder="report attempt_id (optional)">
-    <button type="submit">Ignore finding</button>
+    <input type="text" name="finding_id" aria-label="评审问题 ID" placeholder="F-001" required>
+    <input type="text" name="reason" aria-label="忽略理由" placeholder="忽略理由" required>
+    <input type="text" name="report" aria-label="报告尝试 ID" placeholder="报告尝试 ID（选填）">
+    <button type="submit">忽略评审问题</button>
   </form>
   <form class="action-form" data-action="export" method="post" action="/api/tasks/{{.Detail.TaskID}}/export">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <label><input type="checkbox" name="force" value="true"> force</label>
-    <button type="submit">Export candidate</button>
+    <label><input type="checkbox" name="force" value="true"> 强制导出</label>
+    <button type="submit">导出候选</button>
   </form>
-  <pre id="action-result" class="muted" style="display:none;margin-top:.6rem"></pre>
+  <pre id="action-result" role="status" class="muted" style="display:none;margin-top:.6rem"></pre>
 </div>
 {{end}}
 
 <div class="card">
-  <h3 style="margin-top:0">Live event timeline</h3>
-  <div id="timeline" data-task="{{.Detail.TaskID}}"></div>
+  <h3 style="margin-top:0">实时事件</h3>
+  <div id="timeline" data-i18n="{{.I18n}}" data-task="{{.Detail.TaskID}}"></div>
 </div>
 
 {{if .Detail.DeliveryMarkdown}}

@@ -140,6 +140,8 @@ func TestForceExportRetainsFailedVerificationAndTaskStatus(t *testing.T) {
 	}
 	before, err := eng.Run(context.Background(), id)
 	assertEngineCode(t, err, CodeTestsFailed)
+	assertReason(t, eng, before, "verification_failed", state.ReasonVerificationExecutionFailed,
+		"verification failed (exit_code=4)", true)
 	logPath := filepath.Join(eng.TaskDir(id), before.Evidence.Test.LogPath)
 	original := readDeliveryArtifact(t, logPath)
 	if !bytes.Contains(original, []byte("original failure marker")) {
@@ -164,17 +166,65 @@ func TestForceExportRetainsFailedVerificationAndTaskStatus(t *testing.T) {
 	}
 	doc := string(readDeliveryArtifact(t, result.DeliveryPath))
 	for _, item := range []string{
-		"quality_status = FAILED", "task_status = WAITING_USER", "exit_code = 4",
-		"tokens_used = unknown", "cost_usd = unknown", st.Evidence.Test.LogPath, "new.txt",
+		"quality_status = 质量未通过（FAILED）", "task_status = 等待人工处理（WAITING_USER）", "退出码 4",
+		"tokens_used = 未知", "cost_usd = 未知", "原始详情", "verification failed (exit_code=4)", st.Evidence.Test.LogPath, "new.txt",
+		"验证命令执行失败。请查看本次验证日志。",
 	} {
 		if !strings.Contains(doc, item) {
 			t.Errorf("delivery report missing %q", item)
 		}
 	}
 	var terminal bytes.Buffer
-	if err := report.Status(&terminal, eng.TaskDir(id), st); err != nil || !strings.Contains(terminal.String(), "cost_usd = unknown") {
+	if err := report.Status(&terminal, eng.TaskDir(id), st); err != nil || !strings.Contains(terminal.String(), "cost_usd = 未知") {
 		t.Fatalf("status did not retain unknown usage: %s (%v)", terminal.String(), err)
 	}
+}
+
+func TestForceExportExplainsPauseWithoutAttempt(t *testing.T) {
+	origRepo, base, cfg := setupEngineEnv(t)
+	cfg.DefaultTestCmd = ""
+	dev := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		return "handoff", os.WriteFile(filepath.Join(req.WorkDir, "candidate.txt"), []byte("candidate"), 0o644)
+	})
+	rev := standardRevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), false), nil
+	})
+	eng := newTestEngine(cfg, dev, rev)
+	const id = "T-MISSING-COMMAND"
+	_, err := eng.Init(InitRequest{TaskID: id, OrigRepo: origRepo, BaseSHA: base, Template: "bug", Goal: "Check export"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := eng.Run(context.Background(), id)
+	assertEngineCode(t, err, CodeTestsFailed)
+	assertReason(t, eng, st, "stage_blocked", state.ReasonVerificationCommandMissing,
+		"verification command is empty", false)
+	for range 2 {
+		res, err := eng.Export(id, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := string(readDeliveryArtifact(t, res.DeliveryPath))
+		if !strings.Contains(doc, "缺少验证命令。") || !strings.Contains(doc, "default_test_cmd") ||
+			!strings.Contains(doc, "task_status = 等待人工处理（WAITING_USER）") {
+			t.Fatalf("forced export lost the recorded reason: %s", doc)
+		}
+	}
+
+	// Exercise the pre-review consistency check against the same candidate with no reusable review.
+	st, err = eng.Status(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Evidence.CodeReview = nil
+	dir := eng.TaskDir(id)
+	if err := os.WriteFile(filepath.Join(dir, "repo", "candidate.txt"), []byte("manual edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.runCodeReviewStage(context.Background(), dir, &st, cfg)
+	assertEngineCode(t, err, CodeTamperDetected)
+	assertReason(t, eng, st, "workspace_dirty", state.ReasonWorkspaceCheckpointMismatch,
+		"workspace inconsistent with checkpoint prior to review", false)
 }
 
 func TestExportRefreshRebuildsModifiedPatch(t *testing.T) {

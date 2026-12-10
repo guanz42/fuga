@@ -14,6 +14,7 @@ import (
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
+	"fuga/internal/presentation"
 	"fuga/internal/serve"
 )
 
@@ -125,9 +126,9 @@ func BuildCreateTaskCardObject(aliases []string) map[string]any {
 		"initial_option": "feature",
 		"placeholder":    map[string]any{"tag": "plain_text", "content": "选择流程模板"},
 		"options": []map[string]any{
-			{"text": map[string]any{"tag": "plain_text", "content": "标准 Feature（直接开发+评审）"}, "value": "feature"},
-			{"text": map[string]any{"tag": "plain_text", "content": "Feature + 设计评审"}, "value": "feature_design"},
-			{"text": map[string]any{"tag": "plain_text", "content": "Bug 修复"}, "value": "bug"},
+			{"text": map[string]any{"tag": "plain_text", "content": "功能开发"}, "value": "feature"},
+			{"text": map[string]any{"tag": "plain_text", "content": "功能开发（含设计评审）"}, "value": "feature_design"},
+			{"text": map[string]any{"tag": "plain_text", "content": "缺陷修复"}, "value": "bug"},
 		},
 	}
 
@@ -220,25 +221,30 @@ func marshalCard(card map[string]any) (string, error) {
 // when actionNote is non-empty, action buttons are omitted and a status note is rendered instead.
 func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 	var b strings.Builder
-	title := fmt.Sprintf("%s · %s", n.TaskID, firstNonEmpty(n.TaskStatus, "UPDATE"))
+	status := "任务更新"
+	if n.TaskStatus != "" {
+		status = presentation.TaskStatusLabel(n.TaskStatus)
+	}
+	title := fmt.Sprintf("%s · %s", n.TaskID, status)
 	b.WriteString("**" + escapeMarkdown(title) + "**\n")
 	if n.Stage != "" {
-		b.WriteString(fmt.Sprintf("stage: %s\n", n.Stage))
+		fmt.Fprintf(&b, "阶段：%s\n", escapeMarkdown(presentation.StageLabel(n.Stage)))
 	}
-	line := fmt.Sprintf("event: %s · seq %d", n.Event, n.TransitionSeq)
-	b.WriteString(escapeMarkdown(line) + "\n")
+	fmt.Fprintf(&b, "事件：%s · 序号 %d\n", escapeMarkdown(presentation.EventLabel(n.Event)), n.TransitionSeq)
 	if n.QualityStatus != "" {
-		b.WriteString(fmt.Sprintf("quality: %s\n", n.QualityStatus))
+		fmt.Fprintf(&b, "质量结论：%s\n", escapeMarkdown(presentation.QualityStatusLabel(n.QualityStatus)))
 	}
-	if n.Summary != "" {
-		b.WriteString("\n" + escapeMarkdown(n.Summary) + "\n")
+	if diagnosis := presentation.Diagnostic(n.ReasonCode, n.Summary); diagnosis != "" {
+		b.WriteString("\n" + escapeMarkdown(diagnosis) + "\n")
 	}
 	if len(n.Blocking) > 0 {
-		b.WriteString("\n**Blocking findings**\n")
+		b.WriteString("\n**阻塞项**\n")
 		for _, it := range n.Blocking {
-			b.WriteString(fmt.Sprintf("- [%s] %s %s — %s (`%s`)\n",
-				escapeMarkdown(it.Severity), escapeMarkdown(it.FindingID), escapeMarkdown(it.Claim),
-				"report", it.AttemptID))
+			fmt.Fprintf(&b, "- %s · %s · %s · %s（报告尝试 %s）\n",
+				escapeMarkdown(presentation.StageLabel(it.Stage)),
+				escapeMarkdown(presentation.SeverityLabel(it.Severity)),
+				escapeMarkdown(it.FindingID), escapeMarkdown(it.Claim), escapeMarkdown(it.AttemptID),
+			)
 		}
 	}
 	if isAbsoluteURL(n.ConsoleURL) {
@@ -281,7 +287,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
 	options := make([]map[string]any, 0, len(n.Blocking))
 	for _, it := range n.Blocking {
-		label := fmt.Sprintf("[%s] %s: %s", it.Severity, it.FindingID, truncateRunes(it.Claim, 40))
+		label := fmt.Sprintf("[%s] %s: %s", presentation.SeverityLabel(it.Severity), it.FindingID, truncateRunes(it.Claim, 40))
 		options = append(options, map[string]any{
 			"text":  map[string]any{"tag": "plain_text", "content": label},
 			"value": it.AttemptID + "|" + it.FindingID,
@@ -354,7 +360,7 @@ func buildCardActions(n serve.Notification) []map[string]any {
 		actions = append(actions, map[string]any{
 			"tag":  "button",
 			"type": "primary",
-			"text": map[string]any{"tag": "plain_text", "content": "恢复任务 (Resume)"},
+			"text": map[string]any{"tag": "plain_text", "content": "恢复任务"},
 			"value": map[string]string{
 				"fuga_action":    "resume",
 				"task_id":        n.TaskID,
@@ -371,7 +377,7 @@ func buildCardActions(n serve.Notification) []map[string]any {
 			actions = append(actions, map[string]any{
 				"tag":  "button",
 				"type": "default",
-				"text": map[string]any{"tag": "plain_text", "content": "导出补丁 (Export)"},
+				"text": map[string]any{"tag": "plain_text", "content": "导出补丁"},
 				"value": map[string]string{
 					"fuga_action":    "export",
 					"task_id":        n.TaskID,
@@ -383,7 +389,7 @@ func buildCardActions(n serve.Notification) []map[string]any {
 			actions = append(actions, map[string]any{
 				"tag":  "button",
 				"type": "danger",
-				"text": map[string]any{"tag": "plain_text", "content": "强制导出 (--force)"},
+				"text": map[string]any{"tag": "plain_text", "content": "强制导出"},
 				"value": map[string]string{
 					"fuga_action":    "export",
 					"task_id":        n.TaskID,
@@ -391,8 +397,8 @@ func buildCardActions(n serve.Notification) []map[string]any {
 					"force":          "true",
 				},
 				"confirm": map[string]any{
-					"title": map[string]any{"tag": "plain_text", "content": "确认强制导出未通过候选？"},
-					"text":  map[string]any{"tag": "plain_text", "content": "当前候选尚未通过全部质量门禁。强制导出将重建并校验 candidate.patch，按 Q-005 保留原任务状态与质量失败记录。"},
+					"title": map[string]any{"tag": "plain_text", "content": "确认强制导出候选？"},
+					"text":  map[string]any{"tag": "plain_text", "content": "强制导出将重建并校验 candidate.patch，交付报告会记录实际的任务状态与质量结论。"},
 				},
 			})
 		}
@@ -435,15 +441,6 @@ func escapeMarkdown(s string) string {
 // rejected because Feishu requires absolute URLs and an external notification has no request context.
 func isAbsoluteURL(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func buildStrPtr(s string) *string { return &s }

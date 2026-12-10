@@ -250,7 +250,7 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 		StageHistory:    []state.StageRecord{},
 	}
 
-	if err := e.commitState(taskDir, &st, "task_initialized", firstStage, fmt.Sprintf("initialized %s task (design=%t)", template, req.EnableDesignStage)); err != nil {
+	if err := e.commitState(taskDir, &st, "task_initialized", state.ReasonTaskInitialized, firstStage, fmt.Sprintf("initialized %s task (design=%t)", template, req.EnableDesignStage)); err != nil {
 		return cleanupOnErr(err)
 	}
 	return st, nil
@@ -383,7 +383,7 @@ func (e *Engine) nextAttemptID(stage string) string {
 }
 
 // commitState atomically persists state.json first, then appends an event with the exact same TransitionSeq.
-func (e *Engine) commitState(taskDir string, st *state.TaskState, eventName, stage, summary string) error {
+func (e *Engine) commitState(taskDir string, st *state.TaskState, eventName, reasonCode, stage, summary string) error {
 	st.TransitionSeq++
 	st.UpdatedAt = e.opts.Now().Format(time.RFC3339)
 	st.QualityStatus = state.ComputeQualityStatus(st.QualityEvidence())
@@ -398,6 +398,7 @@ func (e *Engine) commitState(taskDir string, st *state.TaskState, eventName, sta
 		Version:       st.Version,
 		Stage:         stage,
 		Event:         eventName,
+		ReasonCode:    reasonCode,
 		Summary:       summary,
 		TaskStatus:    st.TaskStatus,
 		QualityStatus: st.QualityStatus,
@@ -503,7 +504,7 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 		} else {
 			st.TaskStatus = state.TaskWaitingUser
 		}
-		_ = e.commitState(taskDir, st, rejectEvent, "probe", "model identity unknown or missing trusted metadata")
+		_ = e.commitState(taskDir, st, rejectEvent, state.ReasonModelIdentityUnknown, "probe", "model identity unknown or missing trusted metadata")
 		return newSafetyErr(CodeModelUnknown,
 			fmt.Sprintf("model identity unknown during probe (dev=%q source=%q, review=%q source=%q)",
 				devID.ActualModel, devID.MetadataSource, revID.ActualModel, revID.MetadataSource),
@@ -516,7 +517,11 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 		} else {
 			st.TaskStatus = state.TaskWaitingUser
 		}
-		_ = e.commitState(taskDir, st, rejectEvent, "probe", err.Error())
+		identityReason := state.ReasonModelIdentityUnknown
+		if errors.Is(err, provider.ErrSameModelIdentity) {
+			identityReason = state.ReasonModelsNotDistinct
+		}
+		_ = e.commitState(taskDir, st, rejectEvent, identityReason, "probe", err.Error())
 		if errors.Is(err, provider.ErrSameModelIdentity) {
 			return newSafetyErr(CodeModelNotDistinct, "dev and review resolved to the same underlying model", err)
 		}
@@ -538,12 +543,12 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 		MetadataSource: revID.MetadataSource,
 	}
 	if isRebind {
-		return e.commitState(taskDir, st, "models_rebound", "probe",
+		return e.commitState(taskDir, st, "models_rebound", state.ReasonModelsRebound, "probe",
 			fmt.Sprintf("rebound distinct models: dev=%s (%s) -> %s (%s), review=%s (%s) -> %s (%s)",
 				oldDev.ActualModel, oldDev.CLI, st.Models.Dev.ActualModel, st.Models.Dev.CLI,
 				oldRev.ActualModel, oldRev.CLI, st.Models.Review.ActualModel, st.Models.Review.CLI))
 	}
-	return e.commitState(taskDir, st, "models_admitted", "probe",
+	return e.commitState(taskDir, st, "models_admitted", state.ReasonModelsAdmitted, "probe",
 		fmt.Sprintf("frozen distinct models: dev=%s (%s), review=%s (%s)",
 			st.Models.Dev.ActualModel, st.Models.Dev.CLI, st.Models.Review.ActualModel, st.Models.Review.CLI))
 }
@@ -594,7 +599,7 @@ func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep a
 	if prep.consumeAgentBudget {
 		if msg := checkTaskBudget(effectiveCfg, st); msg != "" {
 			st.TaskStatus = state.TaskWaitingUser
-			_ = e.commitState(taskDir, st, "budget_exhausted", prep.stage, msg)
+			_ = e.commitState(taskDir, st, "budget_exhausted", state.ReasonBudgetExhausted, prep.stage, msg)
 			return "", newBlockedErr(CodeBudgetExhausted, msg, nil)
 		}
 	}
@@ -602,7 +607,7 @@ func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep a
 		if st.DesignRevisionCount >= st.MaxRevisions {
 			st.TaskStatus = state.TaskWaitingUser
 			msg := fmt.Sprintf("design revision cap reached (%d/%d)", st.DesignRevisionCount, st.MaxRevisions)
-			_ = e.commitState(taskDir, st, "revision_exhausted", prep.stage, msg)
+			_ = e.commitState(taskDir, st, "revision_exhausted", state.ReasonRevisionExhausted, prep.stage, msg)
 			return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
 		}
 	}
@@ -610,7 +615,7 @@ func (e *Engine) beginTrackedAttempt(taskDir string, st *state.TaskState, prep a
 		if st.CodeRevisionCount >= st.MaxRevisions {
 			st.TaskStatus = state.TaskWaitingUser
 			msg := fmt.Sprintf("code revision cap reached (%d/%d)", st.CodeRevisionCount, st.MaxRevisions)
-			_ = e.commitState(taskDir, st, "revision_exhausted", prep.stage, msg)
+			_ = e.commitState(taskDir, st, "revision_exhausted", state.ReasonRevisionExhausted, prep.stage, msg)
 			return "", newBlockedErr(CodeRevisionExhausted, msg, nil)
 		}
 	}
@@ -701,7 +706,7 @@ func (e *Engine) finishTrackedAttempt(taskDir string, st *state.TaskState, runEr
 		if !onStartErr.GroupCleared {
 			st.ProcessState = state.ProcessUnknown
 			st.TaskStatus = state.TaskWaitingUser
-			_ = e.commitState(taskDir, st, "process_unknown", st.ActiveStage, onStartErr.Error())
+			_ = e.commitState(taskDir, st, "process_unknown", state.ReasonProcessUnknown, st.ActiveStage, onStartErr.Error())
 			return newSafetyErr(CodeProcessGuard, "subprocess cleanup failed after registration error", runErr)
 		}
 		clearActiveProcess(st)
@@ -712,7 +717,7 @@ func (e *Engine) finishTrackedAttempt(taskDir string, st *state.TaskState, runEr
 	if errors.Is(runErr, provider.ErrProcessGroupUnclear) {
 		st.ProcessState = state.ProcessUnknown
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "process_unknown", st.ActiveStage, runErr.Error())
+		_ = e.commitState(taskDir, st, "process_unknown", state.ReasonProcessUnknown, st.ActiveStage, runErr.Error())
 		return newSafetyErr(CodeProcessGuard, "subprocess group exit could not be confirmed", runErr)
 	}
 
@@ -787,10 +792,16 @@ func (e *Engine) runTrackedProbe(
 	if runErr != nil {
 		rec.Result = state.StageResultFailed
 		rec.Summary = runErr.Error()
+		rejected := errors.Is(runErr, provider.ErrUnsupportedVersion) ||
+			errors.Is(runErr, provider.ErrUnsafePermissions) || errors.Is(runErr, provider.ErrRoleNotSupported)
+		rec.ReasonCode = state.ReasonProbeFailed
+		if rejected {
+			rec.ReasonCode = state.ReasonProbeRejected
+		}
 		st.StageHistory = append(st.StageHistory, rec)
 		st.TaskStatus = state.TaskWaitingUser
-		_ = e.commitState(taskDir, st, "probe_failed", stageLabel, runErr.Error())
-		if errors.Is(runErr, provider.ErrUnsupportedVersion) || errors.Is(runErr, provider.ErrUnsafePermissions) || errors.Is(runErr, provider.ErrRoleNotSupported) {
+		_ = e.commitState(taskDir, st, "probe_failed", rec.ReasonCode, stageLabel, runErr.Error())
+		if rejected {
 			return provider.ModelIdentity{}, newSafetyErr(CodeRoleNotAdmitted, "provider admission probe rejected", runErr)
 		}
 		return provider.ModelIdentity{}, newBlockedErr(CodeStageBlocked, fmt.Sprintf("probe %s failed", prov.Name()), runErr)
@@ -798,6 +809,7 @@ func (e *Engine) runTrackedProbe(
 	if rec.Model == "" {
 		rec.Model = "unknown"
 	}
+	rec.ReasonCode = state.ReasonProbePassed
 	st.StageHistory = append(st.StageHistory, rec)
 	return id, nil
 }

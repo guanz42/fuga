@@ -1,31 +1,31 @@
 {{define "index"}}
 <table>
   <thead>
-    <tr><th>Task</th><th>Task status</th><th>Quality</th><th>Stage</th><th>Process</th><th>Calls</th><th>Updated</th></tr>
+    <tr><th>任务 ID</th><th>任务状态</th><th>质量结论</th><th>当前阶段</th><th>进程状态</th><th>模型调用</th><th>更新时间</th></tr>
   </thead>
   <tbody>
   {{range .Tasks}}
     <tr>
       <td>
         {{if .Corrupt}}
-          <span class="corrupt">{{.TaskID}}</span> <span class="muted">(corrupt: {{.Error}})</span>
+          <span class="corrupt">{{.TaskID}}</span>
         {{else}}
           <a href="/tasks/{{.TaskID}}">{{.TaskID}}</a>
         {{end}}
       </td>
       {{if .Corrupt}}
-        <td colspan="6" class="muted">— unreadable state —</td>
+        <td colspan="6" class="muted">任务状态无法读取</td>
       {{else}}
-        <td><span class="badge st-{{.TaskStatus}}">{{.TaskStatus}}</span></td>
-        <td><span class="badge q-{{.QualityStatus}}">{{.QualityStatus}}</span></td>
-        <td>{{.CurrentStage}}</td>
-        <td>{{.ProcessState}}</td>
+        <td><span class="badge st-{{.TaskStatus}}">{{taskStatus .TaskStatus}}</span></td>
+        <td><span class="badge q-{{.QualityStatus}}">{{qualityStatus .QualityStatus}}</span></td>
+        <td>{{stage .CurrentStage}}</td>
+        <td>{{processState .ProcessState}}</td>
         <td>{{.AgentCallsUsed}}/{{.MaxAgentCalls}}</td>
         <td class="muted">{{.UpdatedAt}}</td>
       {{end}}
     </tr>
   {{else}}
-    <tr><td colspan="7" class="muted">No tasks found under runs_root.</td></tr>
+    <tr><td colspan="7" class="muted">暂无任务</td></tr>
   {{end}}
   </tbody>
 </table>

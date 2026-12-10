@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"fuga/internal/config"
+	"fuga/internal/presentation"
 	"fuga/internal/provider"
 	"fuga/internal/state"
 )
@@ -425,6 +429,8 @@ func TestFeatureDesignLoopAndPauseAfterDesign(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run pause returned err: %v", err)
 	}
+	assertReason(t, eng2, st2, "awaiting_design_confirmation", state.ReasonDesignConfirmationRequired,
+		"design review passed; paused per --pause-after-design", false)
 	if st2.TaskStatus != state.TaskWaitingUser || !st2.CompletedStages[state.StageDesignReview] || st2.CompletedStages[state.StageDev] {
 		t.Fatalf("expected WAITING_USER after design-review before dev, got status=%s completed=%v", st2.TaskStatus, st2.CompletedStages)
 	}
@@ -599,6 +605,7 @@ func TestBidirectionalTamperDetectionAndRestore(t *testing.T) {
 	if !errors.As(err, &ee) || ee.Code != CodeTamperDetected {
 		t.Fatalf("expected CodeTamperDetected, got %v", err)
 	}
+	assertReason(t, eng, st, "tamper_detected", state.ReasonReviewWorkspaceChanged, "", true)
 	if st.Evidence.CodeReview != nil {
 		t.Fatalf("tampered code review must NOT be recorded as valid evidence")
 	}
@@ -766,8 +773,70 @@ func TestVerificationTrackedDistTamperAndZeroTests(t *testing.T) {
 	if !errors.As(errZ, &ee) || ee.Code != CodeTestsFailed {
 		t.Fatalf("expected CodeTestsFailed on zero matched tests, got %v", errZ)
 	}
+	assertReason(t, engZ, stZ, "verification_failed", state.ReasonVerificationExecutionUnconfirmed,
+		"verification exited 0 but failed non-zero execution confirmation", true)
 	if stZ.QualityStatus != state.QualityFailed || stZ.Evidence.Test == nil || stZ.Evidence.Test.IsExecutedConfirmed() {
 		t.Fatalf("expected QualityFailed with ExecutedConfirmed=false, got quality=%s test=%+v", stZ.QualityStatus, stZ.Evidence.Test)
+	}
+}
+
+func assertReason(t *testing.T, eng *Engine, st state.TaskState, event, code, summary string, hasAttempt bool) {
+	t.Helper()
+	taskDir := eng.TaskDir(st.TaskID)
+	events, err := state.ReadEventsSince(taskDir, st.TransitionSeq-1)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("read last event: %v, %v", events, err)
+	}
+	ev := events[0]
+	if ev.Event != event || ev.ReasonCode != code || ev.TransitionSeq != st.TransitionSeq ||
+		!strings.HasPrefix(ev.Summary, summary) || ev.TaskStatus != st.TaskStatus || presentation.ReasonText(code) == "" {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+	persisted, err := state.Load(taskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range persisted.StageHistory {
+		if attempt.TransitionSeq == ev.TransitionSeq && attempt.ReasonCode == code {
+			if !hasAttempt || !strings.HasPrefix(attempt.Summary, summary) {
+				t.Fatalf("unexpected attempt: %+v", attempt)
+			}
+			return
+		}
+	}
+	if hasAttempt {
+		t.Fatal("diagnostic missing from persisted attempt")
+	}
+}
+
+func TestDesignFailureReasonDistinguishesEmptyAndExecutionError(t *testing.T) {
+	origRepo, baseSHA, cfg := setupEngineEnv(t)
+	tests := []struct {
+		name    string
+		runErr  error
+		code    string
+		summary string
+	}{
+		{name: "empty", code: state.ReasonDesignOutputEmpty, summary: "design output is empty"},
+		{name: "external", runErr: errors.New("backend <failure>"), code: state.ReasonStageExecutionFailed, summary: "backend <failure>"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := standardDevProvider(func(provider.RunRequest, int) (string, error) { return "", tc.runErr })
+			eng := newTestEngine(cfg, dev, standardRevProvider(nil))
+			_, err := eng.Init(InitRequest{
+				TaskID: tc.name, OrigRepo: origRepo, BaseSHA: baseSHA, Goal: "Test design diagnosis",
+				Template: "feature", EnableDesignStage: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := eng.Run(context.Background(), tc.name)
+			if err == nil || st.TaskStatus != state.TaskWaitingUser {
+				t.Fatalf("expected blocked design, got %s, %v", st.TaskStatus, err)
+			}
+			assertReason(t, eng, st, "stage_failed", tc.code, tc.summary, true)
+		})
 	}
 }
 
@@ -925,15 +994,15 @@ func TestReReviewReceivesPriorBlockingFindingsAndDesignAdvisories(t *testing.T) 
 	cfg.ReviewProvider.MaxBudgetUSD = 1.25
 
 	var (
-		mu                    sync.Mutex
-		designV2Prompt        string
-		designReviewV2Prompt  string
-		designReviewV2Budget  provider.AttemptBudget
-		designReviewDeadline  time.Duration
-		devV2Prompt           string
-		devV2Budget           provider.AttemptBudget
-		codeReviewV3Prompt    string
-		codeReviewV3Budget    provider.AttemptBudget
+		mu                   sync.Mutex
+		designV2Prompt       string
+		designReviewV2Prompt string
+		designReviewV2Budget provider.AttemptBudget
+		designReviewDeadline time.Duration
+		devV2Prompt          string
+		devV2Budget          provider.AttemptBudget
+		codeReviewV3Prompt   string
+		codeReviewV3Budget   provider.AttemptBudget
 	)
 
 	devProv := &fakeProvider{
@@ -1169,4 +1238,32 @@ func TestTaskTokenAndCostBudgetExhaustion(t *testing.T) {
 			t.Fatalf("unexpected state after cost block: status=%s design_revisions=%d", st.TaskStatus, st.DesignRevisionCount)
 		}
 	})
+}
+func TestTransitionCallsSpecifyReason(t *testing.T) {
+	files := []string{"workflow.go", "engine.go", "resume.go", "hooks.go", "delivery.go"}
+	fset := token.NewFileSet()
+	for _, file := range files {
+		src, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(src, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			method, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || method.Sel.Name != "commitState" {
+				return true
+			}
+			if len(call.Args) != 6 {
+				t.Errorf("%s: transition call must include a reason code", fset.Position(call.Pos()))
+				return true
+			}
+			if literal, ok := call.Args[3].(*ast.BasicLit); ok && literal.Value == `""` {
+				t.Errorf("%s: transition reason code is empty", fset.Position(call.Pos()))
+			}
+			return true
+		})
+	}
 }

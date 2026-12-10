@@ -2,14 +2,18 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"fuga/internal/engine"
 	"fuga/internal/state"
 )
 
@@ -29,7 +33,8 @@ func writeReviewReport(t *testing.T, taskDir, relPath, content string) {
 func TestSSRRendersIndexAndDetailAndAuthorize(t *testing.T) {
 	srv, runsRoot := newTestServer(t)
 	st := mkState("task-render", "2026-12-01T10:00:00Z")
-	st.Evidence.Test = &state.TestEvidence{AttemptID: "a1", ExitCode: 0, Passed: true, Consistent: true, ExecutedConfirmed: true}
+	st.CheckpointSHA = "checkpoint"
+	st.Evidence.Test = &state.TestEvidence{CheckpointSHA: st.CheckpointSHA, AttemptID: "a1", ExitCode: 0, Passed: true, Consistent: true, ExecutedConfirmed: true}
 	writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-render", TransitionSeq: 1, Event: "stage_started", Stage: state.StageDev, TaskStatus: state.TaskRunning, QualityStatus: state.QualityPending},
 	)
@@ -53,15 +58,63 @@ func TestSSRRendersIndexAndDetailAndAuthorize(t *testing.T) {
 		t.Fatalf("GET /tasks status = %d", rec.Code)
 	}
 	body = rec.Body.String()
-	if !strings.Contains(body, "Live event timeline") || !strings.Contains(body, `id="timeline"`) {
+	if !strings.Contains(body, "实时事件") || !strings.Contains(body, `id="timeline"`) {
 		t.Errorf("detail missing timeline container; body=%q", body)
 	}
-	if !strings.Contains(body, "executed 0") && !strings.Contains(body, "exit 0") {
+	if !strings.Contains(body, "退出码 0") {
 		t.Errorf("detail missing test evidence; body=%q", body)
 	}
 	// executed count nil must render as unknown.
-	if st.Evidence.Test.ExecutedCount == nil && !strings.Contains(body, "executed unknown") {
-		t.Errorf("detail should render 'executed unknown' for nil count; body=%q", body)
+	if st.Evidence.Test.ExecutedCount == nil && !strings.Contains(body, "用例数 未知") {
+		t.Errorf("detail should render '用例数 未知' for nil count; body=%q", body)
+	}
+
+	attr := regexp.MustCompile("data-i18n=\"([^\"]+)\"").FindStringSubmatch(body)
+	if len(attr) != 2 {
+		t.Fatal("missing data-i18n on detail page")
+	}
+	var payload consoleI18n
+	if err := json.Unmarshal([]byte(html.UnescapeString(attr[1])), &payload); err != nil {
+		t.Fatalf("cannot decode rendered data-i18n: %v", err)
+	}
+	if payload.Labels["taskStatus"]["FAILED"] != "任务失败" || payload.Labels["qualityStatus"]["FAILED"] != "质量未通过" ||
+		!strings.Contains(payload.Labels["reason"][state.ReasonVerificationCommandMissing], "缺少验证命令") {
+		t.Errorf("unexpected label domains: %+v", payload.Labels)
+	}
+	for _, err := range []error{errNotFound, os.ErrNotExist, ErrAlreadyRunning, ErrShuttingDown, os.ErrPermission} {
+		_, code, _ := mapActionError(err)
+		if payload.ActionErrors[code] == "" {
+			t.Errorf("operation error %s missing from localized payload", code)
+		}
+	}
+	for _, code := range []string{
+		engine.CodeInvalidInput, engine.CodeUnsafeConfig, engine.CodeTaskLocked, engine.CodeProcessGuard,
+		engine.CodeInvalidResumeFrom, engine.CodeResumeRequired, engine.CodeRoleNotAdmitted, engine.CodeModelNotDistinct,
+		engine.CodeModelUnknown, engine.CodeModelDrifted, engine.CodeBudgetExhausted, engine.CodeRevisionExhausted,
+		engine.CodeStageBlocked, engine.CodeTestsFailed, engine.CodePatchVerifyFailed, engine.CodeTamperDetected,
+		engine.CodeValidationFailed, "ACTIONS_DISABLED",
+	} {
+		got := code
+		if code != "ACTIONS_DISABLED" {
+			_, got, _ = mapActionError(&engine.EngineError{Code: code})
+		}
+		if got != code || payload.ActionErrors[got] == "" {
+			t.Errorf("operation error %s mapped to %s without its own localized payload", code, got)
+		}
+	}
+	for _, code := range []int{400, 401, 403, 404, 405, 409, 422, 500, 501, 503} {
+		if payload.HTTP[code] == "" {
+			t.Errorf("missing HTTP fallback for %d", code)
+		}
+	}
+
+	zero := 0
+	st.Evidence.Test.ExecutedCount = &zero
+	writeTask(t, runsRoot, st)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tasks/task-render", nil))
+	if !strings.Contains(rec.Body.String(), "用例数 0 · 已确认执行 否") {
+		t.Errorf("explicit zero must be distinguished from unknown: %s", rec.Body.String())
 	}
 
 	// /static/console.js is served; /static/layout.html is not.
@@ -292,5 +345,41 @@ func waitFor(t *testing.T, cond func() bool, timeout time.Duration) {
 			t.Fatalf("condition not met within %s", timeout)
 		case <-time.After(5 * time.Millisecond):
 		}
+	}
+}
+
+func TestWebEmptyCorruptAndUnreadableReview(t *testing.T) {
+	srv, root := newTestServer(t)
+	render := func(path string) string {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Body.String()
+	}
+	if got := render("/"); !strings.Contains(got, "暂无任务") {
+		t.Fatal("empty task list missing explanation")
+	}
+	st := mkState("task-readable", "2026-12-01T10:00:00Z")
+	st.CheckpointSHA = "cp"
+	st.Evidence.CodeReview = &state.ReviewEvidence{
+		AttemptID: "report-1", ReportPath: "review.json", TargetHash: "cp", ReviewerModel: "rev", Valid: true,
+	}
+	taskDir := writeTask(t, root, st)
+	corruptPath := filepath.Join(root, "task-unreadable")
+	if err := os.Mkdir(corruptPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state.StatePath(corruptPath), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := render("/"); !strings.Contains(got, "任务状态无法读取") || !strings.Contains(got, "/tasks/task-readable") {
+		t.Fatal("corrupt task must not hide readable tasks")
+	}
+	if got := render("/tasks/task-readable"); !strings.Contains(got, "评审报告无法读取") || strings.Contains(got, "没有评审问题") ||
+		!strings.Contains(got, "缺少当前快照的验证证据") || !strings.Contains(got, "缺少当前快照的补丁证据") {
+		t.Fatal("missing review and evidence must have distinct messages")
+	}
+	writeReviewReport(t, taskDir, "review.json", `{"reviewer_model":"rev","checkpoint_sha":"cp","findings":[]}`)
+	if got := render("/tasks/task-readable"); !strings.Contains(got, "没有评审问题") {
+		t.Fatal("a readable report without findings must show the findings empty state")
 	}
 }

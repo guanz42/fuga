@@ -110,7 +110,7 @@ func TestServeCLIStartupGates(t *testing.T) {
 			if code != exitOK {
 				t.Fatalf("code = %d, want 0 (stdout=%s stderr=%s)", code, out.String(), errBuf.String())
 			}
-			if !strings.Contains(out.String(), "fuga serve listening on http://127.0.0.1:") {
+			if !strings.Contains(out.String(), "Fuga 控制台已启动 http://127.0.0.1:") {
 				t.Errorf("unexpected stdout: %q", out.String())
 			}
 		case <-time.After(5 * time.Second):

@@ -188,6 +188,7 @@ type IgnoredFinding struct {
 // StageRecord captures timing, outcome, and nullable usage metrics for a stage attempt.
 // TokensUsed and CostUSD are pointers without omitempty so unknown metrics serialize as null, never 0.
 type StageRecord struct {
+	ReasonCode    string   `json:"reason_code,omitempty"`
 	TransitionSeq int64    `json:"transition_seq"`
 	AttemptID     string   `json:"attempt_id"`
 	Version       int      `json:"version"`
@@ -253,6 +254,7 @@ type TaskState struct {
 
 // Event is a single JSONL notification/audit record appended to events.jsonl.
 type Event struct {
+	ReasonCode    string `json:"reason_code,omitempty"`
 	TS            string `json:"ts"`
 	TaskID        string `json:"task_id"`
 	TransitionSeq int64  `json:"transition_seq"`
@@ -487,6 +489,7 @@ func ReconcileEvents(taskDir string, st TaskState) (bool, error) {
 			Version:       st.Version,
 			Stage:         st.CurrentStage,
 			Event:         "state_reconciled",
+			ReasonCode:    ReasonStateReconciled,
 			Summary:       fmt.Sprintf("reconciled missing event for transition_seq=%d (task_status=%s)", st.TransitionSeq, st.TaskStatus),
 			TaskStatus:    st.TaskStatus,
 			QualityStatus: st.QualityStatus,

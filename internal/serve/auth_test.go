@@ -321,7 +321,7 @@ func TestNonLoopbackBrowserLoginAndLogoutFlow(t *testing.T) {
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign in to Fuga Console") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "登录 Fuga 控制台") {
 		t.Fatalf("GET /login status=%d body=%q", rec.Code, rec.Body.String())
 	}
 	var csrfCookie *http.Cookie
@@ -353,8 +353,8 @@ func TestNonLoopbackBrowserLoginAndLogoutFlow(t *testing.T) {
 	req.AddCookie(csrfCookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("POST /login wrong token status = %d, want 401", rec.Code)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "令牌无效") {
+		t.Fatalf("POST /login wrong token status = %d, body=%s", rec.Code, rec.Body.String())
 	}
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == sessionCookieName {
@@ -387,14 +387,14 @@ func TestNonLoopbackBrowserLoginAndLogoutFlow(t *testing.T) {
 		t.Fatalf("expected HttpOnly+Secure+SameSiteStrict session cookie, got %+v", sessCookie)
 	}
 
-	// 7. Using session cookie unlocks /tasks/task-mob (with Sign out button) and /api/tasks.
+	// 7. Using session cookie unlocks /tasks/task-mob (with 退出登录 button) and /api/tasks.
 	req = httptest.NewRequest(http.MethodGet, "/tasks/task-mob", nil)
 	req.Host = "box.tailnet.ts.net"
 	req.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign out") {
-		t.Fatalf("authenticated detail page status=%d missing Sign out", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "退出登录") {
+		t.Fatalf("authenticated detail page status=%d missing 退出登录", rec.Code)
 	}
 
 	// 8. POST /logout with CSRF clears session cookie and redirects to /login.

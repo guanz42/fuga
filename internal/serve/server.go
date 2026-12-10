@@ -131,14 +131,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.tmpl.renderLogin(w, http.StatusOK, nextPath, s.auth.CSRFToken, "")
 	case http.MethodPost:
 		if err := r.ParseForm(); err != nil {
-			s.tmpl.renderLogin(w, http.StatusBadRequest, "/", s.auth.CSRFToken, "invalid form submission")
+			s.tmpl.renderLogin(w, http.StatusBadRequest, "/", s.auth.CSRFToken, "提交的表单无效。")
 			return
 		}
 		nextPath := safeNextPath(r.PostFormValue("next"))
 		cand := strings.TrimSpace(r.PostFormValue("token"))
 		if !subtleEqual(cand, s.auth.Token) {
 			s.auth.setCSRFCookie(w, r)
-			s.tmpl.renderLogin(w, http.StatusUnauthorized, nextPath, s.auth.CSRFToken, "Invalid token")
+			s.tmpl.renderLogin(w, http.StatusUnauthorized, nextPath, s.auth.CSRFToken, "令牌无效。")
 			return
 		}
 		s.auth.setSessionCookie(w, r)
@@ -177,17 +177,17 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
-		http.NotFound(w, r)
+		http.Error(w, "页面或任务不存在", http.StatusNotFound)
 		return
 	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, "请求方式不受支持", http.StatusMethodNotAllowed)
 		return
 	}
 	tasks, err := ListTasks(s.RunsRoot)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "任务列表无法读取", http.StatusInternalServerError)
 		return
 	}
 	s.auth.setCSRFCookie(w, r)
@@ -198,21 +198,21 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, "请求方式不受支持", http.StatusMethodNotAllowed)
 		return
 	}
 	taskID := trimTaskID(strings.TrimPrefix(r.URL.Path, "/tasks/"))
 	if taskID == "" || strings.Contains(taskID, "/") {
-		http.NotFound(w, r)
+		http.Error(w, "页面或任务不存在", http.StatusNotFound)
 		return
 	}
 	detail, err := LoadTaskDetail(s.RunsRoot, taskID, s.jobActive)
 	if err != nil {
 		if isNotFound(err) {
-			http.NotFound(w, r)
+			http.Error(w, "页面或任务不存在", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "任务状态无法读取", http.StatusInternalServerError)
 		return
 	}
 	s.auth.setCSRFCookie(w, r)

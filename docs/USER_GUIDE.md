@@ -275,10 +275,10 @@ fuga resume <task-id> [--from <design|design-review|dev|review|test>]
 fuga ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
 
 # 只读查看任务状态、活跃评审报告与用量
-fuga status <task-id>
+fuga status <task-id> [--raw]
 
 # 按更新时间从新到旧列出任务
-fuga list [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
+fuga list [--raw] [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
 
 # 预览或清理超过保留期的终态任务
 fuga prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]
@@ -292,6 +292,16 @@ fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/
 # 查看版本号
 fuga version
 ```
+
+默认 `list` 使用中文列名，`list` 和 `status` 的枚举显示为 `中文标签（RAW_VALUE）`。例如 `task_status = 等待人工处理（WAITING_USER）`。依赖旧表头或裸值的脚本应使用：
+
+```bash
+fuga list --raw --status WAITING_USER
+fuga status "$task_id" --raw | awk -F ' = ' '$1 == "task_status" { print $2 }'
+```
+
+`init`、`run`、`resume`、`ignore`、`export` 和 `version` 的固定 stdout 结果行沿用原格式。运行进度和错误提示使用简体中文。
+
 
 > 所有子命令均支持 `fuga <command> --help` 查看参数默认值。
 

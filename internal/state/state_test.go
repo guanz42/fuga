@@ -216,6 +216,36 @@ func TestReconcileEventsTruncatedTailAndCorruptMiddle(t *testing.T) {
 		}
 	})
 
+	t.Run("mixed legacy and future reason codes survive reconciliation", func(t *testing.T) {
+		dir := t.TempDir()
+		events := []Event{
+			{TS: "test-ts", TaskID: "T-02", TransitionSeq: 1, Event: "stage_failed", TaskStatus: TaskWaitingUser, Summary: "legacy <reason>"},
+			{TS: "test-ts", TaskID: "T-02", TransitionSeq: 2, Event: "stage_blocked", TaskStatus: TaskWaitingUser,
+				ReasonCode: "future_reason", Summary: "future detail"},
+		}
+		for _, ev := range events {
+			if err := AppendEvent(dir, ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wire, err := os.ReadFile(EventsPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(wire), "\"reason_code\"") != 1 {
+			t.Fatalf("optional reason_code changed legacy JSON: %s", wire)
+		}
+		st := TaskState{TaskID: "T-02", TransitionSeq: 3, TaskStatus: TaskWaitingUser, QualityStatus: QualityPending}
+		if _, err := ReconcileEvents(dir, st); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadEventsSince(dir, 0)
+		if err != nil || len(got) != 3 || got[0] != events[0] || got[1] != events[1] ||
+			got[2].TransitionSeq != 3 || got[2].ReasonCode != ReasonStateReconciled {
+			t.Fatalf("unexpected mixed event history: %+v (%v)", got, err)
+		}
+	})
+
 	t.Run("corrupted middle line still returns error", func(t *testing.T) {
 		taskDir := t.TempDir()
 		content := `{"ts":"2026-12-04T15:00:00+08:00","task_id":"T-03","transition_seq":1,"version":1,"stage":"dev","event":"stage_started","summary":"ok","quality_status":"PENDING"}` + "\n" +

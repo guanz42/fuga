@@ -32,6 +32,7 @@ type Notification struct {
 	TaskStatus         string
 	QualityStatus      string
 	Summary            string
+	ReasonCode         string
 	Blocking           []BlockingItem
 	ConsoleURL         string
 	CandidateAvailable bool
@@ -86,6 +87,7 @@ func (w *Watcher) notificationForEvent(taskDir string, ev state.Event, prev Task
 		TaskStatus:         ev.TaskStatus,
 		QualityStatus:      ev.QualityStatus,
 		Summary:            ev.Summary,
+		ReasonCode:         ev.ReasonCode,
 		Blocking:           blocking,
 		ConsoleURL:         w.consoleURL(ev.TaskID),
 		CandidateAvailable: candidateAvailable,

@@ -110,7 +110,7 @@ func (e *Engine) ResumeWithOptions(ctx context.Context, taskID string, opts Resu
 		st.PendingCodeRevision = 0
 		st.Hashes = curHashes
 		st.InvalidateFromStage(state.StageReview)
-		if err := e.commitState(taskDir, &st, "manual_code_checkpoint", state.StageReview,
+		if err := e.commitState(taskDir, &st, "manual_code_checkpoint", state.ReasonManualCheckpoint, state.StageReview,
 			fmt.Sprintf("created checkpoint v%d (%s) for manual workspace edits", st.Version, shortHash(chkSHA))); err != nil {
 			return st, err
 		}
@@ -132,7 +132,7 @@ func (e *Engine) ResumeWithOptions(ctx context.Context, taskID string, opts Resu
 		st.InvalidateFromStage(state.StageTest)
 	}
 
-	if err := e.commitState(taskDir, &st, "resume_started", startStage,
+	if err := e.commitState(taskDir, &st, "resume_started", state.ReasonResumeStarted, startStage,
 		fmt.Sprintf("resuming task from stage %s (required=%s, inputs_changed=%t, repo_dirty=%t)", startStage, required, inputsChanged, repoDirty)); err != nil {
 		return st, err
 	}
@@ -166,7 +166,7 @@ func (e *Engine) verifyAndClearProcessGuard(taskDir string, st *state.TaskState,
 		clearActiveProcess(st)
 		summary := fmt.Sprintf("cleared %s process guard (attempt=%s pgid=%d) after confirmed OS reboot (old_boot=%s -> cur_boot=%s)",
 			oldState, oldAttempt, oldPGID, oldBoot, curBootID)
-		return e.commitState(taskDir, st, "process_cleared_after_reboot", st.CurrentStage, summary)
+		return e.commitState(taskDir, st, "process_cleared_after_reboot", state.ReasonProcessClearedAfterReboot, st.CurrentStage, summary)
 	}
 
 	switch st.ProcessState {
@@ -182,7 +182,7 @@ func (e *Engine) verifyAndClearProcessGuard(taskDir string, st *state.TaskState,
 			oldAttempt := st.ActiveAttemptID
 			clearActiveProcess(st)
 			summary := fmt.Sprintf("verified prior process group exited (attempt=%s pgid=%d)", oldAttempt, oldPGID)
-			return e.commitState(taskDir, st, "process_exit_verified", st.CurrentStage, summary)
+			return e.commitState(taskDir, st, "process_exit_verified", state.ReasonProcessExitVerified, st.CurrentStage, summary)
 		case provider.GroupAlive:
 			return newSafetyErr(CodeProcessGuard,
 				fmt.Sprintf("cannot resume: prior process group pgid=%d (attempt=%s stage=%s) is still alive; wait for exit or stop it manually",

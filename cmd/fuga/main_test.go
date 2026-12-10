@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"fuga/internal/engine"
+	"fuga/internal/provider"
 	"fuga/internal/state"
 )
 
@@ -44,8 +45,25 @@ func TestRunCLIUsageErrors(t *testing.T) {
 	if code := runCLI([]string{"bogus"}, &out, &errBuf); code != 2 {
 		t.Fatalf("unknown command exit code = %d, want 2", code)
 	}
-	if !strings.Contains(errBuf.String(), `unknown command "bogus"`) {
+	if !strings.Contains(errBuf.String(), `未知命令 "bogus"`) {
 		t.Errorf("unexpected stderr: %q", errBuf.String())
+	}
+	// Flag parse errors must write usage to stderr and leave stdout empty (F-002).
+	for _, badArgs := range [][]string{{"list", "--bogus"}, {"serve", "--bogus"}} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(badArgs, &out, &errBuf); code != 2 {
+			t.Fatalf("%v exit code = %d, want 2", badArgs, code)
+		}
+		if out.Len() != 0 || errBuf.Len() == 0 {
+			t.Errorf("%v polluted stdout=%q stderr=%q", badArgs, out.String(), errBuf.String())
+		}
+	}
+	// EngineError.Message must be preserved when Cause is nil (F-001).
+	errBuf.Reset()
+	cliError(&errBuf, "ignore", &engine.EngineError{Code: engine.CodeInvalidInput, Message: "finding F-999 missing"}, 2)
+	if !strings.Contains(errBuf.String(), "finding F-999 missing") {
+		t.Errorf("cliError dropped EngineError.Message: %q", errBuf.String())
 	}
 }
 
@@ -152,8 +170,12 @@ func TestCommandsAgainstBuiltCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := fuga(0, "status", taskID)
-	if !strings.Contains(status, "task_status = WAITING_USER") || !strings.Contains(status, "quality_status = PENDING") {
+	if !strings.Contains(status, "task_status = 等待人工处理（WAITING_USER）") || !strings.Contains(status, "quality_status = 待验证（PENDING）") {
 		t.Fatalf("status did not render an initial task: %s", status)
+	}
+	rawStatus := fuga(0, "status", taskID, "--raw")
+	if !strings.Contains(rawStatus, "task_status = WAITING_USER\nquality_status = PENDING\n") {
+		t.Fatalf("status --raw did not preserve original fields: %s", rawStatus)
 	}
 	for _, cmd := range [][]string{
 		{"run", taskID}, {"resume", taskID}, {"export", taskID, "--force"},
@@ -219,11 +241,17 @@ func TestListAndPrune(t *testing.T) {
 		return out.String()
 	}
 	list := run(0, "list", "--status", "COMPLETED")
-	for _, field := range []string{"TASK_ID", "TASK_STATUS", "QUALITY_STATUS", "CURRENT_STAGE", "UPDATED_AT", "ORIG_REPO",
-		"recent", "COMPLETED", "PASSED", "test", now.Format(time.RFC3339), origRepo} {
+	for _, field := range []string{"任务 ID", "任务状态", "质量状态", "当前阶段", "更新时间", "原仓库",
+		"recent", "已完成（COMPLETED）", "已通过（PASSED）", "工程验证（test）", now.Format(time.RFC3339), origRepo} {
 		if !strings.Contains(list, field) {
 			t.Errorf("list missing %q: %s", field, list)
 		}
+	}
+	raw := run(0, "list", "--raw", "--status", "COMPLETED")
+	if got := strings.Fields(strings.SplitN(raw, "\n", 2)[0]); !slices.Equal(got, []string{
+		"TASK_ID", "TASK_STATUS", "QUALITY_STATUS", "CURRENT_STAGE", "UPDATED_AT", "ORIG_REPO",
+	}) || !strings.Contains(raw, "COMPLETED") || strings.Contains(raw, "（COMPLETED）") {
+		t.Fatalf("list --raw did not preserve its columns: %s", raw)
 	}
 	if strings.Contains(list, "old-failed") || strings.Index(list, "recent") > strings.Index(list, "old-completed") {
 		t.Fatalf("list filtering or date ordering failed: %s", list)
@@ -239,8 +267,8 @@ func TestListAndPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	preview := run(0, "prune", "--status", "COMPLETED", "--older-than", "14d", "--dry-run")
-	if !strings.Contains(preview, fmt.Sprintf("Would remove %s (%d bytes)", candidate, info.Size())) ||
-		!strings.Contains(preview, "Would remove 1 task(s)") {
+	if !strings.Contains(preview, fmt.Sprintf("将清理 %s（%d 字节）", candidate, info.Size())) ||
+		!strings.Contains(preview, "将清理 1 个任务") {
 		t.Fatalf("unexpected prune preview: %s", preview)
 	}
 	if _, err := os.Stat(engine.LockPath(candidate)); !os.IsNotExist(err) {
@@ -265,7 +293,7 @@ func TestListAndPrune(t *testing.T) {
 		t.Fatalf("list scanned the wrong runs root: %s", customList)
 	}
 	customPreview := run(0, "prune", "--runs-root", customRoot, "--dry-run")
-	if !strings.Contains(customPreview, "custom-old") || !strings.Contains(customPreview, "Would remove 1 task(s)") {
+	if !strings.Contains(customPreview, "custom-old") || !strings.Contains(customPreview, "将清理 1 个任务") {
 		t.Fatalf("prune preview scanned the wrong runs root: %s", customPreview)
 	}
 	run(0, "prune", "--runs-root", customRoot)
@@ -288,5 +316,27 @@ func TestListAndPrune(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(runsRoot, id)); err != nil {
 			t.Errorf("prune removed protected task %s: %v", id, err)
 		}
+	}
+}
+
+func TestCLIProgressRendersReasonAndPreservesModelOutput(t *testing.T) {
+	var out bytes.Buffer
+	var opts engine.Options
+	cliProgressOptions(&out)(&opts)
+	opts.OnTransition(state.Event{
+		Event: "stage_failed", Stage: state.StageDesign,
+		ReasonCode: state.ReasonDesignOutputEmpty, Summary: "design output is empty",
+	})
+	opts.OnTransition(state.Event{Event: "stage_failed", Stage: state.StageReview, Summary: "legacy detail"})
+	opts.OnStageEvent(state.StageDesign, "attempt", provider.StreamEvent{Type: provider.EventTurnStarted, Summary: "claude session initialized"})
+	opts.OnStageEvent(state.StageDesign, "attempt", provider.StreamEvent{Type: provider.EventTextDelta, Summary: "Original model text <example>"})
+	got := out.String()
+	for _, want := range []string{"设计稿为空。", "代码评审 · 阶段失败", "legacy detail", "会话已开始", "Original model text <example>"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("progress missing %q: %s", want, got)
+		}
+	}
+	if strings.Contains(got, "design output is empty") || strings.Contains(got, "claude session initialized") {
+		t.Fatalf("progress exposed untranslated built-in diagnostic: %s", got)
 	}
 }

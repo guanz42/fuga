@@ -57,7 +57,13 @@ func TestNotificationIncludesBlockingItemAndConsoleURL(t *testing.T) {
 	w := NewWatcher(runsRoot, filepath.Join(runsRoot, "..", "st.json"), 0, nil, fake)
 	w.SetConsoleBaseURL("https://box.tailnet.ts.net/")
 
-	n, ok := w.notificationForEvent(taskDir, evFor(5, "stage_blocked", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskRunning})
+	ev := evFor(5, "stage_blocked", state.TaskWaitingUser, state.QualityPending)
+	ev.ReasonCode = state.ReasonVerificationCommandMissing
+	ev.Summary = "original diagnostic"
+	n, ok := w.notificationForEvent(taskDir, ev, TaskCursor{LastTaskStatus: state.TaskRunning})
+	if n.ReasonCode != ev.ReasonCode || n.Summary != ev.Summary {
+		t.Errorf("notification lost event diagnostic: %+v", n)
+	}
 	if !ok {
 		t.Fatalf("expected notifiable")
 	}

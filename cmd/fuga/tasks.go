@@ -14,6 +14,7 @@ import (
 
 	"fuga/internal/config"
 	"fuga/internal/engine"
+	"fuga/internal/presentation"
 	"fuga/internal/serve"
 	"fuga/internal/state"
 )
@@ -21,26 +22,30 @@ import (
 func runTaskMaintenance(args []string, stdout, stderr io.Writer) int {
 	command := args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
 
 	var status, olderThan, runsRoot string
-	var dryRun bool
-	flags.StringVar(&runsRoot, "runs-root", "", "override runs_root directory")
+	var dryRun, raw bool
+	flags.StringVar(&runsRoot, "runs-root", "", "覆盖 runs_root 目录")
 	if command == "prune" {
-		flags.StringVar(&status, "status", "COMPLETED,FAILED", "comma-separated terminal statuses")
-		flags.StringVar(&olderThan, "older-than", "14d", "minimum age since last update (e.g. 14d or 48h)")
-		flags.BoolVar(&dryRun, "dry-run", false, "preview without deleting task directories")
+		flags.StringVar(&status, "status", "COMPLETED,FAILED", "以逗号分隔的终态")
+		flags.StringVar(&olderThan, "older-than", "14d", "距最后更新的最短时间（如 14d 或 48h）")
+		flags.BoolVar(&dryRun, "dry-run", false, "预览将清理的任务目录")
 	} else {
-		flags.StringVar(&status, "status", "", "filter by task status")
+		flags.StringVar(&status, "status", "", "按任务状态筛选")
+		flags.BoolVar(&raw, "raw", false, "保留原有的脚本输出格式")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printCommandHelp(stdout, flags)
 			return exitOK
 		}
-		return exitUsageOrBl
+		printCommandHelp(stderr, flags)
+		return cliError(stderr, command, fmt.Errorf("参数无效：%w", err), exitUsageOrBl)
 	}
 	if flags.NArg() > 0 {
-		return cliError(stderr, command, fmt.Errorf("unexpected argument %q", flags.Arg(0)), exitUsageOrBl)
+		return cliError(stderr, command, fmt.Errorf("多余的参数 %q", flags.Arg(0)), exitUsageOrBl)
 	}
 
 	var opts engine.PruneOptions
@@ -53,7 +58,7 @@ func runTaskMaintenance(args []string, stdout, stderr io.Writer) int {
 		for _, raw := range strings.Split(status, ",") {
 			value := strings.TrimSpace(raw)
 			if value != state.TaskCompleted && value != state.TaskFailed {
-				err := fmt.Errorf("invalid prune status %q; expected COMPLETED or FAILED", value)
+				err := fmt.Errorf("不支持清理状态 %q，请使用 COMPLETED 或 FAILED", value)
 				return cliError(stderr, command, err, exitUsageOrBl)
 			}
 			opts.Statuses = append(opts.Statuses, value)
@@ -62,7 +67,7 @@ func runTaskMaintenance(args []string, stdout, stderr io.Writer) int {
 		switch status {
 		case "", state.TaskRunning, state.TaskWaitingUser, state.TaskCompleted, state.TaskFailed:
 		default:
-			return cliError(stderr, command, fmt.Errorf("unknown task status %q", status), exitUsageOrBl)
+			return cliError(stderr, command, fmt.Errorf("未知任务状态 %q", status), exitUsageOrBl)
 		}
 	}
 
@@ -81,7 +86,7 @@ func runTaskMaintenance(args []string, stdout, stderr io.Writer) int {
 		return cliError(stderr, command, err, exitFailed)
 	}
 	if command == "list" {
-		if err := writeTaskList(stdout, tasks, status); err != nil {
+		if err := writeTaskList(stdout, tasks, status, raw); err != nil {
 			return cliError(stderr, command, err, exitFailed)
 		}
 		return exitOK
@@ -89,20 +94,37 @@ func runTaskMaintenance(args []string, stdout, stderr io.Writer) int {
 	return pruneTasks(engine.New(cfg, nil, nil), tasks, opts, stdout, stderr)
 }
 
-func writeTaskList(stdout io.Writer, tasks []serve.TaskSummary, status string) error {
+func writeTaskList(stdout io.Writer, tasks []serve.TaskSummary, status string, raw bool) error {
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "TASK_ID\tTASK_STATUS\tQUALITY_STATUS\tCURRENT_STAGE\tUPDATED_AT\tORIG_REPO")
+	if raw {
+		fmt.Fprintln(w, "TASK_ID\tTASK_STATUS\tQUALITY_STATUS\tCURRENT_STAGE\tUPDATED_AT\tORIG_REPO")
+	} else {
+		fmt.Fprintln(w, "任务 ID\t任务状态\t质量状态\t当前阶段\t更新时间\t原仓库")
+	}
+	var shown bool
 	for _, task := range tasks {
 		if status != "" && task.TaskStatus != status {
 			continue
 		}
+		shown = true
 		if task.Corrupt {
-			fmt.Fprintf(w, "%s\tCORRUPT\t-\t-\t-\t%s\n", task.TaskID, task.Error)
+			if raw {
+				fmt.Fprintf(w, "%s\tCORRUPT\t-\t-\t-\t%s\n", task.TaskID, task.Error)
+			} else {
+				fmt.Fprintf(w, "%s\t任务状态无法读取\t-\t-\t-\t-\n", task.TaskID)
+			}
 			continue
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			task.TaskID, task.TaskStatus, task.QualityStatus, task.CurrentStage, task.UpdatedAt, task.OrigRepo,
-		)
+		taskStatus, quality, stage := task.TaskStatus, task.QualityStatus, task.CurrentStage
+		if !raw {
+			taskStatus = presentation.WithRaw(presentation.TaskStatusLabel(taskStatus), taskStatus)
+			quality = presentation.WithRaw(presentation.QualityStatusLabel(quality), quality)
+			stage = presentation.WithRaw(presentation.StageLabel(stage), stage)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", task.TaskID, taskStatus, quality, stage, task.UpdatedAt, task.OrigRepo)
+	}
+	if !shown && !raw {
+		fmt.Fprintln(w, "暂无任务")
 	}
 	return w.Flush()
 }
@@ -111,9 +133,9 @@ func pruneTasks(e *engine.Engine, tasks []serve.TaskSummary, opts engine.PruneOp
 	exit := exitOK
 	var count int
 	var total int64
-	verb := "Removed"
+	verb := "已清理"
 	if opts.DryRun {
-		verb = "Would remove"
+		verb = "将清理"
 	}
 	for _, task := range tasks {
 		if task.Corrupt || task.ProcessState != state.ProcessIdle || !slices.Contains(opts.Statuses, task.TaskStatus) {
@@ -129,12 +151,12 @@ func pruneTasks(e *engine.Engine, tasks []serve.TaskSummary, opts engine.PruneOp
 			continue
 		}
 		if path != "" {
-			fmt.Fprintf(stdout, "%s %s (%d bytes)\n", verb, path, bytes)
+			fmt.Fprintf(stdout, "%s %s（%d 字节）\n", verb, path, bytes)
 			count++
 			total += bytes
 		}
 	}
-	fmt.Fprintf(stdout, "%s %d task(s), %d bytes total\n", verb, count, total)
+	fmt.Fprintf(stdout, "%s %d 个任务，共 %d 字节\n", verb, count, total)
 	return exit
 }
 
@@ -148,5 +170,5 @@ func parsePruneAge(value string) (time.Duration, error) {
 	} else if age, err := time.ParseDuration(value); err == nil && age > 0 {
 		return age, nil
 	}
-	return 0, fmt.Errorf("invalid --older-than %q; expected a positive age such as 14d or 48h", value)
+	return 0, fmt.Errorf("--older-than %q 无效，请指定正时长，例如 14d 或 48h", value)
 }

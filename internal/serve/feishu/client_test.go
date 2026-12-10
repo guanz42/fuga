@@ -14,6 +14,7 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 
 	"fuga/internal/serve"
+	"fuga/internal/state"
 )
 
 var _ serve.Notifier = (*CardNotifier)(nil)
@@ -53,7 +54,7 @@ func TestBuildCardContentIncludesBlockingAndConsole(t *testing.T) {
 		t.Fatalf("missing header: %+v", card)
 	}
 	title := header["title"].(map[string]any)["content"].(string)
-	if !strings.Contains(title, "task-abc") || !strings.Contains(title, "WAITING_USER") {
+	if !strings.Contains(title, "task-abc") || !strings.Contains(title, "等待人工处理") {
 		t.Errorf("header title = %q", title)
 	}
 	if header["template"] != "orange" {
@@ -63,7 +64,7 @@ func TestBuildCardContentIncludesBlockingAndConsole(t *testing.T) {
 	// Body markdown must include both finding ids, attempt ids, console link.
 	elements := card["elements"].([]any)
 	body := elements[0].(map[string]any)["text"].(map[string]any)["content"].(string)
-	for _, want := range []string{"F-001", "F-002", "att-9", "nil deref", "sql injection", "https://box.tailnet.ts.net/tasks/task-abc"} {
+	for _, want := range []string{"阻塞项", "质量结论：待验证", "2 blocking findings remain", "F-001", "F-002", "att-9", "nil deref", "sql injection", "https://box.tailnet.ts.net/tasks/task-abc"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("card body missing %q; body=%q", want, body)
 		}
@@ -257,8 +258,9 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		if v1["fuga_action"] != "export" || v1["force"] != "true" {
 			t.Errorf("unexpected force export value: %+v", v1)
 		}
-		if acts[1]["confirm"] == nil {
-			t.Errorf("force export button must include native confirm dialog")
+		confirm, ok := acts[1]["confirm"].(map[string]any)
+		if !ok || !strings.Contains(confirm["text"].(map[string]any)["content"].(string), "重建并校验 candidate.patch") {
+			t.Errorf("force export button must include a localized native confirmation: %+v", confirm)
 		}
 	})
 
@@ -344,6 +346,13 @@ func TestBuildCreateTaskCardFormStructure(t *testing.T) {
 		if byName["mode"]["initial_option"] != "feature" {
 			t.Errorf("mode initial_option = %v, want feature", byName["mode"]["initial_option"])
 		}
+		for _, option := range byName["mode"]["options"].([]any) {
+			entry := option.(map[string]any)
+			want := map[string]string{"feature": "功能开发", "feature_design": "功能开发（含设计评审）", "bug": "缺陷修复"}
+			if entry["text"].(map[string]any)["content"] != want[entry["value"].(string)] {
+				t.Errorf("unexpected mode option: %+v", entry)
+			}
+		}
 		btn := byName["submit_create"]
 		if btn["action_type"] != "form_submit" {
 			t.Errorf("submit button action_type = %v, want form_submit", btn["action_type"])
@@ -410,7 +419,7 @@ func TestBuildCardObjectIgnoreBlockingForm(t *testing.T) {
 			t.Errorf("unexpected option value: %+v", opt)
 		}
 		label := opt["text"].(map[string]any)["content"].(string)
-		if !strings.HasPrefix(label, "[HIGH] F-001: ") || !strings.HasSuffix(label, "…") {
+		if !strings.HasPrefix(label, "[高] F-001: ") || !strings.HasSuffix(label, "…") {
 			t.Errorf("expected truncated claim label, got %q", label)
 		}
 		btn := els[2].(map[string]any)
@@ -457,4 +466,26 @@ func TestBuildCardObjectIgnoreBlockingForm(t *testing.T) {
 			t.Errorf("RUNNING card must not render ignore form: %+v", f)
 		}
 	})
+}
+
+func TestCardUsesBranchDiagnosticAndKeepsLegacySummary(t *testing.T) {
+	n := serve.Notification{
+		TaskID: "task-1", Event: "workspace_dirty", Stage: state.StageReview,
+		TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending,
+		ReasonCode: state.ReasonWorkspaceCheckpointMismatch, Summary: "old <workspace>",
+	}
+	body := func() string {
+		card := BuildCardObject(n, "")
+		elements := card["elements"].([]map[string]any)
+		return elements[0]["text"].(map[string]any)["content"].(string)
+	}
+	if got := body(); !strings.Contains(got, "工作区与检查点不一致") || strings.Contains(got, "old ") {
+		t.Fatalf("expected branch diagnosis, got %q", got)
+	}
+	for _, code := range []string{"", "unknown_reason"} {
+		n.ReasonCode = code
+		if got := body(); !strings.Contains(got, "old \\<workspace\\>") {
+			t.Fatalf("expected escaped legacy detail, got %q", got)
+		}
+	}
 }

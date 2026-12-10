@@ -275,7 +275,7 @@ func (h *CardActionHandler) handleCreateTaskAction(act InboundCardAction, openID
 
 func (h *CardActionHandler) formatSyncCreateTaskResult(req serve.CreateTaskRequest, openID string, out createTaskOutcome) CardActionResult {
 	if out.err != nil {
-		return toastResult("error", fmt.Sprintf("创建任务失败：%v", out.err))
+		return toastResult("error", fmt.Sprintf("创建任务失败。%s", serve.ActionErrorText(out.err)))
 	}
 	return CardActionResult{
 		Toast:       &CardToast{Type: "success", Content: "已创建并启动 " + out.st.TaskID},
@@ -287,13 +287,13 @@ func (h *CardActionHandler) finishAsyncCreateTask(ctx context.Context, act Inbou
 	var finalCard string
 	var fallbackText string
 	if out.err != nil {
-		body := formatCreateTaskBody(req, out.st.TaskID, "") + fmt.Sprintf("\n**错误**：%s", escapeMarkdown(out.err.Error()))
+		body := formatCreateTaskBody(req, out.st.TaskID, "") + fmt.Sprintf("\n**错误**：%s", escapeMarkdown(serve.ActionErrorText(out.err)))
 		note := fmt.Sprintf("创建任务失败（操作者：%s · %s）", openID, h.now().Format("15:04:05"))
 		finalCard, _ = marshalCard(BuildCreateTaskResultCard("创建任务失败", "red", body, note))
-		fallbackText = fmt.Sprintf("创建任务失败（repo=%s）：%v", req.RepoAlias, out.err)
+		fallbackText = fmt.Sprintf("创建任务失败（repo=%s）。%s", req.RepoAlias, serve.ActionErrorText(out.err))
 	} else {
 		finalCard, _ = marshalCard(h.buildCreateSuccessCard(req, out.st, openID))
-		fallbackText = fmt.Sprintf("已创建并启动任务 %s（repo=%s，template=%s）", out.st.TaskID, req.RepoAlias, req.Template)
+		fallbackText = fmt.Sprintf("已创建并启动任务 %s（仓库 %s）", out.st.TaskID, req.RepoAlias)
 		if h.consoleBaseURL != "" {
 			fallbackText += "\n控制台：" + h.consoleBaseURL + "/tasks/" + out.st.TaskID
 		}
@@ -334,9 +334,12 @@ func formatCreateTaskBody(req serve.CreateTaskRequest, taskID, consoleURL string
 		b.WriteString(fmt.Sprintf("**任务 ID**：`%s`\n", escapeMarkdown(taskID)))
 	}
 	b.WriteString(fmt.Sprintf("**目标仓库**：`%s`\n", escapeMarkdown(req.RepoAlias)))
-	modeLabel := req.Template
-	if req.Template == "feature" && req.EnableDesign {
-		modeLabel = "feature + design"
+	modeLabel := "功能开发"
+	switch {
+	case req.Template == "bug":
+		modeLabel = "缺陷修复"
+	case req.EnableDesign:
+		modeLabel = "功能开发（含设计评审）"
 	}
 	b.WriteString(fmt.Sprintf("**流程模板**：%s\n", escapeMarkdown(modeLabel)))
 	if tf := strings.TrimSpace(req.HookEnv["FUGA_TARGET_FILES"]); tf != "" {
@@ -362,7 +365,7 @@ func (h *CardActionHandler) handleIgnoreCallback(act InboundCardAction, eventID 
 
 	detail, err := h.svc.TaskDetail(taskID)
 	if err != nil {
-		return toastResult("error", fmt.Sprintf("查询任务 %s 失败：%v", taskID, err))
+		return toastResult("error", fmt.Sprintf("查询任务 %s 失败。%s", taskID, serve.ActionErrorText(err)))
 	}
 	notif := h.notificationFromDetail(detail)
 	if detail.State.TransitionSeq != cardSeq {
@@ -388,12 +391,12 @@ func (h *CardActionHandler) handleIgnoreCallback(act InboundCardAction, eventID 
 	}
 
 	if _, err := h.svc.Ignore(taskID, attemptID, findingID, reason); err != nil {
-		return toastResult("error", fmt.Sprintf("忽略失败：%v", err))
+		return toastResult("error", fmt.Sprintf("忽略失败。%s", serve.ActionErrorText(err)))
 	}
 
 	updatedDetail, err := h.svc.TaskDetail(taskID)
 	if err != nil {
-		return toastResult("success", fmt.Sprintf("已忽略 %s，但刷新卡片失败：%v", findingID, err))
+		return toastResult("success", fmt.Sprintf("已忽略 %s，但刷新卡片失败。%s", findingID, serve.ActionErrorText(err)))
 	}
 	updatedNotif := h.notificationFromDetail(updatedDetail)
 	if len(updatedNotif.Blocking) > 0 {
@@ -423,7 +426,7 @@ func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, even
 
 	detail, err := h.svc.TaskDetail(taskID)
 	if err != nil {
-		return toastResult("error", fmt.Sprintf("查询任务 %s 失败：%v", taskID, err))
+		return toastResult("error", fmt.Sprintf("查询任务 %s 失败。%s", taskID, serve.ActionErrorText(err)))
 	}
 	notif := h.notificationFromDetail(detail)
 
@@ -453,7 +456,7 @@ func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, even
 
 func (h *CardActionHandler) handleResumeAction(taskID, openID string, notif serve.Notification) CardActionResult {
 	if err := h.svc.StartResume(taskID, ""); err != nil {
-		return toastResult("error", fmt.Sprintf("恢复被拒绝：%v", err))
+		return toastResult("error", fmt.Sprintf("恢复被拒绝。%s", serve.ActionErrorText(err)))
 	}
 	note := fmt.Sprintf("已受理恢复任务 %s（操作者：%s · %s）", taskID, openID, h.now().Format("15:04:05"))
 	return CardActionResult{
@@ -519,13 +522,12 @@ func (h *CardActionHandler) handleExportAction(act InboundCardAction, taskID, op
 
 func (h *CardActionHandler) formatSyncExportResult(notif serve.Notification, out exportOutcome) CardActionResult {
 	if out.err != nil {
-		return toastResult("error", fmt.Sprintf("导出失败：%v", out.err))
+		return toastResult("error", fmt.Sprintf("导出失败。%s", serve.ActionErrorText(out.err)))
 	}
 	updatedNotif := applyExportResult(notif, out.res)
-	note := fmt.Sprintf("导出成功：%s（task_status=%s · quality_status=%s · %s）",
-		out.res.PatchPath, out.res.State.TaskStatus, out.res.State.QualityStatus, h.now().Format("15:04:05"))
+	note := exportText(out.res.State.TaskID, out.res)
 	return CardActionResult{
-		Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("导出成功（%s）", out.res.State.QualityStatus)},
+		Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("导出成功（%s）", qualityStatus(out.res.State.QualityStatus))},
 		UpdatedCard: BuildCardObject(updatedNotif, note),
 	}
 }
@@ -534,16 +536,14 @@ func (h *CardActionHandler) finishAsyncExport(ctx context.Context, act InboundCa
 	var finalCard string
 	var fallbackText string
 	if out.err != nil {
-		note := fmt.Sprintf("导出失败（%s）：%v", h.now().Format("15:04:05"), out.err)
+		note := fmt.Sprintf("导出失败（%s）。%s", h.now().Format("15:04:05"), serve.ActionErrorText(out.err))
 		finalCard, _ = BuildResolvedCardContent(notif, note)
-		fallbackText = fmt.Sprintf("任务 %s 导出失败：%v", taskID, out.err)
+		fallbackText = fmt.Sprintf("任务 %s 导出失败。%s", taskID, serve.ActionErrorText(out.err))
 	} else {
 		updatedNotif := applyExportResult(notif, out.res)
-		note := fmt.Sprintf("导出成功：%s（task_status=%s · quality_status=%s · %s）",
-			out.res.PatchPath, out.res.State.TaskStatus, out.res.State.QualityStatus, h.now().Format("15:04:05"))
+		note := exportText(taskID, out.res)
 		finalCard, _ = BuildResolvedCardContent(updatedNotif, note)
-		fallbackText = fmt.Sprintf("任务 %s 导出成功\npatch=%s\ndelivery=%s\ntask_status=%s | quality_status=%s",
-			taskID, out.res.PatchPath, out.res.DeliveryPath, out.res.State.TaskStatus, out.res.State.QualityStatus)
+		fallbackText = exportText(taskID, out.res)
 	}
 
 	patchCtx, cancel := context.WithTimeout(ctx, sdkReqTimeout)
