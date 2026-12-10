@@ -11,13 +11,25 @@ import (
 	"fuga/internal/state"
 )
 
-// Resume safely recovers a paused or interrupted task after:
+// ResumeOptions configures safe recovery behavior for ResumeWithOptions.
+type ResumeOptions struct {
+	FromStage    string
+	RebindModels bool
+}
+
+// Resume safely recovers a paused or interrupted task using default options (fail-closed on provider change).
+func (e *Engine) Resume(ctx context.Context, taskID, fromStage string) (state.TaskState, error) {
+	return e.ResumeWithOptions(ctx, taskID, ResumeOptions{FromStage: fromStage})
+}
+
+// ResumeWithOptions safely recovers a paused or interrupted task after:
 //  1. acquiring the exclusive non-blocking task.lock (Q-001),
 //  2. verifying prior subprocess group exit or proven OS reboot without signaling unverified PGIDs (AC-09),
 //  3. idempotently reconciling events.jsonl against state.json,
 //  4. computing earliest required stage = min(first_unfinished, earliest_invalidated) and rejecting skip-ahead --from (AC-10),
-//  5. creating a new checkpoint commit when manual code edits are resumed at review.
-func (e *Engine) Resume(ctx context.Context, taskID, fromStage string) (state.TaskState, error) {
+//  5. verifying frozen model bindings (or re-probing and rebinding heterogeneous models when RebindModels is true),
+//  6. creating a new checkpoint commit when manual code edits are resumed at review.
+func (e *Engine) ResumeWithOptions(ctx context.Context, taskID string, opts ResumeOptions) (state.TaskState, error) {
 	taskDir, err := e.resolveTaskDir(taskID)
 	if err != nil {
 		return state.TaskState{}, err
@@ -61,7 +73,7 @@ func (e *Engine) Resume(ctx context.Context, taskID, fromStage string) (state.Ta
 
 	// Step 4: Compute earliest required stage and validate user-provided --from (AC-10).
 	required := state.ComputeEarliestRequiredStage(st, curHashes, repoDirty)
-	requestedFrom := strings.TrimSpace(fromStage)
+	requestedFrom := strings.TrimSpace(opts.FromStage)
 	if err := state.ValidateResumeFrom(st, required, requestedFrom); err != nil {
 		return st, newSafetyErr(CodeInvalidResumeFrom, err.Error(), err)
 	}
@@ -71,8 +83,8 @@ func (e *Engine) Resume(ctx context.Context, taskID, fromStage string) (state.Ta
 		startStage = requestedFrom
 	}
 
-	// Step 5: Verify frozen model identity constraints (or run initial probe if never admitted yet).
-	if err := e.ensureModelsAdmitted(ctx, taskDir, &st, effCfg); err != nil {
+	// Step 5: Verify frozen model identity constraints (or re-probe when initial/rebind).
+	if err := e.ensureModelsAdmitted(ctx, taskDir, &st, effCfg, opts.RebindModels); err != nil {
 		return st, err
 	}
 

@@ -30,7 +30,11 @@ type fakeCommandService struct {
 		taskID string
 		force  bool
 	}
-	lastResume struct{ taskID, from string }
+	lastResume struct {
+		taskID string
+		from   string
+		rebind bool
+	}
 	resumeErr  error
 	ignoreErr  error
 	exportErr  error
@@ -87,9 +91,13 @@ func (f *fakeCommandService) Export(taskID string, force bool) (engine.ExportRes
 	}, nil
 }
 func (f *fakeCommandService) StartResume(taskID, fromStage string) error {
+	return f.StartResumeWithOptions(taskID, engine.ResumeOptions{FromStage: fromStage})
+}
+func (f *fakeCommandService) StartResumeWithOptions(taskID string, opts engine.ResumeOptions) error {
 	f.resumeCalls++
 	f.lastResume.taskID = taskID
-	f.lastResume.from = fromStage
+	f.lastResume.from = opts.FromStage
+	f.lastResume.rebind = opts.RebindModels
 	return f.resumeErr
 }
 
@@ -107,6 +115,7 @@ func TestParseCommand(t *testing.T) {
 		{"new extra args errors", "new fuga", ParsedCommand{}, true},
 		{"status", "status task-123", ParsedCommand{Name: "status", TaskID: "task-123"}, false},
 		{"resume with from", "@bot resume task-1 --from review", ParsedCommand{Name: "resume", TaskID: "task-1", FromStage: "review"}, false},
+		{"resume with rebind", "@bot resume task-1 --from design-review --rebind-models", ParsedCommand{Name: "resume", TaskID: "task-1", FromStage: "design-review", RebindModels: true}, false},
 		{"ignore quoted reason and report", `ignore task-1 F-001 --reason "accepted risk for v0.2" --report att-9`,
 			ParsedCommand{Name: "ignore", TaskID: "task-1", FindingID: "F-001", Reason: "accepted risk for v0.2", ReportID: "att-9"}, false},
 		{"export force", "export task-1 --force", ParsedCommand{Name: "export", TaskID: "task-1", Force: true}, false},

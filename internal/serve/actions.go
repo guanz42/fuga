@@ -179,6 +179,7 @@ type CommandService interface {
 	Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error)
 	Export(taskID string, force bool) (engine.ExportResult, error)
 	StartResume(taskID, fromStage string) error
+	StartResumeWithOptions(taskID string, opts engine.ResumeOptions) error
 }
 
 // ActionService executes controlled remote actions (ignore, export, async resume) strictly through
@@ -447,11 +448,18 @@ func (a *ActionService) Export(taskID string, force bool) (engine.ExportResult, 
 // StartResume validates task state, constructs a task-scoped Engine from st.OrigRepo, checks lock
 // contention, and launches engine.Resume in a background goroutine managed by JobManager.
 func (a *ActionService) StartResume(taskID, fromStage string) error {
+	return a.StartResumeWithOptions(taskID, engine.ResumeOptions{FromStage: fromStage})
+}
+
+// StartResumeWithOptions validates task state, constructs a task-scoped Engine from st.OrigRepo,
+// checks lock contention, and launches engine.ResumeWithOptions in a background goroutine.
+func (a *ActionService) StartResumeWithOptions(taskID string, opts engine.ResumeOptions) error {
 	taskDir, err := resolveTaskDir(a.runsRoot, taskID)
 	if err != nil {
 		return err
 	}
-	fromStage = strings.TrimSpace(fromStage)
+	fromStage := strings.TrimSpace(opts.FromStage)
+	opts.FromStage = fromStage
 	if fromStage != "" && !state.IsValidStage(fromStage) {
 		return &engine.EngineError{
 			Kind:    engine.ErrKindSafetyIntercept,
@@ -534,9 +542,9 @@ func (a *ActionService) StartResume(taskID, fromStage string) error {
 			close(job.done)
 			a.jobs.wg.Done()
 		}()
-		_, runErr := eng.Resume(jobCtx, taskID, fromStage)
+		_, runErr := eng.ResumeWithOptions(jobCtx, taskID, opts)
 		if runErr != nil {
-			slog.Warn("serve: async resume ended with error", "task_id", taskID, "from", fromStage, "error", runErr)
+			slog.Warn("serve: async resume ended with error", "task_id", taskID, "from", fromStage, "rebind_models", opts.RebindModels, "error", runErr)
 		}
 		earlyErrCh <- runErr
 	}()

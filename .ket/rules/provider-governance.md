@@ -26,7 +26,7 @@ summary: "多 Agent（Codex/Claude/Agy/Pi/DSH）流式适配、模型身份准�
 | `same-execution` | `identity=same_model`, `moment=execution` | 执行时发现与对方模型相同，保留原始日志并暂停当前阶段，相关产物不入账为有效证据；可写调用已改动副本时隔离该次改动并恢复阶段前候选。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
 | `unknown-admission` | `identity=unknown`, `moment=admission` | 缺少可信元数据、出现多个不可唯一归属模型或无法排除同一模型时视为未知，拒绝准入并退出 `2`。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
 | `unknown-execution` | `identity=unknown`, `moment=execution` | 状态保留 `unknown`，产物不得作为有效阶段证据；保留原始日志与可空用量，暂停等待人工排查，禁止猜测模型或费用。 | `docs/TECH_DESIGN.md` §3.1、FR-12 |
-| `drifted-admission` | `identity=drifted`, `moment=admission` | 已有冻结身份时重新探测结果不一致，拒绝继续并要求确认配置或新建任务；改变模型组合不得沿用旧任务。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
+| `drifted-admission` | `identity=drifted`, `moment=admission` | 已有冻结身份且未显式重绑时，配置后端与冻结值不一致即默认拒绝继续（Fail-Closed）；仅当用户显式传 `--rebind-models` 恢复时才重新只读探测，仍须满足已知且异构约束，通过后更新冻结绑定并记录 `models_rebound` 审计事件（不通过则保留原绑定与 `WAITING_USER` 并记 `rebind_rejected`）。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
 | `drifted-execution` | `identity=drifted`, `moment=execution` | 预检后执行路由漂移时，本次调用产物不入账；保留日志、恢复阶段前候选并暂停。后续恢复须满足原身份约束。 | `docs/TECH_DESIGN.md` §3.1、AC-02 |
 
 ## 边界与异常

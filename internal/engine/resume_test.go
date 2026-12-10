@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -369,5 +370,129 @@ func TestResumeIdempotentDeliveryAndPendingRevisionRetry(t *testing.T) {
 	}
 	if stPatched.AgentCallsUsed != 7 || stPatched.TaskStatus != state.TaskCompleted || stPatched.QualityStatus != state.QualityPassed {
 		t.Fatalf("patch-only resume unexpected: calls=%d task=%s quality=%s", stPatched.AgentCallsUsed, stPatched.TaskStatus, stPatched.QualityStatus)
+	}
+}
+
+func TestResumeRebindModels(t *testing.T) {
+	origRepo, baseSHA, cfg := setupEngineEnv(t)
+
+	devCalls := 0
+	dev := standardDevProvider(func(req provider.RunRequest, call int) (string, error) {
+		devCalls++
+		if req.OutputPath != "" && strings.HasSuffix(req.OutputPath, "design.md") {
+			return "# Design v1\n\n## 目标与非目标\nTest rebind.\n", nil
+		}
+		if err := os.WriteFile(filepath.Join(req.WorkDir, "calc.go"), []byte("package sample\n\nfunc Div(a, b int) int {\n\tif b == 0 { return 0 }\n\treturn a / b\n}\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "## 1. 实现目标及对应验收项\nDone\n## 2. 变更文件清单与修改意图\ncalc.go\n## 3. 关键实现假设及适用约束\nNone\n## 4. 待核查的边界条件\nNone\n## 5. 已知问题及未解决风险\nNone\n", nil
+	})
+	failingClaude := standardRevProvider(func(req provider.RunRequest, call int) (string, error) {
+		return "", errors.New("claude exec failed: context deadline exceeded")
+	})
+
+	eng1 := newTestEngine(cfg, dev, failingClaude)
+	if _, err := eng1.Init(InitRequest{
+		TaskID:            "T-REBIND",
+		OrigRepo:          origRepo,
+		BaseSHA:           baseSHA,
+		Template:          "feature",
+		Goal:              "test rebind",
+		TestCmd:           "go test ./...",
+		EnableDesignStage: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stPaused, err := eng1.Run(context.Background(), "T-REBIND")
+	if err == nil || stPaused.TaskStatus != state.TaskWaitingUser || stPaused.CurrentStage != state.StageDesignReview {
+		t.Fatalf("expected WAITING_USER at design-review, got status=%s stage=%s err=%v", stPaused.TaskStatus, stPaused.CurrentStage, err)
+	}
+	if stPaused.Models.Review.CLI != "claude" || devCalls != 1 {
+		t.Fatalf("unexpected initial binding/calls: review=%+v devCalls=%d", stPaused.Models.Review, devCalls)
+	}
+
+	piRev := &fakeProvider{
+		name: "pi",
+		caps: provider.RoleCapabilities{CanWriteWorkspace: true, CanReadOnlyReview: true},
+		probeFn: func(ctx context.Context, req provider.ProbeRequest) (provider.ModelIdentity, error) {
+			return provider.ModelIdentity{
+				CLI: "pi", Version: "1.6.1", RequestedModel: "workbuddy/deepseek-v4.1-flash",
+				RawModel: "workbuddy/deepseek-v4.1-flash", ActualModel: "deepseek-v4.1-flash", MetadataSource: "pi_json_stream",
+			}, nil
+		},
+		runFn: func(ctx context.Context, req provider.RunRequest, call int) (provider.RunResult, error) {
+			var body string
+			if strings.Contains(req.Prompt, "Design Hash") {
+				body = makeDesignReviewJSON("deepseek-v4.1-flash", extractDesignHashFromPrompt(t, req.Prompt), "v1/design.md", false)
+			} else {
+				body = makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), false)
+			}
+			return provider.RunResult{
+				Identity: provider.ModelIdentity{
+					CLI: "pi", Version: "1.6.1", RawModel: "workbuddy/deepseek-v4.1-flash",
+					ActualModel: "deepseek-v4.1-flash", MetadataSource: "pi_json_stream",
+				},
+				SessionID:  fmt.Sprintf("pi-sess-%d", call),
+				OutputText: body,
+			}, nil
+		},
+	}
+
+	// 1. Default Resume without RebindModels must stay fail-closed with CodeModelDrifted.
+	engPi := newTestEngine(cfg, dev, piRev)
+	_, errDrift := engPi.Resume(context.Background(), "T-REBIND", "")
+	var ee *EngineError
+	if !errors.As(errDrift, &ee) || ee.Code != CodeModelDrifted || !strings.Contains(ee.Message, "--rebind-models") {
+		t.Fatalf("expected CodeModelDrifted hinting --rebind-models, got: %v", errDrift)
+	}
+
+	// 2. Rebind with a same-model provider must reject with CodeModelNotDistinct, keep WAITING_USER & old claude binding.
+	collidingPi := &fakeProvider{
+		name: "pi",
+		caps: provider.RoleCapabilities{CanWriteWorkspace: true, CanReadOnlyReview: true},
+		probeFn: func(ctx context.Context, req provider.ProbeRequest) (provider.ModelIdentity, error) {
+			return provider.ModelIdentity{
+				CLI: "pi", Version: "1.6.1", RawModel: "gpt-6.2-sol", ActualModel: "gpt-6.2-sol", MetadataSource: "pi_json_stream",
+			}, nil
+		},
+	}
+	stBadRebind, errSame := newTestEngine(cfg, dev, collidingPi).ResumeWithOptions(context.Background(), "T-REBIND", ResumeOptions{RebindModels: true})
+	if !errors.As(errSame, &ee) || ee.Code != CodeModelNotDistinct {
+		t.Fatalf("colliding rebind must fail with CodeModelNotDistinct, got: %v", errSame)
+	}
+	if stBadRebind.TaskStatus != state.TaskWaitingUser || stBadRebind.Models.Review.CLI != "claude" {
+		t.Fatalf("failed rebind must preserve WAITING_USER and old binding, got status=%s review=%+v", stBadRebind.TaskStatus, stBadRebind.Models.Review)
+	}
+
+	// 3. Rebind with distinct heterogeneous pi must succeed, emit models_rebound, and resume from design-review (without re-running design).
+	stDone, err := engPi.ResumeWithOptions(context.Background(), "T-REBIND", ResumeOptions{RebindModels: true})
+	if err != nil {
+		t.Fatalf("ResumeWithOptions(RebindModels=true) failed: %v", err)
+	}
+	if stDone.TaskStatus != state.TaskCompleted || stDone.QualityStatus != state.QualityPassed {
+		t.Fatalf("expected COMPLETED/PASSED after rebind, got %s/%s", stDone.TaskStatus, stDone.QualityStatus)
+	}
+	if stDone.Models.Review.CLI != "pi" || stDone.Models.Review.ActualModel != "deepseek-v4.1-flash" {
+		t.Fatalf("expected rebound review=pi/deepseek-v4.1-flash, got %+v", stDone.Models.Review)
+	}
+	// devCalls should be 2: v1/design (before pause) + dev (after design-review passed), NOT re-running design.
+	if devCalls != 2 {
+		t.Fatalf("devCalls = %d, want 2 (original design + dev after rebound design-review)", devCalls)
+	}
+	events, err := state.LoadEvents(engPi.TaskDir("T-REBIND"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRejected, sawRebound bool
+	for _, ev := range events {
+		if ev.Event == "rebind_rejected" {
+			sawRejected = true
+		}
+		if ev.Event == "models_rebound" && strings.Contains(ev.Summary, "claude") && strings.Contains(ev.Summary, "pi") {
+			sawRebound = true
+		}
+	}
+	if !sawRejected || !sawRebound {
+		t.Fatalf("expected both rebind_rejected and models_rebound audit events, got sawRejected=%t sawRebound=%t", sawRejected, sawRebound)
 	}
 }

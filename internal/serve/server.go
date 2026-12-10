@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"fuga/internal/engine"
 	"fuga/internal/state"
 )
 
@@ -394,23 +395,30 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request, taskID str
 		return
 	}
 	var req struct {
-		From string `json:"from"`
+		From         string `json:"from"`
+		RebindModels bool   `json:"rebind_models"`
 	}
 	if err := decodeActionPayload(r, &req, func(r *http.Request) {
 		req.From = r.PostFormValue("from")
+		rb := strings.ToLower(strings.TrimSpace(r.PostFormValue("rebind_models")))
+		req.RebindModels = rb == "true" || rb == "1" || rb == "on"
 	}); err != nil {
 		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
 		return
 	}
-	if err := s.actions.StartResume(taskID, req.From); err != nil {
+	if err := s.actions.StartResumeWithOptions(taskID, engine.ResumeOptions{
+		FromStage:    req.From,
+		RebindModels: req.RebindModels,
+	}); err != nil {
 		status, code, msg := mapActionError(err)
 		writeJSONErrorCode(w, status, code, msg)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"status":  "accepted",
-		"task_id": taskID,
-		"from":    strings.TrimSpace(req.From),
+		"status":        "accepted",
+		"task_id":       taskID,
+		"from":          strings.TrimSpace(req.From),
+		"rebind_models": req.RebindModels,
 	})
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
+	"fuga/internal/engine"
 	"fuga/internal/serve"
 	"fuga/internal/validator"
 )
@@ -232,11 +233,27 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 		return strings.TrimRight(b.String(), "\n")
 
 	case "resume":
-		if err := h.svc.StartResume(cmd.TaskID, cmd.FromStage); err != nil {
+		var err error
+		if cmd.RebindModels {
+			err = h.svc.StartResumeWithOptions(cmd.TaskID, engine.ResumeOptions{
+				FromStage:    cmd.FromStage,
+				RebindModels: true,
+			})
+		} else {
+			err = h.svc.StartResume(cmd.TaskID, cmd.FromStage)
+		}
+		if err != nil {
 			return fmt.Sprintf("恢复任务 %s 被拒绝：%v", cmd.TaskID, err)
 		}
+		var opts []string
 		if cmd.FromStage != "" {
-			return fmt.Sprintf("已受理恢复任务 %s（from=%s），后续进度将通过卡片通知。", cmd.TaskID, cmd.FromStage)
+			opts = append(opts, "from="+cmd.FromStage)
+		}
+		if cmd.RebindModels {
+			opts = append(opts, "rebind_models=true")
+		}
+		if len(opts) > 0 {
+			return fmt.Sprintf("已受理恢复任务 %s（%s），后续进度将通过卡片通知。", cmd.TaskID, strings.Join(opts, ", "))
 		}
 		return fmt.Sprintf("已受理恢复任务 %s，后续进度将通过卡片通知。", cmd.TaskID)
 
@@ -267,20 +284,21 @@ func commandHelp() string {
 - repos（查看已注册仓库别名）
 - list
 - status <task-id>
-- resume <task-id> [--from <stage>]
+- resume <task-id> [--from <stage>] [--rebind-models]
 - ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]
 - export <task-id> [--force]`)
 }
 
 // ParsedCommand is the structured result of parsing a Feishu remote text command.
 type ParsedCommand struct {
-	Name      string
-	TaskID    string
-	FromStage string
-	FindingID string
-	Reason    string
-	ReportID  string
-	Force     bool
+	Name         string
+	TaskID       string
+	FromStage    string
+	FindingID    string
+	Reason       string
+	ReportID     string
+	Force        bool
+	RebindModels bool
 }
 
 // ParseCommand strips leading @mentions and tokenizes a shell-like Fuga remote command.
@@ -334,7 +352,7 @@ func ParseCommand(raw string) (ParsedCommand, error) {
 
 	case "resume":
 		if len(args) < 1 {
-			return ParsedCommand{}, fmt.Errorf("用法：resume <task-id> [--from <stage>]")
+			return ParsedCommand{}, fmt.Errorf("用法：resume <task-id> [--from <stage>] [--rebind-models]")
 		}
 		cmd := ParsedCommand{Name: "resume", TaskID: args[0]}
 		for i := 1; i < len(args); i++ {
@@ -345,6 +363,8 @@ func ParseCommand(raw string) (ParsedCommand, error) {
 				}
 				i++
 				cmd.FromStage = args[i]
+			case "--rebind-models":
+				cmd.RebindModels = true
 			default:
 				if strings.HasPrefix(args[i], "--from=") {
 					cmd.FromStage = strings.TrimPrefix(args[i], "--from=")

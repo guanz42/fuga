@@ -42,7 +42,7 @@ Commands:
       [--decision-file <path>] [--env KEY=VAL ...] [--design] [--pause-after-design]
       [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
   run <task-id>
-  resume <task-id> [--from <stage>]
+  resume <task-id> [--from <stage>] [--rebind-models]
   ignore <task-id> <finding-id> --reason <text> [--report <attempt-id>]
   status <task-id>
   list [--runs-root <path>] [--status <RUNNING|WAITING_USER|COMPLETED|FAILED>]
@@ -92,7 +92,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	var initReq engine.InitRequest
 	var goalFile, decisionFile string
 	var from, reason, reportID string
-	var force bool
+	var force, rebindModels bool
 	switch command {
 	case "init":
 		flags.StringVar(&initReq.BaseSHA, "base", "", "base Git commit or ref")
@@ -124,6 +124,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		})
 	case "resume":
 		flags.StringVar(&from, "from", "", "resume stage")
+		flags.BoolVar(&rebindModels, "rebind-models", false, "re-probe and rebind configured dev/review providers and models")
 	case "ignore":
 		flags.StringVar(&reason, "reason", "", "reason for accepting the finding")
 		flags.StringVar(&reportID, "report", "", "current review attempt ID")
@@ -216,7 +217,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		if command == "run" {
 			st, err = e.Run(ctx, operand)
 		} else {
-			st, err = e.Resume(ctx, operand, from)
+			st, err = e.ResumeWithOptions(ctx, operand, engine.ResumeOptions{
+				FromStage:    from,
+				RebindModels: rebindModels,
+			})
 		}
 		if st.TaskID != "" {
 			fmt.Fprintf(stdout, "task_status = %s\nquality_status = %s\n", st.TaskStatus, st.QualityStatus)

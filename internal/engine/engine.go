@@ -307,7 +307,7 @@ func (e *Engine) Run(ctx context.Context, taskID string) (state.TaskState, error
 		st.Hashes = curHashes
 	}
 
-	if err := e.ensureModelsAdmitted(ctx, taskDir, &st, effCfg); err != nil {
+	if err := e.ensureModelsAdmitted(ctx, taskDir, &st, effCfg, false); err != nil {
 		return st, err
 	}
 
@@ -465,19 +465,22 @@ func (e *Engine) collectCurrentInputs(taskDir string, st state.TaskState, cfg co
 	return cur, !clean, nil
 }
 
-func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *state.TaskState, cfg config.Config) error {
-	// If already frozen, verify backend CLI names still match.
-	if st.Models.Dev != nil && st.Models.Review != nil {
+func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *state.TaskState, cfg config.Config, rebind bool) error {
+	isRebind := st.Models.Dev != nil && st.Models.Review != nil
+	// If already frozen and explicit rebind was not requested, verify backend CLI names still match.
+	if isRebind && !rebind {
 		if e.devProv.Name() != st.Models.Dev.CLI || e.revProv.Name() != st.Models.Review.CLI {
 			return newSafetyErr(CodeModelDrifted,
-				fmt.Sprintf("configured providers (%s/%s) differ from frozen task providers (%s/%s); start a new task to change model combination",
-					e.devProv.Name(), e.revProv.Name(), st.Models.Dev.CLI, st.Models.Review.CLI),
+				fmt.Sprintf("configured providers (%s/%s) differ from frozen task providers (%s/%s); use `fuga resume %s --rebind-models` to re-probe and rebind, or start a new task",
+					e.devProv.Name(), e.revProv.Name(), st.Models.Dev.CLI, st.Models.Review.CLI, st.TaskID),
 				provider.ErrModelIdentityDrifted)
 		}
 		return nil
 	}
 
 	repoDir := filepath.Join(taskDir, "repo")
+	oldDev := st.Models.Dev
+	oldRev := st.Models.Review
 
 	devID, err := e.runTrackedProbe(ctx, taskDir, st, cfg, provider.RoleDev, e.devProv, repoDir, cfg.DevProvider.Model)
 	if err != nil {
@@ -488,10 +491,19 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 		return err
 	}
 
+	rejectEvent := "admission_rejected"
+	if isRebind {
+		rejectEvent = "rebind_rejected"
+	}
+
 	if strings.TrimSpace(devID.MetadataSource) == "" || strings.TrimSpace(devID.ActualModel) == "" ||
 		strings.TrimSpace(revID.MetadataSource) == "" || strings.TrimSpace(revID.ActualModel) == "" {
-		st.TaskStatus = state.TaskFailed
-		_ = e.commitState(taskDir, st, "admission_rejected", "probe", "model identity unknown or missing trusted metadata")
+		if !isRebind {
+			st.TaskStatus = state.TaskFailed
+		} else {
+			st.TaskStatus = state.TaskWaitingUser
+		}
+		_ = e.commitState(taskDir, st, rejectEvent, "probe", "model identity unknown or missing trusted metadata")
 		return newSafetyErr(CodeModelUnknown,
 			fmt.Sprintf("model identity unknown during probe (dev=%q source=%q, review=%q source=%q)",
 				devID.ActualModel, devID.MetadataSource, revID.ActualModel, revID.MetadataSource),
@@ -499,8 +511,12 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 	}
 
 	if err := provider.AssertHeterogeneous(devID.ActualModel, revID.ActualModel); err != nil {
-		st.TaskStatus = state.TaskFailed
-		_ = e.commitState(taskDir, st, "admission_rejected", "probe", err.Error())
+		if !isRebind {
+			st.TaskStatus = state.TaskFailed
+		} else {
+			st.TaskStatus = state.TaskWaitingUser
+		}
+		_ = e.commitState(taskDir, st, rejectEvent, "probe", err.Error())
 		if errors.Is(err, provider.ErrSameModelIdentity) {
 			return newSafetyErr(CodeModelNotDistinct, "dev and review resolved to the same underlying model", err)
 		}
@@ -520,6 +536,12 @@ func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *s
 		RequestedModel: revID.RequestedModel,
 		ActualModel:    revID.ActualModel,
 		MetadataSource: revID.MetadataSource,
+	}
+	if isRebind {
+		return e.commitState(taskDir, st, "models_rebound", "probe",
+			fmt.Sprintf("rebound distinct models: dev=%s (%s) -> %s (%s), review=%s (%s) -> %s (%s)",
+				oldDev.ActualModel, oldDev.CLI, st.Models.Dev.ActualModel, st.Models.Dev.CLI,
+				oldRev.ActualModel, oldRev.CLI, st.Models.Review.ActualModel, st.Models.Review.CLI))
 	}
 	return e.commitState(taskDir, st, "models_admitted", "probe",
 		fmt.Sprintf("frozen distinct models: dev=%s (%s), review=%s (%s)",
