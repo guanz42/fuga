@@ -8,7 +8,7 @@ paths:
 verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
 tags:
   - workspace-integrity
-summary: "runs_root 路径红线、隔离克隆、checkpoint、篡改检测与 Tree SHA 补丁重建"
+summary: "runs_root 路径红线、detached worktree 隔离、子进程禁 push、checkpoint、篡改检测与 Tree SHA 补丁重建"
 ---
 
 # 能力规则 — workspace-integrity
@@ -17,7 +17,7 @@ summary: "runs_root 路径红线、隔离克隆、checkpoint、篡改检测与 T
 
 覆盖任务运行目录选址、独立副本建立、候选快照冻结、评审与工程验证前后的一致性核对，以及最终补丁的 Tree SHA 重建验证。
 
-运行目录默认 `~/.fuga/runs/<task-id>/`。初始化时用 `filepath.EvalSymlinks` 解析真实路径后，强制拒绝位于 `/tmp`、`/private/tmp`、`$TMPDIR` 或原仓库内部的目录。隔离副本必须使用 `git clone --local --no-hardlinks`，检出基线后移除 `origin`，并遍历 `.git/objects` 确认普通对象文件硬链接数为 `1`。
+运行目录默认 `~/.fuga/runs/<task-id>/`。初始化时用 `filepath.EvalSymlinks` 解析真实路径后，强制拒绝位于 `/tmp`、`/private/tmp`、`$TMPDIR` 或原仓库内部的目录。任务工作区与补丁验证区使用 `git worktree add --detach` 创建（共享原仓对象库，不触碰原仓工作区、索引与分支），所有外部子进程由 `provider.RunProcessGroup` 注入 `GIT_CONFIG_*` 环境变量禁止 `git push`，清理任务或初始化失败回滚时同步调用 `gitops.RemoveWorktree` 注销 worktree 记录（见 [ADR-005](../decisions/005-worktree-workspace-isolation.md)）。
 
 ## 决策表
 
@@ -28,7 +28,7 @@ summary: "runs_root 路径红线、隔离克隆、checkpoint、篡改检测与 T
 | `safe-untracked-whitelisted` | `runs_location=safe_root`, `workspace_change=untracked_whitelisted` | 仅 `??` 状态且命中 `ignore_build_globs` 的未跟踪构建产物可豁免；不得借此掩盖已跟踪构建目录的变化。 | `docs/TECH_DESIGN.md` §4.3、AGENTS.md |
 | `safe-untracked-other` | `runs_location=safe_root`, `workspace_change=untracked_other` | 未命中白名单的新增未跟踪文件视为候选污染，本轮证据失效；评审篡改自动还原，工程验证篡改保留差异并暂停人工排查。 | `docs/TECH_DESIGN.md` §4.3 |
 | `tmp-any-change` | `runs_location=tmp`, `workspace_change=*` | 在创建任务目录或克隆前即拒绝初始化，退出 `2`；不得先写入再清理，避免 Codex `workspace-write` 放行 `/tmp` 造成跨任务污染。 | `docs/TECH_DESIGN.md` §4.1、AGENTS.md |
-| `inside-original-repo-any-change` | `runs_location=inside_original_repo`, `workspace_change=*` | 任务目录位于原仓库内部时拒绝初始化，退出 `2`；原仓库必须在整个任务生命周期内保持零修改承诺。 | `docs/TECH_DESIGN.md` §4.1、AC-01/AC-14 |
+| `inside-original-repo-any-change` | `runs_location=inside_original_repo`, `workspace_change=*` | 任务目录位于原仓库内部时拒绝初始化，退出 `2`；原仓库工作区、索引、当前分支与未跟踪文件必须在整个任务生命周期内保持零修改。 | `docs/TECH_DESIGN.md` §4.1、AC-01/AC-14 |
 
 ## 边界与异常
 
@@ -47,6 +47,6 @@ summary: "runs_root 路径红线、隔离克隆、checkpoint、篡改检测与 T
 
 ## 来源与未知项
 
-- **权威来源（`written`）：** [docs/TECH_DESIGN.md](../../docs/TECH_DESIGN.md)、[docs/PRD.md](../../docs/PRD.md)、[AGENTS.md](../../AGENTS.md)、[Q-008](../questions/Q-008.md)。
+- **权威来源（`written`）：** [docs/TECH_DESIGN.md](../../docs/TECH_DESIGN.md)、[docs/PRD.md](../../docs/PRD.md)、[AGENTS.md](../../AGENTS.md)、[ADR-005](../decisions/005-worktree-workspace-isolation.md)、[Q-008](../questions/Q-008.md)。
 
 原规则维护者 guanz42。v2 核对日期 2026-12-05。

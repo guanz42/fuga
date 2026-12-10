@@ -105,7 +105,7 @@ func (e *Engine) TaskDir(taskID string) string {
 	return filepath.Join(e.cfg.RunsRoot, taskID)
 }
 
-// Init creates an isolated task workspace under RunsRoot, clones the repository without hardlinks,
+// Init creates an isolated task workspace under RunsRoot using a detached git worktree,
 // writes task.md, freezes revision/call budgets, and persists initial state.json and events.jsonl.
 func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	taskID := strings.TrimSpace(req.TaskID)
@@ -171,7 +171,9 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 		}
 		return state.TaskState{}, fmt.Errorf("create task dir %s: %w", taskDir, err)
 	}
+	repoDir := filepath.Join(taskDir, "repo")
 	cleanupOnErr := func(err error) (state.TaskState, error) {
+		_ = gitops.RemoveWorktree(absOrigRepo, repoDir)
 		_ = os.RemoveAll(taskDir)
 		return state.TaskState{}, err
 	}
@@ -182,9 +184,8 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	}
 	defer lock.Release()
 
-	repoDir := filepath.Join(taskDir, "repo")
-	if err := gitops.CloneIsolatedRepo(absOrigRepo, resolvedBase, repoDir); err != nil {
-		return cleanupOnErr(fmt.Errorf("clone isolated repo: %w", err))
+	if err := gitops.CreateWorktree(absOrigRepo, resolvedBase, repoDir); err != nil {
+		return cleanupOnErr(fmt.Errorf("create task worktree: %w", err))
 	}
 
 	testCmd := strings.TrimSpace(req.TestCmd)

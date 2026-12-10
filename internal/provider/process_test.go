@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -185,5 +186,105 @@ func TestRunProcessGroupIdleTimeoutAllowsActiveOutputAndKillsSilentHang(t *testi
 	}
 	if st, _ := ProbeProcessGroup(silentRes.PGID); st != GroupExited {
 		t.Fatalf("pgid %d still alive after idle timeout: %s", silentRes.PGID, st)
+	}
+}
+
+func TestRunProcessGroupBlocksGitPush(t *testing.T) {
+	tmp := t.TempDir()
+	remoteDir := filepath.Join(tmp, "remote.git")
+	pushRemoteDir := filepath.Join(tmp, "push-remote.git")
+	origDir := filepath.Join(tmp, "orig")
+	wtDir := filepath.Join(tmp, "wt")
+
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("", "init", "--bare", remoteDir)
+	run("", "init", "--bare", pushRemoteDir)
+	run("", "init", origDir)
+	run(origDir, "config", "user.name", "Tester")
+	run(origDir, "config", "user.email", "tester@local")
+	if err := os.WriteFile(filepath.Join(origDir, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(origDir, "add", "-A")
+	run(origDir, "commit", "-m", "init")
+	run(origDir, "remote", "add", "origin", remoteDir)
+	run(origDir, "remote", "set-url", "--push", "origin", pushRemoteDir)
+	run(origDir, "remote", "add", "upstream", pushRemoteDir)
+	run(origDir, "remote", "set-url", "--push", "upstream", remoteDir)
+	run(origDir, "worktree", "add", "--detach", wtDir, "HEAD")
+	t.Cleanup(func() {
+		_ = exec.Command("git", "-C", origDir, "worktree", "remove", "--force", wtDir).Run()
+	})
+
+	// 1. Non-push git commands (status, commit) must still succeed inside RunProcessGroup.
+	_, err := RunProcessGroup(context.Background(), ProcessSpec{
+		Name:       "git",
+		Args:       []string{"status", "--porcelain"},
+		Dir:        wtDir,
+		StdoutPath: filepath.Join(tmp, "status.out"),
+		StderrPath: filepath.Join(tmp, "status.err"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("git status should succeed with push-disabled env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "a.txt"), []byte("hi2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RunProcessGroup(context.Background(), ProcessSpec{
+		Name:       "git",
+		Args:       []string{"-c", "user.name=Tester", "-c", "user.email=tester@local", "commit", "-am", "local"},
+		Dir:        wtDir,
+		StdoutPath: filepath.Join(tmp, "commit.out"),
+		StderrPath: filepath.Join(tmp, "commit.err"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("git commit should succeed with push-disabled env: %v", err)
+	}
+
+	// 2. git push must be blocked across pre-existing pushurl, non-origin remotes, --no-signed, and local paths.
+	pushCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "origin-with-pushurl", args: []string{"push", "origin", "HEAD:refs/heads/blocked-origin"}},
+		{name: "upstream-no-signed", args: []string{"push", "--no-signed", "upstream", "HEAD:refs/heads/blocked-upstream"}},
+		{name: "direct-local-path", args: []string{"push", remoteDir, "HEAD:refs/heads/blocked-local"}},
+	}
+	for _, tc := range pushCases {
+		stderrPath := filepath.Join(tmp, tc.name+".err")
+		res, err := RunProcessGroup(context.Background(), ProcessSpec{
+			Name:       "git",
+			Args:       tc.args,
+			Dir:        wtDir,
+			StdoutPath: filepath.Join(tmp, tc.name+".out"),
+			StderrPath: stderrPath,
+		}, nil)
+		if err == nil || res.ExitCode == 0 {
+			t.Fatalf("%s: expected git push to be blocked, got res=%+v err=%v", tc.name, res, err)
+		}
+		rawErr, _ := os.ReadFile(stderrPath)
+		if !strings.Contains(strings.ToLower(string(rawErr)), "push.gpgsign") {
+			t.Errorf("%s: expected push.gpgsign error, got:\n%s", tc.name, string(rawErr))
+		}
+	}
+
+	// Confirm neither bare remote received any refs.
+	for _, bare := range []string{remoteDir, pushRemoteDir} {
+		cmd := exec.Command("git", "-C", bare, "show-ref")
+		out, _ := cmd.CombinedOutput()
+		if strings.TrimSpace(string(out)) != "" {
+			t.Fatalf("expected bare remote %s to have zero refs after blocked pushes, got:\n%s", bare, out)
+		}
 	}
 }

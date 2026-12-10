@@ -39,7 +39,7 @@
 
 ```mermaid
 flowchart TD
-    A["1. 定义任务与模板 (task.md)"] --> B["2. 独立副本克隆 (~/.fuga/runs/, --no-hardlinks, 移除 remote)"]
+    A["1. 定义任务与模板 (task.md)"] --> B["2. 创建隔离 worktree (~/.fuga/runs/, git worktree --detach + 禁 push)"]
     B --> C{"启用设计阶段?"}
     C -->|"是"| D["Agent A: 产出 design.md"]
     D --> D1["Agent B: 独立设计评审 (绑定 design_hash + 防篡改检查)"]
@@ -74,7 +74,7 @@ flowchart TD
   state.json         # 恢复唯一权威源：task_status、quality_status、哈希、进程组守卫、修订计数、证据、用量
   events.jsonl       # 追加式状态跃迁事件流（含 task_status 与单调 transition_seq）
   task.lock          # 常驻非阻塞 flock 文件（永不 unlink，写入轻量诊断 JSON）
-  repo/              # git clone --local --no-hardlinks 建立的独立副本（已移除 remote）
+  repo/              # git worktree add --detach 建立的隔离工作区（子进程注入 GIT_CONFIG 禁 push）
   v1/
     design.md          # 可选：技术设计与方案取舍
     design-review.json # 可选：绑定 design_hash 的独立设计评审报告
@@ -104,7 +104,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **FR-01** | 项目与角色后端配置 | 按角色选择已注册后端。任务启动前通过只读预检确认并冻结双方实际模型标识，以每次调用的运行元数据复核。角色能力未知、身份未知、同模型或路由漂移均阻断，对应产物不得作为有效证据。 |
 | **FR-02** | 两类模板、文件输入与本地运维 | 通过 `task.md` 选择 Bug 或功能/架构模板；`init` 支持 `--goal`/`--goal-file`、`--decision-file` 与任务级只读钩子环境变量 `--env`；功能/架构模板支持启用 `design.md` → 异构设计评审 → 定向修订/复审 → 按需人工确认（`decision.md`）闭环；本地 CLI 提供 `list` 与持锁只删 `IDLE` 终态任务的 `prune`。 |
-| **FR-03** | 独立副本与执行准入边界 | 在 `~/.fuga/runs/<task-id>/repo`（原仓外部且不在 `/tmp`）以 `git clone --local --no-hardlinks` 建独立副本并移除 remote；复用实测有效的原生执行权限（默认 Codex `-s workspace-write` 做 Dev，Claude `--disallowedTools "Edit,Write,Bash"` 或 Codex `-s read-only` 做 Reviewer）；必要权限未验证有效时禁止自动写入。 |
+| **FR-03** | 隔离工作区与执行准入边界 | 在 `~/.fuga/runs/<task-id>/repo`（原仓外部且不在 `/tmp`）以 `git worktree add --detach` 建独立工作区（见 ADR-005），所有子进程由 `RunProcessGroup` 注入 `GIT_CONFIG_*` 环境变量禁止 `git push`，清理任务时同步注销 worktree；复用实测有效的原生执行权限（默认 Codex `-s workspace-write` 做 Dev，Claude `--disallowedTools "Edit,Write,Bash"` 或 Codex `-s read-only` 做 Reviewer）；必要权限未验证有效时禁止自动写入。 |
 | **FR-04** | 版本化产物、Handoff 与只读钩子 | 每轮产物落盘至 `v1/v2/...` 不覆盖历史；阶段交接严格遵循 §3.1 最小结构，仅传递冻结目标、约束、产物与精确快照，不复制全量历史对话。支持可选只读命令钩子（`pre_context` 采集并复用外部上下文，`pre_code_review` 绑定当前 checkpoint 执行检查），输出留痕于 `v<N>/hooks/` 与 `delivery.md`，并做前后工作区防篡改检查，不替代评审与工程验证。 |
 | **FR-05** | 异构独立评审与双向防篡改 | 设计评审与代码评审均强制**新 Session + 不同底层模型**及只读权限；代码评审前后校验候选工作区与快照哈希，设计评审前后校验 `design.md` 哈希，发现 Reviewer 篡改立即判本轮失效并还原干净版本。 |
 | **FR-06** | 证据核对与 Finding 处置 | 报告绑定目标。人工处置键由阶段、目标哈希、报告尝试 ID 和 Finding ID 组成，保留原报告且仅对该报告生效。新报告重新判定；`FIXED` 需有复审或验证依据，`REJECTED`/`IGNORED` 须记录原因。 |
@@ -185,7 +185,7 @@ flowchart TD
 
 | 编号 | 场景 | 通过条件 |
 | :--- | :--- | :--- |
-| **AC-01** | 原仓库保护与执行准入 | 隔离副本位于 `~/.fuga/runs/`、`--no-hardlinks`、已移除 remote；必要权限限制实测有效；任务结束后原仓文件内容、HEAD、索引、工作区与未跟踪文件完全不变。 |
+| **AC-01** | 原仓库保护与执行准入 | 隔离 worktree 位于 `~/.fuga/runs/`、`--detach` 锚定基线、子进程环境变量阻断 `git push`、`prune` 同步注销 worktree；必要权限限制实测有效；任务结束后原仓工作区文件、HEAD、索引、当前分支与未跟踪文件完全不变。 |
 | **AC-02** | 双模型连接核对 | 从默认空模型配置预检并记录后端、版本、实际模型和元数据来源。不同后端同模型、身份未知或执行漂移均拦截；只读后端分配可写角色在启动前拒绝。 |
 | **AC-03** | 设计评审修订闭环 | 启用设计阶段时完成 `design.md` → 绑定哈希的异构设计评审 → 定向修订（`<2` 轮）→ 复审 → 按需人工确认；输入变化使旧设计评审失效，未解决阻塞设计项不得进入编码。 |
 | **AC-04** | 结构化交接与独立输入 | 评审阶段启动全新 Session，交接文件符合 §3.1 最小结构，不复制开发完整对话；Developer 自评不作为 Reviewer 必须接受的事实。 |

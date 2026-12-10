@@ -42,7 +42,7 @@ cmd/fuga/         # 薄 CLI 入口（init / run / resume / ignore / status / lis
 internal/
   config/         # 配置合并、hooks 校验、runs_root 安全检查与全局远程配置隔离
   state/          # TaskState、原子落盘、events.jsonl、安全恢复与质量状态纯函数
-  gitops/         # 无硬链接隔离克隆、checkpoint commit、防篡改、Tree SHA 补丁验证
+  gitops/         # detached worktree 隔离与清理、checkpoint commit、防篡改、Tree SHA 补丁验证
   provider/       # Codex / Claude CLI 适配、Setpgid 进程组控制、异构模型核对
   validator/      # findings.json / design-review.json 强类型与源码行号校验
   prompt/         # 5 个阶段固定 Prompt 模板

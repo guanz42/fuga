@@ -13,7 +13,7 @@
 | **语言与依赖（ADR-002）** | **Go 1.22+ 单二进制** | 核心 8 包（`config/state/gitops/provider/validator/prompt/engine/report`）与 `internal/serve` 严守 Go 标准库零第三方依赖；仅边缘适配层 `internal/serve/feishu` 克制引入官方飞书 SDK（`github.com/larksuite/oapi-sdk-go/v3@v3.14.0`），由 `internal/serve/boundary_test.go` 自动化守卫。 |
 | **状态与事件流** | **本地文件（JSON + Markdown + `events.jsonl`）** | 单任务目录 `~/.fuga/runs/<task-id>/`，`state.json` 走 `.tmp → Sync → Close → os.Rename` 原子落盘；`events.jsonl` 追加单调 `transition_seq` 事件供 CLI、Web SSE 与飞书通知共享。 |
 | **引擎与交互解耦** | **`internal/engine` 纯 Go 控制接口** | 单向依赖：`cmd/fuga` → `{internal/serve, internal/engine}`，`internal/serve` → `internal/engine` → `{config, state, gitops, provider, validator, prompt, report}`。`internal/engine` 严禁反向依赖 `internal/serve`，二者均严禁读 `os.Stdin` 或调 `os.Exit`。 |
-| **工作区隔离** | **`git clone --local --no-hardlinks` + 移除 remote + 后端原生沙箱** | 严格存放在 `~/.fuga/runs/`，强制拒绝 `/tmp`、`/private/tmp`、`$TMPDIR` 与原仓库内部（实测 Codex `workspace-write` 默认放行 `/tmp` 和 `$TMPDIR`）。 |
+| **工作区隔离** | **`git worktree add --detach` + 子进程 `GIT_CONFIG` 禁 `push` + 后端原生沙箱（ADR-005）** | 严格存放在 `~/.fuga/runs/`，强制拒绝 `/tmp`、`/private/tmp`、`$TMPDIR` 与原仓库内部（实测 Codex `workspace-write` 默认放行 `/tmp` 和 `$TMPDIR`）；共享原仓对象库秒级建单，清理时同步注销 worktree。 |
 | **进程组控制** | **`exec.Command` + `SysProcAttr{Setpgid: true}`** | 启动前先登记 `LAUNCHING`、`attempt_id` 与系统 `boot_id`；超时/中断通过 `syscall.Kill(-pgid, SIGTERM/SIGKILL)` 清理并仅认 `ESRCH` 确认整组退出。 |
 | **产物传递** | **Codex `-o <file>` / Claude `--output-format json`** | 实测本机 Codex 会向 stdout 混入 hooks 日志（`SessionStart`/`UserPromptSubmit`/`Stop`），因此**严禁直接从 Codex stdout 解析 JSON**。 |
 | **Web 前端** | **`net/http` + `html/template` + `go:embed` + 原生 JS** | 零 Node 构建链，支持 SSR 控制台、`EventSource` SSE 时间线与受控操作表单。 |
@@ -32,7 +32,7 @@ cmd/fuga/
 internal/
   config/                # ~/.fuga/config.json < .fuga.json 配置合并、hooks 校验、runs_root 校验、全局远程配置隔离
   state/                 # TaskState、原子写、events.jsonl、ReadEventsSince、安全恢复与质量状态纯函数
-  gitops/                # 无硬链接隔离克隆、checkpoint commit、前后篡改检测、Tree SHA 补丁重建
+  gitops/                # detached worktree 隔离与清理、checkpoint commit、前后篡改检测、Tree SHA 补丁重建
   provider/              # Provider 接口、Setpgid 进程组管理、Codex/Claude 适配、异构模型身份核对
   validator/             # findings.json / design-review.json 强类型校验、目标绑定与源码行号检查
   prompt/                # 5 个阶段固定 Prompt 模板渲染（design/design-review/dev/code-review/fix）
@@ -129,7 +129,7 @@ internal/
 
 - **`internal/config`**：`Load(origRepo string) (Config, error)`、`ValidateRunsRoot(runsRoot, origRepo string) (string, error)`。
 - **`internal/state`**：`Load` / `SaveAtomic` / `AppendEvent` / `ReadEventsSince` / `ReconcileEvents` / `HashTaskSpec` / `ExtractTestCmd` / `FirstUnfinishedStage` / `ComputeEarliestRequiredStage` / `ComputeQualityStatus`。
-- **`internal/gitops`**：`CloneIsolatedRepo` / `CreateCheckpointCommit` / `CheckWorkspaceConsistency` / `RestoreCheckpointClean` / `ExportAndVerifyPatch`。
+- **`internal/gitops`**：`CreateWorktree` / `RemoveWorktree` / `CreateCheckpointCommit` / `CheckWorkspaceConsistency` / `RestoreCheckpointClean` / `ExportAndVerifyPatch`。
 - **`internal/provider`**：`Provider`（`Name` / `Capabilities` / `Probe` / `Run`）、`RunProcessGroup` / `ProbeProcessGroup` / `TerminateProcessGroup` / `AssertHeterogeneous`。
 - **`internal/validator`**：`ValidateReviewReport(reportPath, expectedTargetRef, mode, repoRoot string) (ReviewReport, []string, error)`。
 - **`internal/engine`**：`New` / `Init` / `Run` / `Resume` / `Ignore` / `Status` / `Export` / `PruneTask`。
@@ -174,13 +174,14 @@ internal/
 
 ## 4. 工作区隔离、快照与完整补丁验证（`internal/gitops`）
 
-### 4.1 独立副本初始化（AC-01 / AC-14）
+### 4.1 隔离 Worktree 初始化与清理（AC-01 / AC-14 / ADR-005）
 ```bash
-git clone --local --no-hardlinks "<orig_repo>" "~/.fuga/runs/<task-id>/repo"
-git -C "<repo>" checkout "<base_sha>"
-git -C "<repo>" remote remove origin
+git -C "<orig_repo>" worktree add --detach "~/.fuga/runs/<task-id>/repo" "<base_sha>"
 ```
-初始化后遍历 `.git/objects` 普通文件校验 `syscall.Stat_t.Nlink == 1`，并校验 `git remote -v` 输出为空。
+初始化后校验 `HEAD == <base_sha>` 且 `--git-dir != --git-common-dir`（确认已挂载为独立 linked worktree），原仓库工作区、索引、当前分支与未跟踪文件全程零修改。
+
+- **防误推**：`provider.RunProcessGroup` 通过 `WithGitPushDisabledEnv` 为全部 Agent、只读钩子与工程验证子进程统一注入 `GIT_CONFIG_COUNT`/`KEY`/`VALUE`（设置 `push.gpgSign=fuga-push-disabled`），使任意 `git push`（不限 remote 名称、已有 `pushurl`、SSH 别名或本地路径）在配置解析阶段即失败，同时不影响 `status`/`diff`/`commit`/`fetch`。
+- **同步清理**：`RemoveWorktree(origRepo, targetRepo)` 优先执行 `git -C <orig_repo> worktree remove --force <targetRepo>`，在原仓缺失或遇历史独立克隆任务时回退为 `os.RemoveAll` + 尽力 `git worktree prune`；`Engine.Init` 失败回滚、`VerifyPatch` 退出清理与 `Engine.PruneTask` 均调用该函数。
 
 ### 4.2 本地 Checkpoint Commit 与 Tree SHA 补丁校验（AC-13）
 1. 每次 Dev / Fix 完成后在隔离副本中 `git add -A`，有变更则 `git commit -m "fuga-checkpoint: v<N>"`，记录 `checkpoint_sha = git rev-parse HEAD` 与 `checkpoint_tree = git rev-parse HEAD^{tree}`。
@@ -372,7 +373,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 | 威胁 | 防护措施 |
 | :--- | :--- |
-| 隔离副本越权污染原仓或 `/tmp` | `ValidateRunsRoot` 拒绝 `/tmp`、`/private/tmp`、`$TMPDIR`、原仓内部；`--no-hardlinks` + `Nlink==1` + 删除 `origin`。 |
+| 隔离工作区越权污染原仓、`/tmp` 或误推远端 | `ValidateRunsRoot` 拒绝 `/tmp`、`/private/tmp`、`$TMPDIR`、原仓内部；`git worktree add --detach` 隔离工作区与分支；`RunProcessGroup` 注入 `GIT_CONFIG_*` 阻断任意 `git push`；`RemoveWorktree` 同步清理 worktree 注册记录。 |
 | 浏览器跨站伪造（本机免 Token 写接口） | 写接口同时校验：① 回环 `Host`（防 DNS Rebinding）；② `Sec-Fetch-Site` 与 `Origin` 同源；③ `HttpOnly; SameSite=Strict` + 表单/头 CSRF token。 |
 | 非回环未鉴权或 Token 经命令行泄露 | 禁止明文 `--token` 参数；非回环强制 `FUGA_SERVE_TOKEN` 或 `0600` 非 symlink `--token-file`（≥ 16 字节），常量时间比对，缺失即退出码 `2`。 |
 | 恶意仓库 `.fuga.json` 劫持飞书配置 | 大小写不敏感拦截项目级 `.fuga.json` 中的 `remote` 键并解码入无 `Remote` 字段视图，发现即报错。 |

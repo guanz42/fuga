@@ -28,7 +28,7 @@ Fuga 是一款面向个人软件工程师的本地轻量多 Agent 研发协作�
 | 组件 | 最低要求 | 说明 |
 | :--- | :--- | :--- |
 | **操作系统** | macOS | 当前版本面向 macOS 单机环境 |
-| **Git** | 2.50+ | 用于无硬链接隔离克隆、快照与补丁重建校验 |
+| **Git** | 2.50+ | 用于 detached worktree 隔离、快照与补丁重建校验 |
 | **Go** | 1.22+ | 仅从源码编译时需要，编译产物为单二进制 |
 | **开发 Agent** | `codex` CLI `>= 0.171.0` | 默认使用 `-s workspace-write` 执行设计与编码 |
 | **评审 Agent** | `claude` CLI `>= 2.1.332`（或异构模型 `codex`） | 默认使用 `--disallowedTools "Edit,Write,Bash"` 只读盲审 |
@@ -555,7 +555,7 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.fuga.serve.plist
   decision.md        # 可选：人工补充的架构决策与约束
   state.json         # 任务状态、模型身份、修订计数、证据绑定与耗时/用量
   events.jsonl       # 按时间顺序记录的状态跃迁事件流
-  repo/              # 隔离 Git 副本（无硬链接、无 remote）
+  repo/              # detached git worktree 隔离工作区（子进程注入 GIT_CONFIG 禁 push）
   v1/, v2/, ...      # 各轮 design.md、design-review.json、handoff.md、findings.json、checks.log 及可选 hooks/
   delivery.md        # 面向人工审阅的最终交付报告
   candidate.patch    # 经独立工作区 Tree SHA 验证完整的补丁文件

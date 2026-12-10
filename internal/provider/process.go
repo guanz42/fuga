@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -253,9 +254,7 @@ func RunProcessGroup(ctx context.Context, spec ProcessSpec, onStart func(pid, pg
 	if spec.Dir != "" {
 		cmd.Dir = spec.Dir
 	}
-	if len(spec.Env) > 0 {
-		cmd.Env = spec.Env
-	}
+	cmd.Env = WithGitPushDisabledEnv(spec.Env)
 	cmd.Stdout = stdoutFile
 	cmd.Stderr = stderrFile
 	if stdinFile != nil {
@@ -430,4 +429,42 @@ func exitCodeFromErr(err error) int {
 		return exitErr.ExitCode()
 	}
 	return -1
+}
+
+var gitPushDisabledEntries = [][2]string{
+	// Git validates push.gpgSign only inside `git push` (before CLI flags or remote resolution),
+	// so an invalid value blocks every push regardless of remote name, pre-existing pushurl,
+	// SSH alias, or local path without affecting status/diff/commit/fetch/clone.
+	{"push.gpgSign", "fuga-push-disabled"},
+}
+
+// WithGitPushDisabledEnv returns an environment slice (defaulting to os.Environ() when baseEnv is empty)
+// with GIT_CONFIG_COUNT/KEY/VALUE entries appended so any git push fails fast without affecting
+// git status, diff, commit, fetch, or other non-push operations.
+func WithGitPushDisabledEnv(baseEnv []string) []string {
+	src := baseEnv
+	if len(src) == 0 {
+		src = os.Environ()
+	}
+	existingCount := 0
+	out := make([]string, 0, len(src)+1+len(gitPushDisabledEntries)*2)
+	for _, kv := range src {
+		if strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(kv, "GIT_CONFIG_COUNT=")); err == nil && n > 0 {
+				existingCount = n
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	idx := existingCount
+	for _, pair := range gitPushDisabledEntries {
+		out = append(out,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", idx, pair[0]),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", idx, pair[1]),
+		)
+		idx++
+	}
+	out = append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", idx))
+	return out
 }

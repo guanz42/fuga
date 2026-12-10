@@ -432,9 +432,12 @@ func setupHookRun(t *testing.T, stage string) (*Engine, *state.TaskState, hookRu
 	if stage == hookPreCodeReview {
 		in.CheckpointSHA = baseSHA
 	}
-	if err := gitops.CloneIsolatedRepo(origRepo, baseSHA, in.RepoDir); err != nil {
+	if err := gitops.CreateWorktree(origRepo, baseSHA, in.RepoDir); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = gitops.RemoveWorktree(origRepo, in.RepoDir)
+	})
 	st := &state.TaskState{TaskID: in.TaskID, Version: in.Version, BaseSHA: baseSHA, CheckpointSHA: in.CheckpointSHA}
 	return newTestEngine(cfg, nil, nil), st, in
 }

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"fuga/internal/gitops"
 	"fuga/internal/state"
 )
 
@@ -68,8 +69,19 @@ func (e *Engine) PruneTask(taskID string, opts PruneOptions) (path string, bytes
 		return "", 0, fmt.Errorf("measure task directory %s: %w", taskDir, err)
 	}
 	if !opts.DryRun {
+		verifyDir := filepath.Join(taskDir, "verify-tmp")
+		_, verifyErr := os.Lstat(verifyDir)
+		hasVerifyTmp := verifyErr == nil
 		if err := removeLockedTask(taskDir); err != nil {
 			return "", 0, err
+		}
+		if err := gitops.RemoveWorktree(st.OrigRepo, filepath.Join(taskDir, "repo")); err != nil {
+			return "", 0, fmt.Errorf("remove worktree for task %s: %w", taskID, err)
+		}
+		if hasVerifyTmp {
+			if err := gitops.RemoveWorktree(st.OrigRepo, verifyDir); err != nil {
+				return "", 0, fmt.Errorf("remove verify-tmp worktree for task %s: %w", taskID, err)
+			}
 		}
 	}
 	return taskDir, bytes, nil

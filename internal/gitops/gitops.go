@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // gitEnv returns os.Environ() with ambient GIT_* repository-override variables stripped,
@@ -38,7 +36,10 @@ func gitEnv() []string {
 }
 
 func runGit(dir string, args ...string) ([]byte, []byte, error) {
-	cmd := exec.Command("git", args...)
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-c", "core.hooksPath=/dev/null")
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.Command("git", fullArgs...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -153,9 +154,9 @@ func WorkspaceSnapshot(repo string, ignoreGlobs []string) (string, error) {
 	return sb.String(), nil
 }
 
-// CloneIsolatedRepo clones origRepo into targetRepo without hardlinks, checks out baseSHA,
-// removes the origin remote, and verifies Nlink == 1 on all object files and zero remotes.
-func CloneIsolatedRepo(origRepo, baseSHA, targetRepo string) error {
+// CreateWorktree creates a detached git worktree at targetRepo anchored to baseSHA in origRepo.
+// It shares origRepo's object store without touching origRepo's working tree, index, or branches.
+func CreateWorktree(origRepo, baseSHA, targetRepo string) error {
 	if strings.TrimSpace(origRepo) == "" {
 		return errors.New("origRepo must not be empty")
 	}
@@ -175,85 +176,62 @@ func CloneIsolatedRepo(origRepo, baseSHA, targetRepo string) error {
 		return fmt.Errorf("create parent dir for %q: %w", targetRepo, err)
 	}
 
-	if _, err := runGitChecked("", "clone", "--local", "--no-hardlinks", "--", origRepo, targetRepo); err != nil {
-		_ = os.RemoveAll(targetRepo)
-		return fmt.Errorf("clone isolated repo: %w", err)
+	resolvedBase, err := runGitChecked(origRepo, "rev-parse", "--verify", baseSHA+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("resolve baseSHA %q: %w", baseSHA, err)
+	}
+
+	if _, err := runGitChecked(origRepo, "worktree", "add", "--detach", targetRepo, resolvedBase); err != nil {
+		_ = RemoveWorktree(origRepo, targetRepo)
+		return fmt.Errorf("create detached worktree: %w", err)
 	}
 
 	cleanupOnErr := func(err error) error {
-		_ = os.RemoveAll(targetRepo)
+		_ = RemoveWorktree(origRepo, targetRepo)
 		return err
 	}
 
-	resolvedBase, err := runGitChecked(targetRepo, "rev-parse", "--verify", baseSHA+"^{commit}")
+	gotHead, err := runGitChecked(targetRepo, "rev-parse", "HEAD")
 	if err != nil {
-		return cleanupOnErr(fmt.Errorf("resolve baseSHA %q: %w", baseSHA, err))
+		return cleanupOnErr(fmt.Errorf("verify worktree HEAD: %w", err))
+	}
+	if gotHead != resolvedBase {
+		return cleanupOnErr(fmt.Errorf("worktree HEAD %s does not match baseSHA %s", gotHead, resolvedBase))
 	}
 
-	if _, err := runGitChecked(targetRepo, "checkout", "--detach", resolvedBase); err != nil {
-		return cleanupOnErr(fmt.Errorf("checkout baseSHA %q: %w", resolvedBase, err))
-	}
-
-	if _, err := runGitChecked(targetRepo, "remote", "remove", "origin"); err != nil {
-		return cleanupOnErr(fmt.Errorf("remove origin remote: %w", err))
-	}
-
-	remotes, err := runGitChecked(targetRepo, "remote", "-v")
+	gitDir, err := runGitChecked(targetRepo, "rev-parse", "--git-dir")
 	if err != nil {
-		return cleanupOnErr(fmt.Errorf("verify remotes removed: %w", err))
+		return cleanupOnErr(fmt.Errorf("verify worktree git-dir: %w", err))
 	}
-	if remotes != "" {
-		return cleanupOnErr(fmt.Errorf("isolated repo still has remotes: %q", remotes))
+	commonDir, err := runGitChecked(targetRepo, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return cleanupOnErr(fmt.Errorf("verify worktree git-common-dir: %w", err))
 	}
-
-	if err := verifyObjectsIsolated(targetRepo); err != nil {
-		return cleanupOnErr(err)
+	if filepath.Clean(gitDir) == filepath.Clean(commonDir) {
+		return cleanupOnErr(fmt.Errorf("expected linked worktree at %q, got standalone git-dir %q", targetRepo, gitDir))
 	}
 
 	return nil
 }
 
-func verifyObjectsIsolated(repo string) error {
-	alternatesPath := filepath.Join(repo, ".git", "objects", "info", "alternates")
-	if _, err := os.Stat(alternatesPath); err == nil {
-		return fmt.Errorf("isolated repo must not have alternates file: %s", alternatesPath)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("check alternates file: %w", err)
-	}
-
-	objectsDir := filepath.Join(repo, ".git", "objects")
-	objectCount := 0
-	err := filepath.WalkDir(objectsDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		objectCount++
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return fmt.Errorf("cannot inspect hardlink count for %s", p)
-		}
-		if st.Nlink != 1 {
-			return fmt.Errorf("object file %s has hardlink count %d (want 1)", p, st.Nlink)
-		}
+// RemoveWorktree unregisters and deletes a linked worktree created by CreateWorktree.
+// If origRepo is missing or targetRepo is a legacy standalone clone, it falls back to removing
+// targetRepo and pruning stale worktree metadata so cleanup remains idempotent.
+func RemoveWorktree(origRepo, targetRepo string) error {
+	if strings.TrimSpace(targetRepo) == "" {
 		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("verify git objects isolation: %w", err)
 	}
-	if objectCount == 0 {
-		return fmt.Errorf("no git object files found under %s", objectsDir)
+	if strings.TrimSpace(origRepo) != "" {
+		if _, err := os.Stat(origRepo); err == nil {
+			if _, err := runGitChecked(origRepo, "worktree", "remove", "--force", targetRepo); err == nil {
+				return nil
+			}
+			rmErr := os.RemoveAll(targetRepo)
+			_, _, _ = runGit(origRepo, "worktree", "prune")
+			return rmErr
+		}
 	}
-	return nil
+	return os.RemoveAll(targetRepo)
 }
 
 // CreateCheckpointCommit stages all working tree changes in repo and, if there are staged changes,
@@ -626,14 +604,18 @@ func VerifyPatch(repo, baseSHA, checkpointSHA, patchPath, taskDir string) (verif
 	}
 
 	verifyDir := filepath.Join(taskDir, "verify-tmp")
-	if err := os.RemoveAll(verifyDir); err != nil {
-		return false, "", fmt.Errorf("clean stale verify-tmp: %w", err)
+	if _, err := os.Lstat(verifyDir); err == nil {
+		if err := RemoveWorktree(repo, verifyDir); err != nil {
+			return false, "", fmt.Errorf("clean stale verify-tmp: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, "", fmt.Errorf("stat verify-tmp: %w", err)
 	}
 	defer func() {
-		_ = os.RemoveAll(verifyDir)
+		_ = RemoveWorktree(repo, verifyDir)
 	}()
 
-	if err := CloneIsolatedRepo(repo, resolvedBase, verifyDir); err != nil {
+	if err := CreateWorktree(repo, resolvedBase, verifyDir); err != nil {
 		return false, "", fmt.Errorf("prepare verify-tmp: %w", err)
 	}
 

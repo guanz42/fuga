@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -123,60 +122,41 @@ func writeTestFile(t *testing.T, p, content string, mode os.FileMode) {
 	}
 }
 
-func TestCloneIsolatedRepoAndOrigUntouched(t *testing.T) {
+func TestCreateAndRemoveWorktreeAndOrigUntouched(t *testing.T) {
 	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
+	// Install rejecting hooks in origRepo/.git/hooks/ to confirm Fuga's internal gitops
+	// commands (CreateWorktree / CreateCheckpointCommit) are not disrupted by shared repo hooks.
+	writeTestFile(t, filepath.Join(origRepo, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho blocked post-checkout >&2\nexit 1\n", 0o755)
+	writeTestFile(t, filepath.Join(origRepo, ".git", "hooks", "commit-msg"), "#!/bin/sh\necho blocked commit-msg >&2\nexit 1\n", 0o755)
 	before := snapshotRepo(t, origRepo)
 
-	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
-	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
-		t.Fatalf("CloneIsolatedRepo failed: %v", err)
+	targetRepo := filepath.Join(t.TempDir(), "task-worktree")
+	if err := CreateWorktree(origRepo, baseSHA, targetRepo); err != nil {
+		t.Fatalf("CreateWorktree failed: %v", err)
 	}
 
-	// Verify HEAD matches baseSHA.
+	// Verify HEAD matches baseSHA and targetRepo is a linked worktree (detached HEAD).
 	gotHead, err := RevParse(targetRepo, "HEAD")
 	if err != nil {
 		t.Fatalf("RevParse HEAD: %v", err)
 	}
 	if gotHead != baseSHA {
-		t.Errorf("cloned HEAD = %s, want %s", gotHead, baseSHA)
+		t.Errorf("worktree HEAD = %s, want %s", gotHead, baseSHA)
 	}
-
-	// Verify remotes are completely empty.
-	remotes, err := runGitChecked(targetRepo, "remote", "-v")
+	gitDir, err := runGitChecked(targetRepo, "rev-parse", "--git-dir")
 	if err != nil {
-		t.Fatalf("git remote -v: %v", err)
+		t.Fatalf("rev-parse --git-dir: %v", err)
 	}
-	if remotes != "" {
-		t.Errorf("expected empty remotes, got %q", remotes)
-	}
-
-	// Double-check every object file has Nlink == 1.
-	objectsDir := filepath.Join(targetRepo, ".git", "objects")
-	checked := 0
-	err = filepath.WalkDir(objectsDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return err
-		}
-		checked++
-		st := info.Sys().(*syscall.Stat_t)
-		if st.Nlink != 1 {
-			t.Errorf("object %s has Nlink=%d, want 1", p, st.Nlink)
-		}
-		return nil
-	})
+	commonDir, err := runGitChecked(targetRepo, "rev-parse", "--git-common-dir")
 	if err != nil {
-		t.Fatalf("walk objects: %v", err)
+		t.Fatalf("rev-parse --git-common-dir: %v", err)
 	}
-	if checked == 0 {
-		t.Fatalf("expected > 0 object files verified")
+	if filepath.Clean(gitDir) == filepath.Clean(commonDir) {
+		t.Errorf("expected linked worktree git-dir != common-dir, both=%q", gitDir)
 	}
 
-	// Mutate isolated repo and make a checkpoint commit; origRepo must remain completely untouched.
+	// Mutate worktree and make a checkpoint commit; origRepo working tree, HEAD, and index remain untouched.
 	writeTestFile(t, filepath.Join(targetRepo, "src", "app.go"), "package src\n\nfunc Answer() int { return 42 }\n", 0o644)
 	cpSHA, cpTree, err := CreateCheckpointCommit(targetRepo, 1)
 	if err != nil {
@@ -197,15 +177,50 @@ func TestCloneIsolatedRepoAndOrigUntouched(t *testing.T) {
 
 	after := snapshotRepo(t, origRepo)
 	assertSnapshotEqual(t, before, after)
+
+	// Removing the worktree must delete the directory and unregister it from origRepo.
+	if err := RemoveWorktree(origRepo, targetRepo); err != nil {
+		t.Fatalf("RemoveWorktree: %v", err)
+	}
+	if _, err := os.Stat(targetRepo); !os.IsNotExist(err) {
+		t.Errorf("expected worktree directory %s to be removed", targetRepo)
+	}
+	wtList, err := runGitChecked(origRepo, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatalf("git worktree list: %v", err)
+	}
+	if strings.Contains(wtList, filepath.Base(targetRepo)) {
+		t.Errorf("expected worktree to be unregistered, got:\n%s", wtList)
+	}
+
+	// Calling RemoveWorktree again (or when origRepo is gone) is idempotent,
+	// and also cleans up legacy standalone clone directories cleanly.
+	if err := RemoveWorktree(origRepo, targetRepo); err != nil {
+		t.Errorf("idempotent RemoveWorktree failed: %v", err)
+	}
+	if err := RemoveWorktree(filepath.Join(t.TempDir(), "missing-orig"), targetRepo); err != nil {
+		t.Errorf("RemoveWorktree with missing origRepo failed: %v", err)
+	}
+	legacyClone := filepath.Join(t.TempDir(), "legacy-clone")
+	if _, err := runGitChecked("", "clone", "--local", "--no-hardlinks", origRepo, legacyClone); err != nil {
+		t.Fatalf("create legacy clone: %v", err)
+	}
+	if err := RemoveWorktree(origRepo, legacyClone); err != nil {
+		t.Errorf("RemoveWorktree on legacy standalone clone failed: %v", err)
+	}
+	if _, err := os.Stat(legacyClone); !os.IsNotExist(err) {
+		t.Errorf("expected legacy clone %s to be removed", legacyClone)
+	}
 }
 
 func TestCheckWorkspaceConsistencyAndRestore(t *testing.T) {
 	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
-	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
-		t.Fatalf("CloneIsolatedRepo: %v", err)
+	if err := CreateWorktree(origRepo, baseSHA, targetRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
 	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, targetRepo) })
 
 	writeTestFile(t, filepath.Join(targetRepo, "src", "app.go"), "package src\n\nfunc Answer() int { return 42 }\n", 0o644)
 	cpSHA, _, err := CreateCheckpointCommit(targetRepo, 1)
@@ -306,9 +321,10 @@ func TestExportAndVerifyPatchFullLifecycle(t *testing.T) {
 
 	taskDir := t.TempDir()
 	targetRepo := filepath.Join(taskDir, "repo")
-	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
-		t.Fatalf("CloneIsolatedRepo: %v", err)
+	if err := CreateWorktree(origRepo, baseSHA, targetRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
 	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, targetRepo) })
 
 	// 1. Modify existing file.
 	writeTestFile(t, filepath.Join(targetRepo, "src", "app.go"), "package src\n\nfunc Answer() int { return 42 }\n", 0o644)
@@ -351,9 +367,14 @@ func TestExportAndVerifyPatchFullLifecycle(t *testing.T) {
 		t.Errorf("patchPath = %q, want %q", patchPath, filepath.Join(taskDir, "candidate.patch"))
 	}
 
-	// Verify verify-tmp/ was cleaned up.
+	// Verify verify-tmp/ directory and worktree registration were both cleaned up.
 	if _, err := os.Stat(filepath.Join(taskDir, "verify-tmp")); !os.IsNotExist(err) {
 		t.Errorf("expected verify-tmp/ to be cleaned up")
+	}
+	if wtList, err := runGitChecked(origRepo, "worktree", "list", "--porcelain"); err != nil {
+		t.Fatalf("git worktree list after ExportAndVerifyPatch: %v", err)
+	} else if strings.Contains(wtList, "verify-tmp") {
+		t.Errorf("expected verify-tmp worktree to be unregistered, got:\n%s", wtList)
 	}
 
 	// Double-check candidate.patch contains binary patch and mode change markers.
@@ -400,6 +421,11 @@ func TestExportAndVerifyPatchFullLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(taskDir, "verify-tmp")); !os.IsNotExist(err) {
 		t.Errorf("expected verify-tmp/ to be cleaned up after failed verification")
 	}
+	if wtList, err := runGitChecked(origRepo, "worktree", "list", "--porcelain"); err != nil {
+		t.Fatalf("git worktree list after failed VerifyPatch: %v", err)
+	} else if strings.Contains(wtList, "verify-tmp") {
+		t.Errorf("expected verify-tmp worktree to be unregistered after failure, got:\n%s", wtList)
+	}
 
 	// 7. Empty patch against changed checkpoint must also be rejected!
 	emptyPatch := filepath.Join(taskDir, "empty.patch")
@@ -432,9 +458,10 @@ func TestCheckWorkspaceConsistencyModeOnlyWithCoreFileModeFalse(t *testing.T) {
 	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
-	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
-		t.Fatalf("CloneIsolatedRepo: %v", err)
+	if err := CreateWorktree(origRepo, baseSHA, targetRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
 	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, targetRepo) })
 
 	// Explicitly disable core.fileMode in the repo config (reproducing global/local core.fileMode=false).
 	if _, err := runGitChecked(targetRepo, "config", "core.fileMode", "false"); err != nil {
@@ -475,9 +502,10 @@ func TestExportAndVerifyPatchPreservesWhitespaceUnderApplyWhitespaceFix(t *testi
 	origRepo, baseSHA := initSampleRepo(t)
 	taskDir := t.TempDir()
 	targetRepo := filepath.Join(taskDir, "repo")
-	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
-		t.Fatalf("CloneIsolatedRepo: %v", err)
+	if err := CreateWorktree(origRepo, baseSHA, targetRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
 	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, targetRepo) })
 
 	// Simulate user's global ~/.gitconfig having apply.whitespace = fix.
 	globalGitConfig := filepath.Join(t.TempDir(), "gitconfig")
@@ -510,9 +538,10 @@ func TestRestoreCheckpointCleanFailsOnLeftoverNestedGitRepo(t *testing.T) {
 	t.Parallel()
 	origRepo, baseSHA := initSampleRepo(t)
 	targetRepo := filepath.Join(t.TempDir(), "isolated-repo")
-	if err := CloneIsolatedRepo(origRepo, baseSHA, targetRepo); err != nil {
-		t.Fatalf("CloneIsolatedRepo: %v", err)
+	if err := CreateWorktree(origRepo, baseSHA, targetRepo); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
 	}
+	t.Cleanup(func() { _ = RemoveWorktree(origRepo, targetRepo) })
 
 	// Create an untracked nested git repository inside targetRepo, which `git clean -fd` leaves behind.
 	nestedRepo := filepath.Join(targetRepo, "nested-subrepo")
