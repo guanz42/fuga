@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // setupSafeEnv creates an isolated sandbox directory outside $TMPDIR so default ~/.fuga/runs is valid.
@@ -734,5 +735,36 @@ func TestSwitchingReviewCLIClearsDefaultClaudeDisallowedTools(t *testing.T) {
 	}
 	if cfg.ReviewProvider.DisallowedTools != "" {
 		t.Fatalf("ReviewProvider.DisallowedTools = %q, want empty so pi adapter applies its own read-only defaults", cfg.ReviewProvider.DisallowedTools)
+	}
+}
+
+func TestStageIdleTimeoutConfigMergeAndValidation(t *testing.T) {
+	if got := Default().StageIdleTimeout(); got != 300*time.Second {
+		t.Fatalf("Default().StageIdleTimeout() = %v, want 300s", got)
+	}
+
+	homeDir, repoDir, _ := setupSafeEnv(t)
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(`{"stage_idle_timeout_sec": 240}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(`{"stage_idle_timeout_sec": 0}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(repoDir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.StageIdleTimeout() != 0 {
+		t.Fatalf("project override stage_idle_timeout_sec=0 should disable idle timeout, got %v", cfg.StageIdleTimeout())
+	}
+
+	bad := Default()
+	bad.StageIdleTimeoutSec = -1
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "stage_idle_timeout_sec") {
+		t.Fatalf("expected error for negative stage_idle_timeout_sec, got: %v", err)
 	}
 }

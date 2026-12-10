@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fuga/internal/config"
 )
@@ -71,6 +72,7 @@ type RunRequest struct {
 	Prompt         string
 	RequestedModel string
 	Budget         AttemptBudget
+	IdleTimeout    time.Duration
 	OnStart        func(pid, pgid int) error
 	OnEvent        func(ev StreamEvent)
 }

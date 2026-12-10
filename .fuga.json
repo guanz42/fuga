@@ -1,21 +1,7 @@
 {
   "default_test_cmd": "go test -race -v ./...",
-  "max_task_cost_usd": 8.0,
-  "stage_timeout_sec": 600,
-  "stage_timeouts": {
-    "design": 300,
-    "design-review": 300,
-    "dev": 900,
-    "review": 420,
-    "test": 600
-  },
-  "stage_efforts": {
-    "design-review": "medium",
-    "review": "medium"
-  },
-  "review_provider": {
-    "max_budget_usd": 2.0
-  },
+  "stage_timeout_sec": 1800,
+  "stage_idle_timeout_sec": 300,
   "hooks": {
     "pre_context": [
       {

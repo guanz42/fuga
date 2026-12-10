@@ -199,6 +199,7 @@ func (c *CodexAdapter) Run(ctx context.Context, req RunRequest) (RunResult, erro
 		StdoutPath:   stdoutPath,
 		StderrPath:   stderrPath,
 		OnStderrLine: onStderrLine,
+		IdleTimeout:  req.IdleTimeout,
 	}, req.OnStart)
 
 	rawLogPath := filepath.Join(req.AttemptDir, "raw.log")

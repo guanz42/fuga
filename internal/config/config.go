@@ -99,8 +99,9 @@ type Config struct {
 	MaxAgentCalls     int               `json:"max_agent_calls"`
 	MaxTaskTokens     int64             `json:"max_task_tokens,omitempty"`
 	MaxTaskCostUSD    float64           `json:"max_task_cost_usd,omitempty"`
-	StageTimeoutSec   int               `json:"stage_timeout_sec"`
-	StageTimeouts     map[string]int    `json:"stage_timeouts,omitempty"`
+	StageTimeoutSec     int               `json:"stage_timeout_sec"`
+	StageIdleTimeoutSec int               `json:"stage_idle_timeout_sec,omitempty"`
+	StageTimeouts       map[string]int    `json:"stage_timeouts,omitempty"`
 	StageEfforts      map[string]string `json:"stage_efforts,omitempty"`
 	IgnoreBuildGlobs  []string          `json:"ignore_build_globs"`
 	DefaultTestCmd    string            `json:"default_test_cmd"`
@@ -117,6 +118,14 @@ func (c Config) StageTimeout(stage string) time.Duration {
 		return time.Duration(sec) * time.Second
 	}
 	return time.Duration(c.StageTimeoutSec) * time.Second
+}
+
+// StageIdleTimeout returns the configured zero-output idle timeout for agent stages (0 disables it).
+func (c Config) StageIdleTimeout() time.Duration {
+	if c.StageIdleTimeoutSec <= 0 {
+		return 0
+	}
+	return time.Duration(c.StageIdleTimeoutSec) * time.Second
 }
 
 // StageEffort returns the effective normalized reasoning effort for stage,
@@ -137,8 +146,9 @@ func Default() Config {
 	return Config{
 		RunsRoot:        "~/.fuga/runs",
 		MaxRevisions:    2,
-		MaxAgentCalls:   16,
-		StageTimeoutSec: 600,
+		MaxAgentCalls:       16,
+		StageTimeoutSec:     600,
+		StageIdleTimeoutSec: 300,
 		IgnoreBuildGlobs: []string{
 			"*.pyc",
 			"__pycache__/*",
@@ -254,8 +264,9 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 			MaxAgentCalls     *int                 `json:"max_agent_calls"`
 			MaxTaskTokens     *int64               `json:"max_task_tokens"`
 			MaxTaskCostUSD    *float64             `json:"max_task_cost_usd"`
-			StageTimeoutSec   *int                 `json:"stage_timeout_sec"`
-			StageTimeouts     map[string]int       `json:"stage_timeouts"`
+			StageTimeoutSec     *int                 `json:"stage_timeout_sec"`
+			StageIdleTimeoutSec *int                 `json:"stage_idle_timeout_sec"`
+			StageTimeouts       map[string]int       `json:"stage_timeouts"`
 			StageEfforts      map[string]string    `json:"stage_efforts"`
 			IgnoreBuildGlobs  []string             `json:"ignore_build_globs"`
 			DefaultTestCmd    *string              `json:"default_test_cmd"`
@@ -290,6 +301,9 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		}
 		if projectView.StageTimeoutSec != nil {
 			cfg.StageTimeoutSec = *projectView.StageTimeoutSec
+		}
+		if projectView.StageIdleTimeoutSec != nil {
+			cfg.StageIdleTimeoutSec = *projectView.StageIdleTimeoutSec
 		}
 		if len(projectView.StageTimeouts) > 0 {
 			if cfg.StageTimeouts == nil {
@@ -470,6 +484,9 @@ func (c Config) Validate() error {
 	}
 	if c.StageTimeoutSec <= 0 {
 		return fmt.Errorf("invalid stage_timeout_sec %d: must be a positive integer", c.StageTimeoutSec)
+	}
+	if c.StageIdleTimeoutSec < 0 {
+		return fmt.Errorf("invalid stage_idle_timeout_sec %d: must be >= 0", c.StageIdleTimeoutSec)
 	}
 	if err := validateStageTimeouts(c.StageTimeouts); err != nil {
 		return err

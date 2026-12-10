@@ -31,6 +31,9 @@ const (
 // could not be confirmed exited (remaining ALIVE or UNKNOWN).
 var ErrProcessGroupUnclear = errors.New("process group exit could not be confirmed")
 
+// ErrIdleTimeout indicates that a subprocess produced no stdout/stderr output for IdleTimeout.
+var ErrIdleTimeout = errors.New("subprocess idle timeout")
+
 // StartError wraps an os/exec Start failure occurring before any OS process group was created.
 type StartError struct {
 	Err error
@@ -72,6 +75,7 @@ type ProcessSpec struct {
 	StderrPath   string
 	OnStdoutLine func(line []byte)
 	OnStderrLine func(line []byte)
+	IdleTimeout  time.Duration
 	GracePeriod  time.Duration
 	VerifyWait   time.Duration
 }
@@ -83,6 +87,7 @@ type ProcessResult struct {
 	ExitCode     int
 	DurationMS   int64
 	TimedOut     bool
+	IdleTimedOut bool
 	Canceled     bool
 	GroupCleared bool
 	FinalState   GroupState
@@ -316,20 +321,62 @@ func RunProcessGroup(ctx context.Context, spec ProcessSpec, onStart func(pid, pg
 		}
 	}
 
-	var waitErr error
-	select {
-	case waitErr = <-waitCh:
-	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			res.TimedOut = true
-		} else {
-			res.Canceled = true
+	var idleTicker *time.Ticker
+	var idleCh <-chan time.Time
+	lastActivity := time.Now()
+	lastBytes := fileByteSize(stdoutFile) + fileByteSize(stderrFile)
+	if spec.IdleTimeout > 0 {
+		interval := spec.IdleTimeout / 4
+		if interval > 250*time.Millisecond {
+			interval = 250 * time.Millisecond
 		}
-		_, _ = TerminateProcessGroup(pgid, grace, verifyWait)
+		if interval < 20*time.Millisecond {
+			interval = 20 * time.Millisecond
+		}
+		idleTicker = time.NewTicker(interval)
+		defer idleTicker.Stop()
+		idleCh = idleTicker.C
+	}
+
+	var waitErr error
+	var idleErr error
+waitLoop:
+	for {
 		select {
 		case waitErr = <-waitCh:
-		case <-time.After(grace + verifyWait):
-			waitErr = ctx.Err()
+			break waitLoop
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				res.TimedOut = true
+			} else {
+				res.Canceled = true
+			}
+			_, _ = TerminateProcessGroup(pgid, grace, verifyWait)
+			select {
+			case waitErr = <-waitCh:
+			case <-time.After(grace + verifyWait):
+				waitErr = ctx.Err()
+			}
+			break waitLoop
+		case now := <-idleCh:
+			curBytes := fileByteSize(stdoutFile) + fileByteSize(stderrFile)
+			if curBytes != lastBytes {
+				lastBytes = curBytes
+				lastActivity = now
+				continue
+			}
+			if now.Sub(lastActivity) >= spec.IdleTimeout {
+				res.TimedOut = true
+				res.IdleTimedOut = true
+				idleErr = fmt.Errorf("%w: no output for %s", ErrIdleTimeout, spec.IdleTimeout)
+				_, _ = TerminateProcessGroup(pgid, grace, verifyWait)
+				select {
+				case waitErr = <-waitCh:
+				case <-time.After(grace + verifyWait):
+					waitErr = idleErr
+				}
+				break waitLoop
+			}
 		}
 	}
 
@@ -351,6 +398,9 @@ func RunProcessGroup(ctx context.Context, spec ProcessSpec, onStart func(pid, pg
 	if !res.GroupCleared {
 		return res, fmt.Errorf("%w (pgid=%d state=%s): %v", ErrProcessGroupUnclear, pgid, groupState, probeErr)
 	}
+	if idleErr != nil {
+		return res, idleErr
+	}
 	if res.TimedOut || res.Canceled {
 		return res, ctx.Err()
 	}
@@ -358,6 +408,17 @@ func RunProcessGroup(ctx context.Context, spec ProcessSpec, onStart func(pid, pg
 		return res, waitErr
 	}
 	return res, nil
+}
+
+func fileByteSize(f *os.File) int64 {
+	if f == nil {
+		return 0
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return 0
+	}
+	return info.Size()
 }
 
 func exitCodeFromErr(err error) int {

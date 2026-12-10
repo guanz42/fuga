@@ -144,3 +144,44 @@ func TestRunProcessGroupStartError(t *testing.T) {
 		t.Fatalf("expected *StartError, got %T: %v", err, err)
 	}
 }
+
+func TestRunProcessGroupIdleTimeoutAllowsActiveOutputAndKillsSilentHang(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Actively outputting process runs longer than IdleTimeout (total ~450ms > 250ms idle) and must succeed.
+	activeRes, err := RunProcessGroup(context.Background(), ProcessSpec{
+		Name:        "/bin/sh",
+		Args:        []string{"-c", "for i in 1 2 3 4 5; do echo tick-$i; sleep 0.08; done"},
+		StdoutPath:  filepath.Join(tmp, "active-stdout.log"),
+		StderrPath:  filepath.Join(tmp, "active-stderr.log"),
+		IdleTimeout: 250 * time.Millisecond,
+		GracePeriod: 150 * time.Millisecond,
+		VerifyWait:  1 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatalf("actively outputting process must not hit idle timeout: %v", err)
+	}
+	if activeRes.IdleTimedOut || activeRes.TimedOut || !activeRes.GroupCleared {
+		t.Fatalf("unexpected active result: %+v", activeRes)
+	}
+
+	// 2. Process prints once then goes silent must be terminated by ErrIdleTimeout with group cleared.
+	silentRes, err := RunProcessGroup(context.Background(), ProcessSpec{
+		Name:        "/bin/sh",
+		Args:        []string{"-c", "echo started; sleep 10"},
+		StdoutPath:  filepath.Join(tmp, "silent-stdout.log"),
+		StderrPath:  filepath.Join(tmp, "silent-stderr.log"),
+		IdleTimeout: 250 * time.Millisecond,
+		GracePeriod: 150 * time.Millisecond,
+		VerifyWait:  1 * time.Second,
+	}, nil)
+	if !errors.Is(err, ErrIdleTimeout) {
+		t.Fatalf("expected ErrIdleTimeout, got %v", err)
+	}
+	if !silentRes.IdleTimedOut || !silentRes.TimedOut || !silentRes.GroupCleared || silentRes.FinalState != GroupExited {
+		t.Fatalf("expected IdleTimedOut=true and GroupCleared=true, got %+v", silentRes)
+	}
+	if st, _ := ProbeProcessGroup(silentRes.PGID); st != GroupExited {
+		t.Fatalf("pgid %d still alive after idle timeout: %s", silentRes.PGID, st)
+	}
+}

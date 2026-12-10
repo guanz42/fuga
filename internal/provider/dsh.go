@@ -235,6 +235,7 @@ func (d *DshAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		StdoutPath:   stdoutPath,
 		StderrPath:   stderrPath,
 		OnStdoutLine: onStdoutLine,
+		IdleTimeout:  req.IdleTimeout,
 	}, req.OnStart)
 
 	rawLogPath := filepath.Join(req.AttemptDir, "raw.log")

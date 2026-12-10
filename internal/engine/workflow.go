@@ -179,6 +179,7 @@ func (e *Engine) runDesignStage(
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.DevProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageDesign, cfg.DevProvider),
+		IdleTimeout:    cfg.StageIdleTimeout(),
 		OnStart:        e.makeOnStart(taskDir, st),
 		OnEvent:        onEvent,
 	})
@@ -371,6 +372,7 @@ func (e *Engine) runDesignReviewStage(
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.ReviewProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageDesignReview, cfg.ReviewProvider),
+		IdleTimeout:    cfg.StageIdleTimeout(),
 		OnStart:        e.makeOnStart(taskDir, st),
 		OnEvent:        onEvent,
 	})
@@ -627,6 +629,7 @@ func (e *Engine) runDevOrFixStage(
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.DevProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageDev, cfg.DevProvider),
+		IdleTimeout:    cfg.StageIdleTimeout(),
 		OnStart:        e.makeOnStart(taskDir, st),
 		OnEvent:        onEvent,
 	})
@@ -814,6 +817,7 @@ func (e *Engine) runCodeReviewStage(
 		Prompt:         renderedPrompt,
 		RequestedModel: cfg.ReviewProvider.Model,
 		Budget:         stageAttemptBudget(cfg, state.StageReview, cfg.ReviewProvider),
+		IdleTimeout:    cfg.StageIdleTimeout(),
 		OnStart:        e.makeOnStart(taskDir, st),
 		OnEvent:        onEvent,
 	})
