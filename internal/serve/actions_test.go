@@ -434,3 +434,145 @@ func TestMapActionErrorTable(t *testing.T) {
 		})
 	}
 }
+
+func TestActionServiceCreateAndStart(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	sysTmp := filepath.Join(base, "systmp")
+	runsRoot := filepath.Join(base, "runs")
+	for _, d := range []string{homeDir, sysTmp, runsRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("TMPDIR", sysTmp)
+
+	origRepo, _ := initGitRepo(t, base)
+	// Repo-level .fuga.json declares custom default_test_cmd, pre_context hooks, and attempts to
+	// override runs_root (which CreateAndStart must override back to serve's runsRoot).
+	otherRuns := filepath.Join(base, "ignored-runs")
+	repoCfgJSON := `{
+  "runs_root": "` + filepath.ToSlash(otherRuns) + `",
+  "default_test_cmd": "go test ./internal/serve/...",
+  "hooks": {
+    "pre_context": [{"name": "ctx", "cmd": "echo repo-hook-ok"}]
+  },
+  "dev_provider": {"model": "repo-dev-m"}
+}`
+	if err := os.WriteFile(filepath.Join(origRepo, ".fuga.json"), []byte(repoCfgJSON), 0o644); err != nil {
+		t.Fatalf("write .fuga.json: %v", err)
+	}
+
+	startedCh := make(chan struct{}, 1)
+	exitedCh := make(chan struct{}, 1)
+	var seenCfg atomic.Value
+
+	baseCfg := config.Default()
+	baseCfg.RunsRoot = runsRoot
+	baseCfg.Remote.AllowedRepos = map[string]string{
+		"zeta": origRepo,
+		"fuga": origRepo,
+	}
+
+	factory := func(taskCfg config.Config) (*engine.Engine, error) {
+		seenCfg.Store(taskCfg)
+		dev := &blockingFakeProvider{name: "codex", role: provider.RoleDev, model: "dev-m", startedCh: startedCh, exitedCh: exitedCh}
+		rev := &blockingFakeProvider{name: "claude", role: provider.RoleReview, model: "rev-m"}
+		return engine.New(taskCfg, dev, rev, func(opts *engine.Options) {
+			opts.SkipConfigReload = true
+		}), nil
+	}
+
+	actions := NewActionService(baseCfg, runsRoot, factory, nil)
+
+	// AllowedRepoAliases returns sorted aliases.
+	aliases := actions.AllowedRepoAliases()
+	if len(aliases) != 2 || aliases[0] != "fuga" || aliases[1] != "zeta" {
+		t.Fatalf("AllowedRepoAliases() = %v, want [fuga zeta]", aliases)
+	}
+
+	// Disallowed alias -> CodeInvalidInput.
+	if _, err := actions.CreateAndStart(CreateTaskRequest{RepoAlias: "unknown", Goal: "hi"}); err == nil {
+		t.Fatalf("expected error for unknown alias")
+	} else {
+		var ee *engine.EngineError
+		if !errors.As(err, &ee) || ee.Code != engine.CodeInvalidInput {
+			t.Errorf("unknown alias error = %v, want CodeInvalidInput", err)
+		}
+	}
+
+	// bug + enable_design -> CodeInvalidInput.
+	if _, err := actions.CreateAndStart(CreateTaskRequest{RepoAlias: "fuga", Template: "bug", EnableDesign: true, Goal: "hi"}); err == nil {
+		t.Fatalf("expected error for bug + enable_design")
+	} else {
+		var ee *engine.EngineError
+		if !errors.As(err, &ee) || ee.Code != engine.CodeInvalidInput {
+			t.Errorf("bug+design error = %v, want CodeInvalidInput", err)
+		}
+	}
+
+	// Valid CreateAndStart initializes under runsRoot, inherits repo .fuga.json, and launches Run async.
+	st, err := actions.CreateAndStart(CreateTaskRequest{
+		RepoAlias: "fuga",
+		Goal:      "implement mobile form",
+		HookEnv:   map[string]string{"FUGA_TARGET_FILES": "internal/serve/**"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAndStart: %v", err)
+	}
+	if !strings.HasPrefix(st.TaskID, "fuga-") {
+		t.Errorf("TaskID = %q, want prefix fuga-", st.TaskID)
+	}
+	if st.Template != "feature" {
+		t.Errorf("Template = %q, want default feature", st.Template)
+	}
+	if st.HookEnv["FUGA_TARGET_FILES"] != "internal/serve/**" {
+		t.Errorf("HookEnv = %+v", st.HookEnv)
+	}
+
+	// Verify task directory is inside serve's runsRoot (not repo's otherRuns) and task.md inherited default_test_cmd.
+	taskDir := filepath.Join(runsRoot, st.TaskID)
+	taskMD, err := os.ReadFile(filepath.Join(taskDir, "task.md"))
+	if err != nil {
+		t.Fatalf("read task.md in serve runsRoot: %v", err)
+	}
+	if !strings.Contains(string(taskMD), "go test ./internal/serve/...") {
+		t.Errorf("task.md did not inherit repo default_test_cmd: %s", string(taskMD))
+	}
+
+	select {
+	case <-startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("CreateAndStart did not invoke provider.Run asynchronously")
+	}
+
+	gotCfg, ok := seenCfg.Load().(config.Config)
+	if !ok {
+		t.Fatalf("engineFactory was not called")
+	}
+	if gotCfg.RunsRoot != runsRoot {
+		t.Errorf("taskCfg.RunsRoot = %q, want locked %q", gotCfg.RunsRoot, runsRoot)
+	}
+	if len(gotCfg.Hooks.PreContext) != 1 || gotCfg.Hooks.PreContext[0].Name != "ctx" {
+		t.Errorf("repo hooks not inherited: %+v", gotCfg.Hooks)
+	}
+	if gotCfg.DevProvider.Model != "repo-dev-m" {
+		t.Errorf("repo dev_provider.model not inherited: %q", gotCfg.DevProvider.Model)
+	}
+
+	// Graceful shutdown cancels async Run and waits cleanly.
+	if err := actions.Jobs().CancelAllAndWait(5 * time.Second); err != nil {
+		t.Fatalf("CancelAllAndWait: %v", err)
+	}
+	select {
+	case <-exitedCh:
+	default:
+		t.Fatalf("CancelAllAndWait returned before provider exited")
+	}
+
+	// Subsequent CreateAndStart while shutting down -> ErrShuttingDown.
+	if _, err := actions.CreateAndStart(CreateTaskRequest{RepoAlias: "fuga", Goal: "late"}); !errors.Is(err, ErrShuttingDown) {
+		t.Errorf("CreateAndStart after shutdown = %v, want ErrShuttingDown", err)
+	}
+}

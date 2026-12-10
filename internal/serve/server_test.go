@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"fuga/internal/config"
+	"fuga/internal/engine"
+	"fuga/internal/provider"
 	"fuga/internal/state"
 )
 
@@ -192,4 +196,124 @@ func (r *syncRecorder) body() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.buf.String()
+}
+
+func TestAPICreateTaskAuthCSRFAndResponse(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	sysTmp := filepath.Join(base, "systmp")
+	runsRoot := filepath.Join(base, "runs")
+	for _, d := range []string{homeDir, sysTmp, runsRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("TMPDIR", sysTmp)
+	origRepo, _ := initGitRepo(t, base)
+
+	cfg := config.Default()
+	cfg.RunsRoot = runsRoot
+	cfg.Remote.AllowedRepos = map[string]string{"fuga": origRepo}
+
+	factory := func(taskCfg config.Config) (*engine.Engine, error) {
+		dev := &blockingFakeProvider{name: "codex", role: provider.RoleDev, model: "dev-m"}
+		rev := &blockingFakeProvider{name: "claude", role: provider.RoleReview, model: "rev-m"}
+		return engine.New(taskCfg, dev, rev, func(opts *engine.Options) {
+			opts.SkipConfigReload = true
+		}), nil
+	}
+
+	actions := NewActionService(cfg, runsRoot, factory, nil)
+	defer func() { _ = actions.Jobs().CancelAllAndWait(3 * time.Second) }()
+
+	// 1. Non-loopback token auth enforcement + 202 Accepted on valid request + 400 on bad alias.
+	token := "super-secret-serve-token-1234"
+	authPolicy, err := NewAuthPolicy(false, token)
+	if err != nil {
+		t.Fatalf("NewAuthPolicy: %v", err)
+	}
+	srv, err := New(Options{
+		RunsRoot:       runsRoot,
+		ServeStatePath: filepath.Join(base, "serve-state.json"),
+		PollInterval:   time.Hour,
+		Auth:           authPolicy,
+		Actions:        actions,
+	})
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	h := srv.Handler()
+
+	// Unauthenticated POST /api/tasks -> 401.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"repo_alias":"fuga","goal":"test"}`))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /api/tasks = %d, want 401", rec.Code)
+	}
+
+	// Cookie auth without CSRF header -> 403.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"repo_alias":"fuga","goal":"test"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cookie auth missing CSRF POST /api/tasks = %d, want 403", rec.Code)
+	}
+
+	// Unknown repo_alias with Bearer auth -> 400 INVALID_INPUT.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"repo_alias":"nope","goal":"test"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown repo_alias status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Valid POST /api/tasks with Bearer auth -> 202 Accepted + task_id & state.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"repo_alias":"fuga","goal":"ship forms","template":"feature"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid POST /api/tasks status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		TaskID string          `json:"task_id"`
+		State  state.TaskState `json:"state"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode 202 response: %v", err)
+	}
+	if !strings.HasPrefix(resp.TaskID, "fuga-") || resp.State.TaskID != resp.TaskID {
+		t.Errorf("unexpected 202 payload: %+v", resp)
+	}
+
+	// 2. Loopback Host/Origin CSRF defense on POST /api/tasks.
+	loopAuth, err := NewAuthPolicy(true, "")
+	if err != nil {
+		t.Fatalf("NewAuthPolicy loopback: %v", err)
+	}
+	srvLoop, err := New(Options{
+		RunsRoot:       runsRoot,
+		ServeStatePath: filepath.Join(base, "serve-state-loop.json"),
+		PollInterval:   time.Hour,
+		Auth:           loopAuth,
+		Actions:        actions,
+	})
+	if err != nil {
+		t.Fatalf("New loopback server: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/tasks", strings.NewReader(`{"repo_alias":"fuga","goal":"x"}`))
+	req.Host = "evil.example.com"
+	srvLoop.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback Host on loopback POST /api/tasks = %d, want 403", rec.Code)
+	}
 }

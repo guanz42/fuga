@@ -223,17 +223,52 @@ func (s *Server) pageAuthView() (csrf string, showLogout bool) {
 }
 
 func (s *Server) handleAPITasks(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	switch r.Method {
+	case http.MethodGet:
+		tasks, err := ListTasks(s.RunsRoot)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, tasks)
+	case http.MethodPost:
+		s.handleCreateTask(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	if s.actions == nil {
+		writeJSONErrorCode(w, http.StatusNotImplemented, "ACTIONS_DISABLED", "write actions are not enabled")
 		return
 	}
-	tasks, err := ListTasks(s.RunsRoot)
+	var req CreateTaskRequest
+	if err := decodeActionPayload(r, &req, func(r *http.Request) {
+		req.RepoAlias = r.PostFormValue("repo_alias")
+		req.BaseRef = r.PostFormValue("base_ref")
+		req.Template = r.PostFormValue("template")
+		req.Goal = r.PostFormValue("goal")
+		req.TestCmd = r.PostFormValue("test_cmd")
+		ed := strings.ToLower(strings.TrimSpace(r.PostFormValue("enable_design")))
+		req.EnableDesign = ed == "true" || ed == "1" || ed == "on" || ed == "yes"
+		pd := strings.ToLower(strings.TrimSpace(r.PostFormValue("pause_after_design")))
+		req.PauseAfterDesign = pd == "true" || pd == "1" || pd == "on" || pd == "yes"
+	}); err != nil {
+		writeJSONErrorCode(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	st, err := s.actions.CreateAndStart(req)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		status, code, msg := mapActionError(err)
+		writeJSONErrorCode(w, status, code, msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, tasks)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"task_id": st.TaskID,
+		"state":   st,
+	})
 }
 
 // handleAPITaskSubtree routes /api/tasks/{id}, /api/tasks/{id}/events, and (in M-C)

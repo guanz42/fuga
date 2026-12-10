@@ -30,6 +30,9 @@ type InboundMessage struct {
 // ReplyFunc delivers a text reply back to the originating Feishu message/chat.
 type ReplyFunc func(ctx context.Context, messageID, chatID, text string) error
 
+// ReplyCardFunc delivers an interactive card JSON reply back to the originating Feishu message/chat.
+type ReplyCardFunc func(ctx context.Context, messageID, chatID, cardJSON string) error
+
 // CommandConfig controls whitelist authorization for inbound Feishu remote commands (Q-008).
 type CommandConfig struct {
 	AllowedOpenIDs []string
@@ -44,6 +47,14 @@ type CommandHandler struct {
 	deduper        serve.EventDeduper
 	svc            serve.CommandService
 	reply          ReplyFunc
+	replyCard      ReplyCardFunc
+}
+
+// SetCardReply configures the interactive card reply callback used by commands such as `new`.
+func (h *CommandHandler) SetCardReply(fn ReplyCardFunc) {
+	if h != nil {
+		h.replyCard = fn
+	}
 }
 
 // NewCommandHandler constructs a CommandHandler with Fail-Closed whitelists.
@@ -119,8 +130,7 @@ func (h *CommandHandler) HandleMessage(ctx context.Context, msg InboundMessage) 
 		}
 	}
 
-	replyText := h.executeText(msg.Text)
-	return h.sendReply(ctx, msg, replyText)
+	return h.dispatchCommand(ctx, msg)
 }
 
 func (h *CommandHandler) sendReply(ctx context.Context, msg InboundMessage, text string) error {
@@ -130,18 +140,47 @@ func (h *CommandHandler) sendReply(ctx context.Context, msg InboundMessage, text
 	return h.reply(ctx, msg.MessageID, msg.ChatID, text)
 }
 
-func (h *CommandHandler) executeText(rawText string) string {
-	cmd, err := ParseCommand(rawText)
+func (h *CommandHandler) dispatchCommand(ctx context.Context, msg InboundMessage) error {
+	cmd, err := ParseCommand(msg.Text)
 	if err != nil {
-		return fmt.Sprintf("指令格式错误：%v\n\n%s", err, commandHelp())
+		return h.sendReply(ctx, msg, fmt.Sprintf("指令格式错误：%v\n\n%s", err, commandHelp()))
 	}
 	if h.svc == nil {
-		return "服务尚未就绪"
+		return h.sendReply(ctx, msg, "服务尚未就绪")
 	}
+	if cmd.Name == "new" {
+		aliases := h.svc.AllowedRepoAliases()
+		if len(aliases) == 0 {
+			return h.sendReply(ctx, msg, "远程建单未启用：请在全局 ~/.fuga/config.json 配置 remote.allowed_repos")
+		}
+		if h.replyCard != nil {
+			cardJSON, cerr := BuildCreateTaskCard(aliases)
+			if cerr != nil {
+				return h.sendReply(ctx, msg, fmt.Sprintf("生成新建任务表单卡片失败：%v", cerr))
+			}
+			return h.replyCard(ctx, msg.MessageID, msg.ChatID, cardJSON)
+		}
+		return h.sendReply(ctx, msg, "当前可用仓库别名："+strings.Join(aliases, ", "))
+	}
+	return h.sendReply(ctx, msg, h.executeCommand(cmd))
+}
 
+func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 	switch cmd.Name {
 	case "help":
 		return commandHelp()
+
+	case "repos":
+		aliases := h.svc.AllowedRepoAliases()
+		if len(aliases) == 0 {
+			return "当前未配置 remote.allowed_repos，请在全局 ~/.fuga/config.json 中配置后再远程建单。"
+		}
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("已注册仓库别名（共 %d 个）：\n", len(aliases)))
+		for _, alias := range aliases {
+			b.WriteString("- " + alias + "\n")
+		}
+		return strings.TrimRight(b.String(), "\n")
 
 	case "list":
 		tasks, err := h.svc.ListTasks()
@@ -224,6 +263,8 @@ func (h *CommandHandler) executeText(rawText string) string {
 
 func commandHelp() string {
 	return strings.TrimSpace(`可用指令：
+- new / 新建（弹出新建任务表单卡片）
+- repos（查看已注册仓库别名）
 - list
 - status <task-id>
 - resume <task-id> [--from <stage>]
@@ -266,6 +307,18 @@ func ParseCommand(raw string) (ParsedCommand, error) {
 	switch verb {
 	case "help", "-h", "--help":
 		return ParsedCommand{Name: "help"}, nil
+
+	case "new", "新建":
+		if len(args) != 0 {
+			return ParsedCommand{}, fmt.Errorf("new 不接受额外参数")
+		}
+		return ParsedCommand{Name: "new"}, nil
+
+	case "repos":
+		if len(args) != 0 {
+			return ParsedCommand{}, fmt.Errorf("repos 不接受额外参数")
+		}
+		return ParsedCommand{Name: "repos"}, nil
 
 	case "list":
 		if len(args) != 0 {
@@ -459,7 +512,10 @@ func BuildEventDispatcher(h *CommandHandler, cardHandlers ...*CardActionHandler)
 }
 
 func handleSDKCardAction(ctx context.Context, ch *CardActionHandler, ev *callback.CardActionTriggerEvent) *callback.CardActionTriggerResponse {
-	in := InboundCardAction{Value: map[string]string{}}
+	in := InboundCardAction{
+		Value:     map[string]string{},
+		FormValue: map[string]string{},
+	}
 	if ev != nil {
 		if ev.EventV2Base != nil && ev.EventV2Base.Header != nil {
 			in.EventID = ev.EventV2Base.Header.EventID
@@ -474,7 +530,18 @@ func handleSDKCardAction(ctx context.Context, ch *CardActionHandler, ev *callbac
 			}
 			if ev.Event.Action != nil {
 				for k, v := range ev.Event.Action.Value {
-					in.Value[k] = fmt.Sprint(v)
+					if v == nil {
+						in.Value[k] = ""
+					} else {
+						in.Value[k] = fmt.Sprint(v)
+					}
+				}
+				for k, v := range ev.Event.Action.FormValue {
+					if v == nil {
+						in.FormValue[k] = ""
+					} else {
+						in.FormValue[k] = fmt.Sprint(v)
+					}
 				}
 			}
 		}
@@ -519,6 +586,31 @@ func NewSDKReplyFunc(client *lark.Client) ReplyFunc {
 		}
 		if !resp.Success() {
 			return fmt.Errorf("feishu: reply message failed: code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		return nil
+	}
+}
+
+// NewSDKReplyCardFunc returns a ReplyCardFunc that replies with an interactive card JSON message
+// using the Feishu IM Reply API.
+func NewSDKReplyCardFunc(client *lark.Client) ReplyCardFunc {
+	return func(ctx context.Context, messageID, _ string, cardJSON string) error {
+		if client == nil || strings.TrimSpace(messageID) == "" {
+			return nil
+		}
+		req := larkim.NewReplyMessageReqBuilder().
+			MessageId(messageID).
+			Body(larkim.NewReplyMessageReqBodyBuilder().
+				MsgType(larkim.MsgTypeInteractive).
+				Content(cardJSON).
+				Build()).
+			Build()
+		resp, err := client.Im.Message.Reply(ctx, req)
+		if err != nil {
+			return fmt.Errorf("feishu: reply card: %w", err)
+		}
+		if !resp.Success() {
+			return fmt.Errorf("feishu: reply card failed: code=%d msg=%s", resp.Code, resp.Msg)
 		}
 		return nil
 	}

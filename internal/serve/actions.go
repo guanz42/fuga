@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -153,11 +155,27 @@ func (jm *JobManager) CancelAllAndWait(timeout time.Duration) error {
 	}
 }
 
+// CreateTaskRequest carries parameters for creating and immediately starting a task via the
+// remote control plane. Only repository aliases registered in global remote.allowed_repos are
+// accepted; arbitrary host paths are rejected (Fail-Closed).
+type CreateTaskRequest struct {
+	RepoAlias        string            `json:"repo_alias"`
+	BaseRef          string            `json:"base_ref,omitempty"`
+	Template         string            `json:"template,omitempty"`
+	EnableDesign     bool              `json:"enable_design,omitempty"`
+	PauseAfterDesign bool              `json:"pause_after_design,omitempty"`
+	Goal             string            `json:"goal"`
+	TestCmd          string            `json:"test_cmd,omitempty"`
+	HookEnv          map[string]string `json:"hook_env,omitempty"`
+}
+
 // CommandService exposes the controlled remote read/write operations shared by the HTTP write
 // endpoints and the Feishu long-connection command dispatcher.
 type CommandService interface {
 	ListTasks() ([]TaskSummary, error)
 	TaskDetail(taskID string) (TaskDetail, error)
+	AllowedRepoAliases() []string
+	CreateAndStart(req CreateTaskRequest) (state.TaskState, error)
 	Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error)
 	Export(taskID string, force bool) (engine.ExportResult, error)
 	StartResume(taskID, fromStage string) error
@@ -208,6 +226,204 @@ func (a *ActionService) ListTasks() ([]TaskSummary, error) {
 // TaskDetail implements CommandService.
 func (a *ActionService) TaskDetail(taskID string) (TaskDetail, error) {
 	return LoadTaskDetail(a.runsRoot, taskID, a.jobs.IsActive)
+}
+
+// AllowedRepoAliases returns the sorted list of repository aliases configured in global
+// remote.allowed_repos.
+func (a *ActionService) AllowedRepoAliases() []string {
+	if len(a.baseCfg.Remote.AllowedRepos) == 0 {
+		return nil
+	}
+	aliases := make([]string, 0, len(a.baseCfg.Remote.AllowedRepos))
+	for alias := range a.baseCfg.Remote.AllowedRepos {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	return aliases
+}
+
+// CreateAndStart validates the whitelisted repository alias, synchronously initializes an isolated
+// task via engine.Init, and immediately launches engine.Run asynchronously under JobManager.
+func (a *ActionService) CreateAndStart(req CreateTaskRequest) (state.TaskState, error) {
+	a.jobs.mu.Lock()
+	if a.jobs.shuttingDown {
+		a.jobs.mu.Unlock()
+		return state.TaskState{}, ErrShuttingDown
+	}
+	a.jobs.mu.Unlock()
+
+	repoAlias := strings.TrimSpace(req.RepoAlias)
+	rawRepoPath, ok := a.baseCfg.Remote.AllowedRepos[repoAlias]
+	if repoAlias == "" || !ok {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeInvalidInput,
+			Message: fmt.Sprintf("unknown or disallowed repo_alias %q", repoAlias),
+		}
+	}
+	goal := strings.TrimSpace(req.Goal)
+	if goal == "" {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeInvalidInput,
+			Message: "goal is required",
+		}
+	}
+
+	template := strings.ToLower(strings.TrimSpace(req.Template))
+	if template == "" {
+		template = "feature"
+	}
+	if template != "bug" && template != "feature" {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeInvalidInput,
+			Message: fmt.Sprintf("invalid template %q: must be \"bug\" or \"feature\"", req.Template),
+		}
+	}
+	if template == "bug" && req.EnableDesign {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeInvalidInput,
+			Message: "bug template does not support enable_design=true",
+		}
+	}
+	if req.PauseAfterDesign && !req.EnableDesign {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeInvalidInput,
+			Message: "pause_after_design requires enable_design=true",
+		}
+	}
+	baseRef := strings.TrimSpace(req.BaseRef)
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+
+	repoPath, err := config.ExpandPath(rawRepoPath)
+	if err != nil {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeUnsafeConfig,
+			Message: fmt.Sprintf("resolve repo path for alias %q failed", repoAlias),
+			Cause:   err,
+		}
+	}
+	taskCfg, err := config.Load(repoPath)
+	if err != nil {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeUnsafeConfig,
+			Message: fmt.Sprintf("load repo config for alias %q failed", repoAlias),
+			Cause:   err,
+		}
+	}
+	taskCfg.RunsRoot = a.runsRoot
+
+	eng, err := a.engineFactory(taskCfg)
+	if err != nil {
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeUnsafeConfig,
+			Message: "construct task engine failed",
+			Cause:   err,
+		}
+	}
+
+	now := time.Now()
+	var st state.TaskState
+	var initErr error
+	for suffix := 0; suffix < 100; suffix++ {
+		taskID := formatGeneratedTaskID(repoAlias, now, suffix)
+		if !safeTaskIDRe.MatchString(taskID) {
+			return state.TaskState{}, &engine.EngineError{
+				Kind:    engine.ErrKindUsageOrConfig,
+				Code:    engine.CodeInvalidInput,
+				Message: fmt.Sprintf("generated task_id %q is invalid", taskID),
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(a.runsRoot, taskID)); statErr == nil {
+			continue
+		}
+		st, initErr = eng.Init(engine.InitRequest{
+			TaskID:            taskID,
+			OrigRepo:          repoPath,
+			BaseSHA:           baseRef,
+			Template:          template,
+			EnableDesignStage: req.EnableDesign,
+			PauseAfterDesign:  req.PauseAfterDesign,
+			Goal:              goal,
+			TestCmd:           strings.TrimSpace(req.TestCmd),
+			HookEnv:           req.HookEnv,
+		})
+		if initErr == nil {
+			break
+		}
+		if errors.Is(initErr, os.ErrExist) {
+			continue
+		}
+		return state.TaskState{}, initErr
+	}
+	if st.TaskID == "" {
+		if initErr != nil {
+			return state.TaskState{}, initErr
+		}
+		return state.TaskState{}, &engine.EngineError{
+			Kind:    engine.ErrKindUsageOrConfig,
+			Code:    engine.CodeInvalidInput,
+			Message: fmt.Sprintf("unable to allocate unique task_id for alias %q", repoAlias),
+		}
+	}
+
+	a.jobs.mu.Lock()
+	if a.jobs.shuttingDown {
+		a.jobs.mu.Unlock()
+		return st, ErrShuttingDown
+	}
+	jobCtx, cancel := context.WithCancel(context.Background())
+	job := &activeJob{cancel: cancel, done: make(chan struct{})}
+	a.jobs.active[st.TaskID] = job
+	a.jobs.wg.Add(1)
+	a.jobs.mu.Unlock()
+
+	earlyErrCh := make(chan error, 1)
+	go func() {
+		defer func() {
+			cancel()
+			a.jobs.mu.Lock()
+			if cur, ok := a.jobs.active[st.TaskID]; ok && cur == job {
+				delete(a.jobs.active, st.TaskID)
+			}
+			a.jobs.mu.Unlock()
+			close(job.done)
+			a.jobs.wg.Done()
+		}()
+		_, runErr := eng.Run(jobCtx, st.TaskID)
+		if runErr != nil {
+			slog.Warn("serve: async run ended with error", "task_id", st.TaskID, "error", runErr)
+		}
+		earlyErrCh <- runErr
+	}()
+
+	if a.preflightWait <= 0 {
+		return st, nil
+	}
+	timer := time.NewTimer(a.preflightWait)
+	defer timer.Stop()
+	select {
+	case runErr := <-earlyErrCh:
+		return st, runErr
+	case <-timer.C:
+		return st, nil
+	}
+}
+
+func formatGeneratedTaskID(alias string, now time.Time, suffix int) string {
+	base := fmt.Sprintf("%s-%s", alias, now.Format("20060102-150405"))
+	if suffix <= 0 {
+		return base
+	}
+	return fmt.Sprintf("%s-%02d", base, suffix)
 }
 
 // Ignore synchronously records a finding disposition via engine.Ignore.

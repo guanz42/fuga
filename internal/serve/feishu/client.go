@@ -92,6 +92,121 @@ func BuildResolvedCardContent(n serve.Notification, actionNote string) (string, 
 	return marshalCard(BuildCardObject(n, actionNote))
 }
 
+// BuildCreateTaskCard returns the JSON-encoded interactive form card for creating and starting a
+// task from mobile Feishu without typing CLI arguments.
+func BuildCreateTaskCard(aliases []string) (string, error) {
+	return marshalCard(BuildCreateTaskCardObject(aliases))
+}
+
+// BuildCreateTaskCardObject builds the Card JSON 1.0 object containing the "fuga_create_form"
+// container for whitelisted repository aliases.
+func BuildCreateTaskCardObject(aliases []string) map[string]any {
+	repoOptions := make([]map[string]any, 0, len(aliases))
+	for _, alias := range aliases {
+		repoOptions = append(repoOptions, map[string]any{
+			"text":  map[string]any{"tag": "plain_text", "content": alias},
+			"value": alias,
+		})
+	}
+	repoSelect := map[string]any{
+		"tag":         "select_static",
+		"name":        "repo_alias",
+		"required":    true,
+		"placeholder": map[string]any{"tag": "plain_text", "content": "选择目标仓库"},
+		"options":     repoOptions,
+	}
+	if len(aliases) == 1 {
+		repoSelect["initial_option"] = aliases[0]
+	}
+
+	modeSelect := map[string]any{
+		"tag":            "select_static",
+		"name":           "mode",
+		"initial_option": "feature",
+		"placeholder":    map[string]any{"tag": "plain_text", "content": "选择流程模板"},
+		"options": []map[string]any{
+			{"text": map[string]any{"tag": "plain_text", "content": "标准 Feature（直接开发+评审）"}, "value": "feature"},
+			{"text": map[string]any{"tag": "plain_text", "content": "Feature + 设计评审"}, "value": "feature_design"},
+			{"text": map[string]any{"tag": "plain_text", "content": "Bug 修复"}, "value": "bug"},
+		},
+	}
+
+	goalInput := map[string]any{
+		"tag":         "input",
+		"name":        "goal",
+		"required":    true,
+		"label":       map[string]any{"tag": "plain_text", "content": "任务目标"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "描述目标与验收条件（支持语音转文字）"},
+	}
+
+	targetFilesInput := map[string]any{
+		"tag":         "input",
+		"name":        "target_files",
+		"required":    false,
+		"label":       map[string]any{"tag": "plain_text", "content": "涉及路径（可选）"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "可选，如 internal/serve/**（留空走全局规则）"},
+	}
+
+	submitBtn := map[string]any{
+		"tag":         "button",
+		"name":        "submit_create",
+		"action_type": "form_submit",
+		"type":        "primary",
+		"text":        map[string]any{"tag": "plain_text", "content": "创建并启动"},
+		"value": map[string]string{
+			"fuga_action": "create_task",
+		},
+	}
+
+	return map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": "blue",
+			"title":    map[string]any{"tag": "plain_text", "content": "新建 Fuga 任务"},
+		},
+		"elements": []map[string]any{
+			{
+				"tag":  "form",
+				"name": "fuga_create_form",
+				"elements": []map[string]any{
+					repoSelect,
+					modeSelect,
+					goalInput,
+					targetFilesInput,
+					submitBtn,
+				},
+			},
+		},
+	}
+}
+
+// BuildCreateTaskResultCard builds a static result card replacing the create-task form after
+// submission (either while cloning asynchronously or once task initialization finishes).
+func BuildCreateTaskResultCard(title, template, bodyMarkdown, note string) map[string]any {
+	if strings.TrimSpace(template) == "" {
+		template = "blue"
+	}
+	elements := []map[string]any{
+		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": bodyMarkdown}},
+	}
+	if trimmed := strings.TrimSpace(note); trimmed != "" {
+		elements = append(elements, map[string]any{
+			"tag": "note",
+			"elements": []map[string]any{
+				{"tag": "plain_text", "content": trimmed},
+			},
+		})
+	}
+	return map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": template,
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+		},
+		"elements": elements,
+	}
+}
+
 func marshalCard(card map[string]any) (string, error) {
 	raw, err := json.Marshal(card)
 	if err != nil {
@@ -148,13 +263,11 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 				"actions": actions,
 			})
 		}
-		if len(n.Blocking) > 0 {
-			elements = append(elements, map[string]any{
-				"tag": "note",
-				"elements": []map[string]any{
-					{"tag": "plain_text", "content": "如需忽略阻塞项，请回复：ignore " + n.TaskID + " <finding-id> --reason \"原因\" --report <attempt-id>"},
-				},
-			})
+		if n.TaskID != "" && len(n.Blocking) > 0 && n.TaskStatus != "RUNNING" {
+			elements = append(elements,
+				map[string]any{"tag": "hr"},
+				buildIgnoreBlockingForm(n),
+			)
 		}
 	}
 
@@ -163,6 +276,70 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		"header":   map[string]any{"template": headerColor(n), "title": map[string]any{"tag": "plain_text", "content": title}},
 		"elements": elements,
 	}
+}
+
+func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
+	options := make([]map[string]any, 0, len(n.Blocking))
+	for _, it := range n.Blocking {
+		label := fmt.Sprintf("[%s] %s: %s", it.Severity, it.FindingID, truncateRunes(it.Claim, 40))
+		options = append(options, map[string]any{
+			"text":  map[string]any{"tag": "plain_text", "content": label},
+			"value": it.AttemptID + "|" + it.FindingID,
+		})
+	}
+	findingSelect := map[string]any{
+		"tag":         "select_static",
+		"name":        "finding_target",
+		"required":    true,
+		"placeholder": map[string]any{"tag": "plain_text", "content": "选择要忽略的阻塞项"},
+		"options":     options,
+	}
+	if len(n.Blocking) == 1 {
+		findingSelect["initial_option"] = n.Blocking[0].AttemptID + "|" + n.Blocking[0].FindingID
+	}
+
+	reasonInput := map[string]any{
+		"tag":         "input",
+		"name":        "reason",
+		"required":    true,
+		"label":       map[string]any{"tag": "plain_text", "content": "忽略原因"},
+		"placeholder": map[string]any{"tag": "plain_text", "content": "填写忽略原因（如：已人工核实为误报）"},
+	}
+
+	submitBtn := map[string]any{
+		"tag":         "button",
+		"name":        "submit_ignore",
+		"action_type": "form_submit",
+		"type":        "default",
+		"text":        map[string]any{"tag": "plain_text", "content": "忽略所选阻塞项"},
+		"value": map[string]string{
+			"fuga_action":    "ignore",
+			"task_id":        n.TaskID,
+			"transition_seq": strconv.FormatInt(n.TransitionSeq, 10),
+		},
+	}
+
+	return map[string]any{
+		"tag":  "form",
+		"name": "fuga_ignore_form",
+		"elements": []map[string]any{
+			findingSelect,
+			reasonInput,
+			submitBtn,
+		},
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 // buildCardActions builds interactive buttons matching docs/TECH_DESIGN.md §8.1 and Q-009.

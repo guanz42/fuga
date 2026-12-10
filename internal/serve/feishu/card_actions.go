@@ -15,6 +15,7 @@ import (
 
 	"fuga/internal/engine"
 	"fuga/internal/serve"
+	"fuga/internal/state"
 	"fuga/internal/validator"
 )
 
@@ -28,6 +29,7 @@ type InboundCardAction struct {
 	OpenChatID     string
 	OperatorOpenID string
 	Value          map[string]string
+	FormValue      map[string]string
 }
 
 // CardToast describes the synchronous toast feedback returned to the Feishu client.
@@ -144,11 +146,273 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 		}
 	}
 
+	if h.svc == nil {
+		return toastResult("error", "服务尚未就绪")
+	}
+
 	action := strings.TrimSpace(act.Value["fuga_action"])
+	switch action {
+	case "create_task":
+		return h.handleCreateTaskCallback(act, eventID, openID)
+	case "ignore":
+		return h.handleIgnoreCallback(act, eventID)
+	case "resume", "export":
+		return h.handleTaskButtonCallback(act, eventID, openID, action)
+	default:
+		return toastResult("error", "无效的卡片按钮载荷")
+	}
+}
+
+func (h *CardActionHandler) claimEvent(eventID string) (CardActionResult, bool) {
+	if eventID == "" || h.deduper == nil {
+		return CardActionResult{}, true
+	}
+	already, cerr := h.deduper.ClaimEvent(eventID)
+	if cerr != nil {
+		slog.Warn("feishu: failed to persist card event_id dedupe; refusing action", "event_id", eventID, "error", cerr)
+		return toastResult("error", fmt.Sprintf("事件去重落盘失败，已拒绝执行：%v", cerr)), false
+	}
+	if already {
+		return toastResult("info", "该操作已处理，请勿重复点击"), false
+	}
+	return CardActionResult{}, true
+}
+
+func (h *CardActionHandler) handleCreateTaskCallback(act InboundCardAction, eventID, openID string) CardActionResult {
+	repoAlias := strings.TrimSpace(act.FormValue["repo_alias"])
+	goal := strings.TrimSpace(act.FormValue["goal"])
+	if repoAlias == "" || goal == "" {
+		// Do not claim event_id so the user can fill the missing fields and resubmit on the same card.
+		return toastResult("warning", "请选择目标仓库并填写任务目标")
+	}
+
+	template := "feature"
+	enableDesign := false
+	switch strings.TrimSpace(act.FormValue["mode"]) {
+	case "feature_design":
+		template = "feature"
+		enableDesign = true
+	case "bug":
+		template = "bug"
+	default:
+		template = "feature"
+	}
+
+	var hookEnv map[string]string
+	if targetFiles := strings.TrimSpace(act.FormValue["target_files"]); targetFiles != "" {
+		hookEnv = map[string]string{"FUGA_TARGET_FILES": targetFiles}
+	}
+
+	req := serve.CreateTaskRequest{
+		RepoAlias:    repoAlias,
+		Template:     template,
+		EnableDesign: enableDesign,
+		Goal:         goal,
+		HookEnv:      hookEnv,
+	}
+
+	if res, ok := h.claimEvent(eventID); !ok {
+		return res
+	}
+	return h.handleCreateTaskAction(act, openID, req)
+}
+
+type createTaskOutcome struct {
+	st  state.TaskState
+	err error
+}
+
+func (h *CardActionHandler) handleCreateTaskAction(act InboundCardAction, openID string, req serve.CreateTaskRequest) CardActionResult {
+	var mu sync.Mutex
+	timedOut := false
+	resCh := make(chan createTaskOutcome, 1)
+
+	run := func(bgCtx context.Context) {
+		st, err := h.svc.CreateAndStart(req)
+		out := createTaskOutcome{st: st, err: err}
+		mu.Lock()
+		isAsync := timedOut
+		if !isAsync {
+			resCh <- out
+		}
+		mu.Unlock()
+		if isAsync {
+			h.finishAsyncCreateTask(bgCtx, act, openID, req, out)
+		}
+	}
+
+	if h.tracker != nil {
+		if !h.tracker.Go(run) {
+			return toastResult("error", "服务正在停机，已拒绝创建任务")
+		}
+	} else {
+		go run(context.Background())
+	}
+
+	timer := time.NewTimer(h.exportSyncWait)
+	defer timer.Stop()
+	select {
+	case out := <-resCh:
+		return h.formatSyncCreateTaskResult(req, openID, out)
+	case <-timer.C:
+		mu.Lock()
+		select {
+		case out := <-resCh:
+			mu.Unlock()
+			return h.formatSyncCreateTaskResult(req, openID, out)
+		default:
+			timedOut = true
+			mu.Unlock()
+		}
+		body := formatCreateTaskBody(req, "", "")
+		note := fmt.Sprintf("正在初始化隔离仓库并启动任务（操作者：%s · %s），完成后将自动更新…", openID, h.now().Format("15:04:05"))
+		return CardActionResult{
+			Toast:       &CardToast{Type: "info", Content: "正在初始化隔离仓库并启动任务…"},
+			UpdatedCard: BuildCreateTaskResultCard("正在创建 Fuga 任务…", "blue", body, note),
+		}
+	}
+}
+
+func (h *CardActionHandler) formatSyncCreateTaskResult(req serve.CreateTaskRequest, openID string, out createTaskOutcome) CardActionResult {
+	if out.err != nil {
+		return toastResult("error", fmt.Sprintf("创建任务失败：%v", out.err))
+	}
+	return CardActionResult{
+		Toast:       &CardToast{Type: "success", Content: "已创建并启动 " + out.st.TaskID},
+		UpdatedCard: h.buildCreateSuccessCard(req, out.st, openID),
+	}
+}
+
+func (h *CardActionHandler) finishAsyncCreateTask(ctx context.Context, act InboundCardAction, openID string, req serve.CreateTaskRequest, out createTaskOutcome) {
+	var finalCard string
+	var fallbackText string
+	if out.err != nil {
+		body := formatCreateTaskBody(req, out.st.TaskID, "") + fmt.Sprintf("\n**错误**：%s", escapeMarkdown(out.err.Error()))
+		note := fmt.Sprintf("创建任务失败（操作者：%s · %s）", openID, h.now().Format("15:04:05"))
+		finalCard, _ = marshalCard(BuildCreateTaskResultCard("创建任务失败", "red", body, note))
+		fallbackText = fmt.Sprintf("创建任务失败（repo=%s）：%v", req.RepoAlias, out.err)
+	} else {
+		finalCard, _ = marshalCard(h.buildCreateSuccessCard(req, out.st, openID))
+		fallbackText = fmt.Sprintf("已创建并启动任务 %s（repo=%s，template=%s）", out.st.TaskID, req.RepoAlias, req.Template)
+		if h.consoleBaseURL != "" {
+			fallbackText += "\n控制台：" + h.consoleBaseURL + "/tasks/" + out.st.TaskID
+		}
+	}
+
+	patchCtx, cancel := context.WithTimeout(ctx, sdkReqTimeout)
+	defer cancel()
+
+	if h.patchCard != nil && strings.TrimSpace(act.OpenMessageID) != "" && finalCard != "" {
+		if err := h.patchCard(patchCtx, act.OpenMessageID, finalCard); err == nil {
+			return
+		} else {
+			slog.Warn("feishu: async create_task card patch failed, falling back to text message",
+				"repo", req.RepoAlias, "task_id", out.st.TaskID, "message_id", act.OpenMessageID, "open_id", openID, "error", err)
+		}
+	}
+	if h.sendText != nil && strings.TrimSpace(act.OpenChatID) != "" {
+		if err := h.sendText(patchCtx, act.OpenChatID, fallbackText); err != nil {
+			slog.Warn("feishu: async create_task fallback text failed",
+				"repo", req.RepoAlias, "task_id", out.st.TaskID, "chat_id", act.OpenChatID, "error", err)
+		}
+	}
+}
+
+func (h *CardActionHandler) buildCreateSuccessCard(req serve.CreateTaskRequest, st state.TaskState, openID string) map[string]any {
+	consoleURL := ""
+	if h.consoleBaseURL != "" && st.TaskID != "" {
+		consoleURL = h.consoleBaseURL + "/tasks/" + st.TaskID
+	}
+	body := formatCreateTaskBody(req, st.TaskID, consoleURL)
+	note := fmt.Sprintf("已创建并启动（操作者：%s · %s），后续进度将通过卡片通知。", openID, h.now().Format("15:04:05"))
+	return BuildCreateTaskResultCard(fmt.Sprintf("已创建任务 · %s", st.TaskID), "green", body, note)
+}
+
+func formatCreateTaskBody(req serve.CreateTaskRequest, taskID, consoleURL string) string {
+	var b strings.Builder
+	if taskID != "" {
+		b.WriteString(fmt.Sprintf("**任务 ID**：`%s`\n", escapeMarkdown(taskID)))
+	}
+	b.WriteString(fmt.Sprintf("**目标仓库**：`%s`\n", escapeMarkdown(req.RepoAlias)))
+	modeLabel := req.Template
+	if req.Template == "feature" && req.EnableDesign {
+		modeLabel = "feature + design"
+	}
+	b.WriteString(fmt.Sprintf("**流程模板**：%s\n", escapeMarkdown(modeLabel)))
+	if tf := strings.TrimSpace(req.HookEnv["FUGA_TARGET_FILES"]); tf != "" {
+		b.WriteString(fmt.Sprintf("**涉及路径**：`%s`\n", escapeMarkdown(tf)))
+	}
+	b.WriteString(fmt.Sprintf("**任务目标**：%s", escapeMarkdown(truncateRunes(req.Goal, 200))))
+	if isAbsoluteURL(consoleURL) {
+		b.WriteString("\n\n[打开控制台](" + consoleURL + ")")
+	}
+	return b.String()
+}
+
+func (h *CardActionHandler) handleIgnoreCallback(act InboundCardAction, eventID string) CardActionResult {
+	taskID := strings.TrimSpace(act.Value["task_id"])
+	seqRaw := strings.TrimSpace(act.Value["transition_seq"])
+	if taskID == "" || seqRaw == "" {
+		return toastResult("error", "无效的卡片按钮载荷")
+	}
+	cardSeq, err := strconv.ParseInt(seqRaw, 10, 64)
+	if err != nil || cardSeq < 0 {
+		return toastResult("error", "无效的卡片版本号")
+	}
+
+	detail, err := h.svc.TaskDetail(taskID)
+	if err != nil {
+		return toastResult("error", fmt.Sprintf("查询任务 %s 失败：%v", taskID, err))
+	}
+	notif := h.notificationFromDetail(detail)
+	if detail.State.TransitionSeq != cardSeq {
+		note := fmt.Sprintf("卡片已过期（卡片 seq=%d，当前 seq=%d），操作已忽略。", cardSeq, detail.State.TransitionSeq)
+		return CardActionResult{
+			Toast:       &CardToast{Type: "warning", Content: fmt.Sprintf("卡片已过期（当前 seq=%d），请查看最新状态", detail.State.TransitionSeq)},
+			UpdatedCard: BuildCardObject(notif, note),
+		}
+	}
+
+	rawTarget := strings.TrimSpace(act.FormValue["finding_target"])
+	attemptID, findingID, hasSep := strings.Cut(rawTarget, "|")
+	attemptID = strings.TrimSpace(attemptID)
+	findingID = strings.TrimSpace(findingID)
+	reason := strings.TrimSpace(act.FormValue["reason"])
+	if !hasSep || attemptID == "" || findingID == "" || reason == "" {
+		// Do not claim event_id or replace card so user can complete the form and retry.
+		return toastResult("warning", "请选择阻塞项并填写忽略原因")
+	}
+
+	if res, ok := h.claimEvent(eventID); !ok {
+		return res
+	}
+
+	if _, err := h.svc.Ignore(taskID, attemptID, findingID, reason); err != nil {
+		return toastResult("error", fmt.Sprintf("忽略失败：%v", err))
+	}
+
+	updatedDetail, err := h.svc.TaskDetail(taskID)
+	if err != nil {
+		return toastResult("success", fmt.Sprintf("已忽略 %s，但刷新卡片失败：%v", findingID, err))
+	}
+	updatedNotif := h.notificationFromDetail(updatedDetail)
+	if len(updatedNotif.Blocking) > 0 {
+		return CardActionResult{
+			Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("已忽略 %s，剩余 %d 条阻塞项", findingID, len(updatedNotif.Blocking))},
+			UpdatedCard: BuildCardObject(updatedNotif, ""),
+		}
+	}
+	return CardActionResult{
+		Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("已忽略 %s，所有阻塞项已清空，可点击恢复任务", findingID)},
+		UpdatedCard: BuildCardObject(updatedNotif, ""),
+	}
+}
+
+func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, eventID, openID, action string) CardActionResult {
 	taskID := strings.TrimSpace(act.Value["task_id"])
 	seqRaw := strings.TrimSpace(act.Value["transition_seq"])
 	forceRaw := strings.ToLower(strings.TrimSpace(act.Value["force"]))
-	if (action != "resume" && action != "export") || taskID == "" || seqRaw == "" {
+	if taskID == "" || seqRaw == "" {
 		return toastResult("error", "无效的卡片按钮载荷")
 	}
 	cardSeq, err := strconv.ParseInt(seqRaw, 10, 64)
@@ -156,10 +420,6 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 		return toastResult("error", "无效的卡片版本号")
 	}
 	force := forceRaw == "true" || forceRaw == "1"
-
-	if h.svc == nil {
-		return toastResult("error", "服务尚未就绪")
-	}
 
 	detail, err := h.svc.TaskDetail(taskID)
 	if err != nil {
@@ -177,15 +437,8 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 	}
 
 	// Atomically persist event_id BEFORE any write side effects.
-	if eventID != "" && h.deduper != nil {
-		already, cerr := h.deduper.ClaimEvent(eventID)
-		if cerr != nil {
-			slog.Warn("feishu: failed to persist card event_id dedupe; refusing action", "event_id", eventID, "error", cerr)
-			return toastResult("error", fmt.Sprintf("事件去重落盘失败，已拒绝执行：%v", cerr))
-		}
-		if already {
-			return toastResult("info", "该操作已处理，请勿重复点击")
-		}
+	if res, ok := h.claimEvent(eventID); !ok {
+		return res
 	}
 
 	switch action {

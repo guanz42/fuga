@@ -123,18 +123,20 @@ flowchart TD
 | **R-FR-02** | 任务详情 | 展示单任务 `state.json` 摘要、当前活跃评审报告（含 `attempt_id` 与阻塞 `finding_id`）、已忽略处置、验证与补丁证据、`delivery.md`。 |
 | **R-FR-03** | 事件时间线 | 基于 `(task_id, transition_seq)` 增量读取 `events.jsonl`（SSE 流式推送或轮询），展示阶段、事件、`task_status` 与 `quality_status`；容忍并发写入半行并在 `ReconcileEvents` 重写后自动去重。 |
 | **R-FR-04** | 阻塞/结论通知 | 依据 `events.jsonl` 中真实状态跃迁（`task_status` 变为 `WAITING_USER`/`COMPLETED`/`FAILED`、`quality_status` 变化、阶段完成）经飞书自建应用推送结构化通知卡片；支持 `--no-feishu` 禁用，推送失败旁路降级不影响任务执行。 |
-| **R-FR-05** | 受控遥控指令 | Web HTTP 与飞书长连接双向通道支持白名单动作：`resume [--from <stage>]`（按任务 `orig_repo` 动态建 `Engine` 异步受理）、`ignore <finding-id> --reason <text> [--report <attempt-id>]`（同步执行）、`export [--force]`（同步执行），全部经 `internal/engine` 执行并回传结果。 |
+| **R-FR-05** | 受控遥控指令 | Web HTTP 与飞书长连接双向通道支持白名单动作：`POST /api/tasks` / `new`（仅限全局 `remote.allowed_repos` 已注册别名建单并异步启动）、`repos`（查询已注册仓库别名）、`resume [--from <stage>]`（按任务 `orig_repo` 动态建 `Engine` 异步受理）、`ignore <finding-id> --reason <text> [--report <attempt-id>]`（同步执行）、`export [--force]`（同步执行），全部经 `internal/engine` 执行并回传结果。 |
 | **R-FR-06** | 鉴权与防滥用 | 本机 `127.0.0.1` 默认免 Token 但写接口强制 `Host` + `Origin`/`Sec-Fetch-Site` + CSRF token 校验；非回环监听强制 `--token-file`（`0600`）或 `FUGA_SERVE_TOKEN`（禁止明文 `--token`，支持 `/login` 换取 `HttpOnly; SameSite=Strict` 会话 Cookie）；飞书入站强制 `allowed_open_ids` 白名单（空即 Fail-Closed）与 `event_id` 持久化去重；项目级 `.fuga.json` 严禁覆盖远程配置与凭据。 |
 
-### 4.3 飞书交互卡片按钮遥控（C-FR-01–C-FR-05）
+### 4.3 飞书交互卡片按钮与移动端表单遥控（C-FR-01–C-FR-07）
 
 | 编号 | 需求 | 说明 |
 | :--- | :--- | :--- |
 | **C-FR-01** | 状态感知卡片按钮渲染 | 按 `TaskStatus`、`QualityStatus` 与 `CandidateAvailable` 渲染操作按钮：`WAITING_USER`/`FAILED` 显示 `Resume`；存在候选快照时，`COMPLETED` 且通过（`PASSED`/`ACCEPTED_WITH_RISKS`）显示 `Export`，未通过或未完成显示带飞书原生 `confirm` 二次弹窗的 `强制导出 (--force)`；`RUNNING` 态不渲染写按钮。 |
-| **C-FR-02** | 长连接 `card.action.trigger` 回调接入 | 边缘适配层在同一 WebSocket 长连接上同时注册文本消息与 `card.action.trigger` 卡片回调，免公网回调服务器（SDK 选型见 [TECH_DESIGN.md](TECH_DESIGN.md) §1、§8.2）。 |
-| **C-FR-03** | 陈旧卡片防误触 | 按钮 `value` 绑定发卡时的 `task_id`、`transition_seq`、`fuga_action` 与 `force`。回调前比对最新 `state.json`，若 `current.TransitionSeq != cardSeq`，拒绝写操作并返回过期 `Toast`，同时回刷移除该旧卡片按钮。 |
-| **C-FR-04** | 3 秒响应与原卡片回刷 | `Resume` 在回调内完成前置锁/守卫校验后同步返回 `Toast` 并回刷原卡片；`Export` 在短同步窗口内完成则同步返回终态 `Toast` + 更新卡片，超时未完先返回「已受理导出」`Toast` 与进行中卡片，完成后异步更新原卡片（失败降级补发文本消息），遵守 Q-005 状态语义并纳入优雅停机等待。 |
-| **C-FR-05** | 对称安全链与防重放 | 卡片回调严格按序执行：`HasProcessedEvent(event_id)` → `allowed_open_ids`（空即 Fail-Closed 拒绝）→ 可选 `allowed_chat_ids` → `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。未授权点击仅返回错误 `Toast`、不改原卡片、不泄密，并在本地日志打印 `open_id`/`chat_id`。 |
+| **C-FR-02** | 长连接 `card.action.trigger` 回调接入 | 边缘适配层在同一 WebSocket 长连接上同时注册文本消息与 `card.action.trigger` 卡片回调（提取 `Action.Value` 与 `Action.FormValue`），免公网回调服务器（SDK 选型见 [TECH_DESIGN.md](TECH_DESIGN.md) §1、§8.2）。 |
+| **C-FR-03** | 陈旧卡片防误触 | 按钮与阻塞忽略表单提交载荷绑定发卡时的 `task_id`、`transition_seq`、`fuga_action`（及 `force`）。回调前比对最新 `state.json`，若 `current.TransitionSeq != cardSeq`，拒绝写操作并返回过期 `Toast`，同时回刷移除该旧卡片按钮与表单。 |
+| **C-FR-04** | 3 秒响应与原卡片回刷 | `Resume` 在回调内完成前置锁/守卫校验后同步返回 `Toast` 并回刷原卡片；`Export` 与 `create_task` 在 `1500ms` 短同步窗口内完成则同步返回终态 `Toast` + 更新卡片，超时未完先返回进行中 `Toast` 与锁定卡片，完成后异步更新原卡片（失败降级补发文本消息），纳入优雅停机等待。 |
+| **C-FR-05** | 对称安全链与防重放 | 卡片回调严格按序执行：`HasProcessedEvent(event_id)` → `allowed_open_ids`（空即 Fail-Closed 拒绝）→ 可选 `allowed_chat_ids` → 表单必填项/旧卡预检（不消费 `event_id`）→ `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。未授权点击仅返回错误 `Toast`、不改原卡片、不泄密，并在本地日志打印 `open_id`/`chat_id`。 |
+| **C-FR-06** | 移动端表单建单（`new` / `create_task`） | 仅基于全局 `~/.fuga/config.json` 中 `remote.allowed_repos` 白名单别名弹出交互表单卡片（仓库别名、流程模板、目标、可选 `FUGA_TARGET_FILES`）；严禁传入任意路径或项目级声明 `remote.allowed_repos`；提交后同步 `engine.Init`、异步 `engine.Run` 并替换表单为结果卡片防重复建单。 |
+| **C-FR-07** | 阻塞卡片内嵌忽略表单（`ignore`） | 非 `RUNNING` 且存在阻塞项时，阻塞卡片内嵌 `select_static` + 原因输入框的忽略表单（单阻塞项自动预选）；提交后原地刷新最新 `transition_seq` 与剩余阻塞项，清空后自动移除表单并保留一键 `Resume` 按钮。 |
 
 ---
 
@@ -209,11 +211,13 @@ flowchart TD
 - **R-AC-06（飞书通知、白名单与防重放）**：仅在真实状态跃迁触发一次，失败旁路降级；空 `allowed_open_ids` Fail-Closed；非白名单拒绝；重复 `event_id` 不重复执行；项目 `.fuga.json` 无法覆盖远程配置。
 - **R-AC-07（边界与回归）**：核心 8 包与 `internal/serve` 零第三方依赖，`internal/engine` 不反向依赖 `internal/serve`，无 `os.Stdin`/`os.Exit`；`go vet ./...` 与 `go test -race ./...` 全绿。
 
-### 6.3 飞书交互卡片按钮验收（C-AC-01–C-AC-06）
+### 6.3 飞书交互卡片与移动端表单验收（C-AC-01–C-AC-08）
 
-- **C-AC-01（按钮渲染与原生二次确认）**：`WAITING_USER` 有候选卡片含 `Resume` 与带 `confirm` 弹窗的 `Export --force`；`COMPLETED` + `PASSED` 仅含普通 `Export`；`RUNNING` 不含写按钮；载荷含准确 `task_id` 与 `transition_seq`。
-- **C-AC-02（陈旧卡片拦截）**：`transition_seq` 落后于当前 `state.json` 时不执行写操作，返回过期 `Toast` 并回刷移除按钮。
-- **C-AC-03（安全链与防重放）**：空 `allowed_open_ids`、非白名单操作者或非白名单会话全部拒绝且仅返错误 `Toast`、不改原卡片；相同 `event_id`（含重启后）不重复执行。
-- **C-AC-04（`Resume`/`Export` 回调与 3s 超时兜底）**：`Resume` 同步返受理 `Toast` + 更新卡片；快速 `Export` 同步返终态 `Toast` + 更新卡片；慢速 `Export` 在短超时窗口内返受理 `Toast`，完成后异步更新原卡片/降级发文本，并纳入优雅停机等待。
+- **C-AC-01（按钮与表单渲染）**：`WAITING_USER` 有候选卡片含 `Resume` 与带 `confirm` 弹窗的 `Export --force`；`COMPLETED` + `PASSED` 仅含普通 `Export`；`RUNNING` 不含写按钮与表单；存在阻塞项且非 `RUNNING` 时内嵌 `fuga_ignore_form`（单条预选），已终结/过期卡片移除全部按钮与表单。
+- **C-AC-02（陈旧卡片拦截）**：`transition_seq` 落后于当前 `state.json` 时拒绝 `resume`/`export`/`ignore` 写操作，返回过期 `Toast` 并回刷移除按钮与表单。
+- **C-AC-03（安全链与防重放）**：空 `allowed_open_ids`、非白名单操作者或非白名单会话全部拒绝且仅返错误 `Toast`、不改原卡片；相同 `event_id`（含重启后）不重复执行；表单必填项缺失时不消费 `event_id`。
+- **C-AC-04（`Resume`/`Export`/`CreateTask` 回调与 3s 超时兜底）**：`Resume` 同步返受理 `Toast` + 更新卡片；快速 `Export` / `CreateTask` 同步返终态 `Toast` + 更新卡片；慢速操作在 `1500ms` 窗口内返进行中 `Toast` 并锁定卡片，完成后异步更新原卡片/降级发文本，并纳入优雅停机等待。
 - **C-AC-05（架构与依赖边界）**：边缘层飞书依赖严格遵守 ADR-002，自动化边界测试 `TestArchitectureAndDependencyBoundaries` 全绿。
-- **C-AC-06（真实飞书联调）**：飞书后台开通 `card.action.trigger` 长连接回调后，真实客户端点击 `Resume` / `Export --force`（确认弹窗）均正常返回 `Toast` 与原卡片更新。
+- **C-AC-06（真实飞书联调）**：飞书后台开通 `card.action.trigger` 长连接回调后，真实客户端完成 `new` 表单建单、阻塞卡片内嵌表单忽略、`Resume` 与 `Export --force`（确认弹窗）全闭环。
+- **C-AC-07（白名单仓库建单与 HTTP API）**：`remote.allowed_repos` 校验别名格式、大小写去重、波浪号展开与目录存在，且项目级 `.fuga.json` 仍拒绝 `remote`（Q-008）；`POST /api/tasks` 执行认证与 CSRF 校验，继承目标仓 `.fuga.json` 且锁死 `RunsRoot`，返回 `202 Accepted`。
+- **C-AC-08（阻塞卡片连续忽略与一键恢复）**：忽略多条阻塞项中的一条后原卡片原地刷新最新 `transition_seq` 与剩余选项；忽略最后一条后自动移除忽略表单并保留最新 `transition_seq` 的可用 `Resume` 按钮。

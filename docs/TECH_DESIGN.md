@@ -80,6 +80,7 @@ internal/
   "remote": {
     "listen_addr": "127.0.0.1:7788",
     "poll_interval_ms": 1000,
+    "allowed_repos": {},
     "feishu": {
       "enabled": false,
       "app_id": "",
@@ -93,7 +94,7 @@ internal/
 }
 ```
 
-- **全局环境变量覆盖**：`FUGA_SERVE_TOKEN`、`FUGA_FEISHU_APP_ID`、`FUGA_FEISHU_APP_SECRET`、`FUGA_FEISHU_NOTIFY_CHAT_ID`（仅全局生效，避免明文落盘敏感凭据）。
+- **全局环境变量覆盖与可信仓库白名单**：`FUGA_SERVE_TOKEN`、`FUGA_FEISHU_APP_ID`、`FUGA_FEISHU_APP_SECRET`、`FUGA_FEISHU_NOTIFY_CHAT_ID` 仅全局生效；`remote.allowed_repos` 将合法短别名（`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`，大小写不敏感去重）映射为本机已存在目录（支持 `~/` 展开），空即 Fail-Closed 拒绝一切远程建单，且严禁在项目级 `.fuga.json` 中声明（Q-008）。
 - **只读命令钩子（`hooks`）与 `HookEnv`**：每项含 `name`/`cmd`/`timeout_sec`（默认 30s，范围 1–120s）/`max_output_bytes`（默认 16 KiB，范围 256–65536B）/`on_error`（`warn`/`fail`），项目级列表整体覆盖全局同名列表。`pre_context` 在首个入口阶段执行一次并落盘至 `v<N>/hooks/pre_context/rendered.txt`，供 `design`/`design-review`/`dev`/`fix` 复用（入口阶段因输入变更失效时清空重采）；`pre_code_review` 每次新代码评审前执行并绑定 `checkpoint_sha`。`fuga init --env KEY=VAL` 持久化于 `state.json`（仅允许 `^[A-Z][A-Z0-9_]{0,63}$` 且禁止覆盖 `PATH`、`HOME`、`FUGA_SERVE_*`、`FUGA_FEISHU_*` 及引擎内置 `FUGA_*` 变量）。钩子执行前后核对工作区一致性，发现修改则丢弃输出并按原工作区是否干净决定还原或暂停。
 - **`task.md` 初始模板**（`fuga init` 生成，其中 `## Verification Command` 独立参与 `test_cmd_hash`，其余正文参与 `task_spec_hash`）：
 
@@ -292,15 +293,16 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | `GET /login` / `POST /login` / `POST /logout` | 非回环会话登录 | Token 换取 `HttpOnly; SameSite=Strict` Cookie 会话（常量时间比对） |
 | `GET /` / `GET /tasks/{id}` | 非回环需认证 | SSR HTML 任务列表页与详情页（含 SSE 实时时间线与受控操作表单） |
 | `GET /api/tasks` / `GET /api/tasks/{id}` | 非回环需认证 | JSON 列表与详情（原样 `state`、`active_reviews`、`delivery_markdown`、`active_job`） |
+| `POST /api/tasks` | 非回环需认证 + 本机写 CSRF | `{repo_alias, base_ref?, template?, enable_design?, pause_after_design?, goal, test_cmd?, hook_env?}` → 仅接受 `remote.allowed_repos` 已注册别名，同步 `engine.Init` 并异步启动 `engine.Run`（`150ms` 预检），返回 `202 Accepted` |
 | `GET /api/tasks/{id}/events` | 非回环需认证 | `?after_seq=<N>` 返回 JSON 数组；`Accept: text/event-stream` 返回 SSE 流（支持 `Last-Event-ID`，30s `: ping` 心跳） |
 | `POST /api/tasks/{id}/ignore` | 非回环需认证 + 本机写 CSRF | `{finding_id, reason, report?}` → 同步调用 `engine.Ignore` |
 | `POST /api/tasks/{id}/export` | 非回环需认证 + 本机写 CSRF | `{force?}` → 同步调用 `engine.Export` |
 | `POST /api/tasks/{id}/resume` | 非回环需认证 + 本机写 CSRF | `{from?}` → 前置锁/守卫预检 → 异步派发 `engine.Resume`，返回 `202 Accepted` |
 
 ### 7.3 按 `orig_repo` 动态构造 Engine、异步执行与优雅停机
-- 长生命周期的 `fuga serve` 不持有静态 `Provider` 单例：写操作先读 `st.OrigRepo`，再加载 `<origRepo>/.fuga.json`（强制锁定 `RunsRoot`、禁止项目覆盖 `remote`）构造专属 `Engine`。
-- **`JobManager`**：同任务并发 `resume` 返回 `409`；触发后等待短暂预检窗口（`150ms`），即时锁冲突/守卫/参数错误同步返回精确状态码，通过前置守卫即返回 `202 Accepted`；同时通过 `Go` / WaitGroup 跟踪后台异步导出任务。
-- **优雅停机（`SIGINT`/`SIGTERM`）**：先 `httpServer.Shutdown` 并关闭飞书长连接，再取消所有活跃 `resume` 并等待子进程组完成 `TerminateProcessGroup` 落盘及在途异步导出完成后退出。
+- 长生命周期的 `fuga serve` 不持有静态 `Provider` 单例：写操作（含 `CreateAndStart` 与 `StartResume`）按仓库路径加载 `<origRepo>/.fuga.json`（强制锁定 `RunsRoot`、禁止项目覆盖 `remote`）构造专属 `Engine`；`CreateAndStart` 仅接受 `remote.allowed_repos` 已注册别名，自动生成 `<alias>-YYYYMMDD-HHMMSS`（同秒碰撞追 `-01`/`-02`）任务 ID，同步执行 `engine.Init` 后立即将 `engine.Run` 纳入 `JobManager` 异步执行。
+- **`JobManager`**：同任务并发 `resume` 返回 `409`；触发 `Run` / `Resume` 后等待短暂预检窗口（`150ms`），即时锁冲突/守卫/参数错误同步返回精确状态码，通过前置守卫即返回 `202 Accepted`；同时通过 `Go` / WaitGroup 跟踪后台异步导出与慢建单回调任务。
+- **优雅停机（`SIGINT`/`SIGTERM`）**：先 `httpServer.Shutdown` 并关闭飞书长连接，再取消所有活跃 `run`/`resume` 并等待子进程组完成 `TerminateProcessGroup` 落盘及在途异步回调任务完成后退出。
 
 ### 7.4 `EngineError.Code` → HTTP 状态码映射
 
@@ -328,19 +330,25 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | `CandidateAvailable && (TaskStatus != COMPLETED \|\| QualityStatus ∈ {FAILED, PENDING})` | **强制导出（--force）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
 | `TaskStatus == RUNNING` | 不渲染写按钮 | — |
 
-- 所有按钮 `value` 使用扁平字符串 KV：`{"fuga_action":"resume|export","task_id":"...","transition_seq":"<N>","force":"true|false"}`。阻塞卡片正文保留 `finding_id` 与 `--report <attempt_id>` 以便使用文本 `ignore` 指令。
+- 所有按钮与表单提交按钮 `value` 使用扁平字符串 KV：
+  - 任务按钮：`{"fuga_action":"resume|export","task_id":"...","transition_seq":"<N>","force":"true|false"}`；
+  - 新建任务表单卡片（`BuildCreateTaskCard`，`fuga_create_form`）：包含 `repo_alias`（单仓自动预选）、`mode`（`feature` / `feature_design` / `bug`）、`goal`、`target_files` 与提交按钮（`{"fuga_action":"create_task"}`）；
+  - 阻塞卡片内嵌忽略表单（`fuga_ignore_form`）：当 `actionNote == ""`、`len(Blocking) > 0` 且 `TaskStatus != "RUNNING"` 时，在按钮行下方渲染 `hr` 与 `form`，含 `finding_target`（值 `attempt_id|finding_id`，单条阻塞自动预选）、`reason` 与提交按钮（`{"fuga_action":"ignore","task_id":"...","transition_seq":"<N>"}`）；原正文仍保留 `finding_id` 与 `attempt_id` 兼容文本 `ignore`。
 
 ### 8.2 入站文本指令与卡片回调安全链
-同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中同时挂载 `OnP2MessageReceiveV1` 与 `OnP2CardActionTrigger`：
+同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中同时挂载 `OnP2MessageReceiveV1` 与 `OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）：
 
 1. **统一安全守卫顺序**：
    - `HasProcessedEvent(event_id)` 幂等防重放预检；
-   - `allowed_open_ids` 白名单校验（**空即 Fail-Closed 全拒绝**，含只读 `list`/`status`）；
+   - `allowed_open_ids` 白名单校验（**空即 Fail-Closed 全拒绝**，含只读 `list`/`status`/`repos` 与 `new`）；
    - 可选 `allowed_chat_ids` 会话校验（未授权点击仅返错误 `Toast`、**不改原卡片、不泄密**，并在本地 `slog` 打印 `open_id`/`chat_id` 便于首次配置白名单）；
-   - （卡片回调额外）比对 `state.json` 的 `TransitionSeq`：若 `current.TransitionSeq != cardSeq`，**不执行写操作**，返回过期 `Toast` 并同步回刷原卡片移除按钮；
+   - （`resume`/`export`/`ignore` 卡片回调）比对 `state.json` 的 `TransitionSeq`：若 `current.TransitionSeq != cardSeq`，**不执行写操作**，返回过期 `Toast` 并同步回刷原卡片移除按钮与表单；
+   - （`create_task`/`ignore` 表单回调）必填项校验前置在 `ClaimEvent` 之前，缺失仅返警告 `Toast`、不消费 `event_id` 也不替换卡片，允许用户补填后原地重试；
    - `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` 后再执行业务动作。
-2. **文本指令集**：`list`、`status <task-id>`、`resume <task-id> [--from <stage>]`、`ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]`、`export <task-id> [--force]`。
-3. **卡片回调 3 秒超时兜底（`CardActionHandler`）**：
+2. **文本指令集**：`new` / `新建`（回复新建任务表单卡片；`allowed_repos` 为空则提示配置）、`repos`（列出已注册别名）、`list`、`status <task-id>`、`resume <task-id> [--from <stage>]`、`ignore <task-id> <finding-id> --reason "<text>" [--report <attempt-id>]`、`export <task-id> [--force]`。
+3. **卡片回调 3 秒超时兜底与原地刷新（`CardActionHandler`）**：
+   - `create_task`：在受管异步 goroutine 中调用 `CreateAndStart`，复用 `1500ms` 同步窗口 + `PatchCard` / `SendText` 降级回刷模式；快速完成同步替换为结果卡片（移除表单），超时未完先替换为初始化中状态卡片防连点，完成后异步调用 `Im.Message.Patch` 回刷结果卡片（Patch 失败则降级补发文本消息）；同步窗口内失败仅返错误 `Toast` 保留表单内容便于修正；
+   - `ignore`：同步调用 `Ignore` 后重读任务详情原地刷新原卡片——仍有阻塞项时更新为最新 `transition_seq` 与剩余下拉项，全部清空时自动去掉忽略表单并保留最新 `transition_seq` 的一键 `Resume` 按钮；
    - `resume`：同步完成 `StartResume` 前置校验，返回 `Toast` 并回刷原卡片（移除按钮、附加结果 note）；
    - `export`：在受管异步 goroutine（随 `SIGTERM` 优雅等待）中执行，回调主路径等待 `1500ms` 同步窗口（互斥锁协调切换防止边界竞态）：窗口内完成则直接返回终态 `Toast` + 更新卡片；超时未完先返回「已受理导出」`Toast` 与进行中卡片，后台完成后异步调用 `Im.Message.Patch` 回刷原卡片（Patch 失败则降级补发文本结果消息）。
 

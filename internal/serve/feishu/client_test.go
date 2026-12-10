@@ -319,3 +319,155 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildCreateTaskCardFormStructure(t *testing.T) {
+	t.Run("single alias pre-selects initial_option", func(t *testing.T) {
+		raw, err := BuildCreateTaskCard([]string{"fuga"})
+		if err != nil {
+			t.Fatalf("BuildCreateTaskCard: %v", err)
+		}
+		var card map[string]any
+		if err := json.Unmarshal([]byte(raw), &card); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		elements := card["elements"].([]any)
+		if len(elements) != 1 {
+			t.Fatalf("expected 1 root form element, got %d", len(elements))
+		}
+		form := elements[0].(map[string]any)
+		if form["tag"] != "form" || form["name"] != "fuga_create_form" {
+			t.Fatalf("unexpected form container: %+v", form)
+		}
+		formEls := form["elements"].([]any)
+		byName := map[string]map[string]any{}
+		for _, rawEl := range formEls {
+			el := rawEl.(map[string]any)
+			if name, ok := el["name"].(string); ok {
+				byName[name] = el
+			}
+		}
+		for _, want := range []string{"repo_alias", "mode", "goal", "target_files", "submit_create"} {
+			if _, ok := byName[want]; !ok {
+				t.Errorf("create form missing field %q", want)
+			}
+		}
+		if byName["repo_alias"]["initial_option"] != "fuga" {
+			t.Errorf("single alias should set initial_option=fuga, got %v", byName["repo_alias"]["initial_option"])
+		}
+		if byName["mode"]["initial_option"] != "feature" {
+			t.Errorf("mode initial_option = %v, want feature", byName["mode"]["initial_option"])
+		}
+		btn := byName["submit_create"]
+		if btn["action_type"] != "form_submit" {
+			t.Errorf("submit button action_type = %v, want form_submit", btn["action_type"])
+		}
+		val := btn["value"].(map[string]any)
+		if val["fuga_action"] != "create_task" {
+			t.Errorf("submit button value = %+v, want fuga_action=create_task", val)
+		}
+	})
+
+	t.Run("multiple aliases omit initial_option", func(t *testing.T) {
+		raw, err := BuildCreateTaskCard([]string{"alpha", "beta"})
+		if err != nil {
+			t.Fatalf("BuildCreateTaskCard: %v", err)
+		}
+		var card map[string]any
+		_ = json.Unmarshal([]byte(raw), &card)
+		form := card["elements"].([]any)[0].(map[string]any)
+		repoSel := form["elements"].([]any)[0].(map[string]any)
+		if _, hasInit := repoSel["initial_option"]; hasInit {
+			t.Errorf("multiple aliases should not pre-select initial_option, got %v", repoSel["initial_option"])
+		}
+		opts := repoSel["options"].([]any)
+		if len(opts) != 2 {
+			t.Fatalf("expected 2 repo options, got %d", len(opts))
+		}
+	})
+}
+
+func TestBuildCardObjectIgnoreBlockingForm(t *testing.T) {
+	findForm := func(card map[string]any) map[string]any {
+		raw, _ := json.Marshal(card)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		for _, rawEl := range decoded["elements"].([]any) {
+			el := rawEl.(map[string]any)
+			if el["tag"] == "form" {
+				return el
+			}
+		}
+		return nil
+	}
+
+	t.Run("single blocking item renders fuga_ignore_form with initial_option", func(t *testing.T) {
+		n := serve.Notification{
+			TaskID:        "t-blk",
+			TransitionSeq: 12,
+			TaskStatus:    "WAITING_USER",
+			Blocking: []serve.BlockingItem{
+				{AttemptID: "att-3", FindingID: "F-001", Severity: "HIGH", Claim: strings.Repeat("长文本", 20)},
+			},
+		}
+		form := findForm(BuildCardObject(n, ""))
+		if form == nil || form["name"] != "fuga_ignore_form" {
+			t.Fatalf("expected fuga_ignore_form, got %+v", form)
+		}
+		els := form["elements"].([]any)
+		sel := els[0].(map[string]any)
+		if sel["name"] != "finding_target" || sel["initial_option"] != "att-3|F-001" {
+			t.Errorf("unexpected finding_target select: %+v", sel)
+		}
+		opt := sel["options"].([]any)[0].(map[string]any)
+		if opt["value"] != "att-3|F-001" {
+			t.Errorf("unexpected option value: %+v", opt)
+		}
+		label := opt["text"].(map[string]any)["content"].(string)
+		if !strings.HasPrefix(label, "[HIGH] F-001: ") || !strings.HasSuffix(label, "…") {
+			t.Errorf("expected truncated claim label, got %q", label)
+		}
+		btn := els[2].(map[string]any)
+		val := btn["value"].(map[string]any)
+		if btn["action_type"] != "form_submit" || val["fuga_action"] != "ignore" || val["task_id"] != "t-blk" || val["transition_seq"] != "12" {
+			t.Errorf("unexpected ignore submit button: %+v", btn)
+		}
+	})
+
+	t.Run("multiple blocking items omit initial_option", func(t *testing.T) {
+		n := serve.Notification{
+			TaskID:        "t-blk2",
+			TransitionSeq: 4,
+			TaskStatus:    "WAITING_USER",
+			Blocking: []serve.BlockingItem{
+				{AttemptID: "att-1", FindingID: "F-001", Severity: "HIGH", Claim: "first"},
+				{AttemptID: "att-1", FindingID: "F-002", Severity: "CRITICAL", Claim: "second"},
+			},
+		}
+		form := findForm(BuildCardObject(n, ""))
+		if form == nil {
+			t.Fatalf("expected fuga_ignore_form")
+		}
+		sel := form["elements"].([]any)[0].(map[string]any)
+		if _, hasInit := sel["initial_option"]; hasInit {
+			t.Errorf("multiple blocking items should omit initial_option")
+		}
+	})
+
+	t.Run("no blocking items, RUNNING, or non-empty actionNote omit form", func(t *testing.T) {
+		if f := findForm(BuildCardObject(serve.Notification{TaskID: "t1", TaskStatus: "WAITING_USER"}, "")); f != nil {
+			t.Errorf("card without blocking items should not render form: %+v", f)
+		}
+		withBlocking := serve.Notification{
+			TaskID:     "t1",
+			TaskStatus: "WAITING_USER",
+			Blocking:   []serve.BlockingItem{{AttemptID: "a1", FindingID: "F-1", Severity: "HIGH", Claim: "x"}},
+		}
+		if f := findForm(BuildCardObject(withBlocking, "操作已完成")); f != nil {
+			t.Errorf("resolved card with actionNote must not render form: %+v", f)
+		}
+		withBlocking.TaskStatus = "RUNNING"
+		if f := findForm(BuildCardObject(withBlocking, "")); f != nil {
+			t.Errorf("RUNNING card must not render ignore form: %+v", f)
+		}
+	})
+}

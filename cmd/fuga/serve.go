@@ -144,6 +144,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			actions,
 			feishu.NewSDKReplyFunc(sdkClient),
 		)
+		cmdHandler.SetCardReply(feishu.NewSDKReplyCardFunc(sdkClient))
 		cardHandler := feishu.NewCardActionHandler(
 			cmdCfg,
 			srv.Watcher(),

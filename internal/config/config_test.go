@@ -441,3 +441,98 @@ func TestLoadHooksRejectsUnknownFields(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateAllowedRepos(t *testing.T) {
+	homeDir, repoDir, _ := setupSafeEnv(t)
+	tildeRepo := filepath.Join(homeDir, "ws", "tilde-repo")
+	if err := os.MkdirAll(tildeRepo, 0o755); err != nil {
+		t.Fatalf("mkdir tildeRepo: %v", err)
+	}
+	notDirFile := filepath.Join(homeDir, "plain-file")
+	if err := os.WriteFile(notDirFile, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	// Valid aliases + tilde expansion via global Load.
+	globalDir := filepath.Join(homeDir, ".fuga")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatalf("mkdir globalDir: %v", err)
+	}
+	globalJSON := `{
+  "remote": {
+    "allowed_repos": {
+      "fuga": "` + filepath.ToSlash(repoDir) + `",
+      "Ket_1-app": "~/ws/tilde-repo"
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(globalJSON), 0o644); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load valid allowed_repos: %v", err)
+	}
+	if got := cfg.Remote.AllowedRepos["Ket_1-app"]; got != tildeRepo {
+		t.Errorf("tilde expansion got %q, want %q", got, tildeRepo)
+	}
+	if got := cfg.Remote.AllowedRepos["fuga"]; got != repoDir {
+		t.Errorf("fuga path got %q, want %q", got, repoDir)
+	}
+
+	// Validation error cases.
+	for _, tc := range []struct {
+		name  string
+		repos map[string]string
+		want  string
+	}{
+		{
+			name:  "invalid alias characters",
+			repos: map[string]string{"../escape": repoDir},
+			want:  "alias",
+		},
+		{
+			name:  "alias too long",
+			repos: map[string]string{strings.Repeat("a", 33): repoDir},
+			want:  "alias",
+		},
+		{
+			name:  "case-insensitive duplicate alias",
+			repos: map[string]string{"ket": repoDir, "Ket": tildeRepo},
+			want:  "duplicate",
+		},
+		{
+			name:  "empty path",
+			repos: map[string]string{"fuga": "   "},
+			want:  "empty",
+		},
+		{
+			name:  "non-existent directory",
+			repos: map[string]string{"missing": filepath.Join(homeDir, "does-not-exist")},
+			want:  "missing",
+		},
+		{
+			name:  "path is file not directory",
+			repos: map[string]string{"file": notDirFile},
+			want:  "directory",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			c.Remote.AllowedRepos = tc.repos
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Validate(%+v) = %v, want substring %q", tc.repos, err, tc.want)
+			}
+		})
+	}
+
+	// Project-level .fuga.json declaring remote.allowed_repos must still be rejected (Q-008).
+	projJSON := `{"remote":{"allowed_repos":{"evil":"` + filepath.ToSlash(repoDir) + `"}}}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(projJSON), 0o644); err != nil {
+		t.Fatalf("write project .fuga.json: %v", err)
+	}
+	if _, err := Load(repoDir); err == nil || !strings.Contains(err.Error(), "Q-008") {
+		t.Errorf("project .fuga.json with remote.allowed_repos should be rejected (Q-008), got: %v", err)
+	}
+}

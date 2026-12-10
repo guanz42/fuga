@@ -158,6 +158,7 @@ fuga resume <task-id>
   "remote": {
     "listen_addr": "127.0.0.1:7788",
     "poll_interval_ms": 1000,
+    "allowed_repos": {},
     "feishu": {
       "enabled": false,
       "app_id": "",
@@ -185,7 +186,7 @@ fuga resume <task-id>
 | `dev_provider` | `codex` | 开发/设计后端配置；`model` 留空时自动探测并冻结实际模型 |
 | `review_provider` | `claude` | 只读评审后端配置；默认禁用 `Edit,Write,Bash` |
 | `hooks` | `{}` | 只读命令钩子配置（`pre_context` / `pre_code_review`），详见 §3.3 |
-| `remote` | 见上 | `fuga serve` 与飞书配置，**仅允许在全局 `~/.fuga/config.json` 中配置** |
+| `remote` | 见上 | `fuga serve` 与飞书配置（含 `remote.allowed_repos` 可信仓库别名白名单），**仅允许在全局 `~/.fuga/config.json` 中配置** |
 
 ### 3.3 项目级 `<repo>/.fuga.json`
 
@@ -417,10 +418,13 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
 
 #### 第二步：配置全局 `~/.fuga/config.json` 与获取白名单 ID
 
-1. 先填入 `app_id`、`app_secret`（或通过 `FUGA_FEISHU_APP_ID` / `FUGA_FEISHU_APP_SECRET` 环境变量注入），将 `enabled` 设为 `true`，启动 `fuga serve`：
+1. 先填入 `app_id`、`app_secret`（或通过 `FUGA_FEISHU_APP_ID` / `FUGA_FEISHU_APP_SECRET` 环境变量注入），将 `enabled` 设为 `true`，按需配置 `remote.allowed_repos`（移动端远程建单的本机仓库白名单映射，键为短别名，值为绝对路径或 `~/` 路径），然后启动 `fuga serve`：
    ```json
    {
      "remote": {
+       "allowed_repos": {
+         "fuga": "~/workspace/fuga"
+       },
        "feishu": {
          "enabled": true,
          "app_id": "cli_xxxxxxxx",
@@ -436,21 +440,28 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
 2. 在飞书里给机器人发送任意一条消息（例如 `list`）。由于白名单尚未配置，机器人会安全拒绝并在 **`fuga serve` 的本地终端日志**中打印你的 `open_id` 与 `chat_id`（不会泄露到群聊）。
 3. 将终端打印的 `open_id` 填入 `allowed_open_ids`，将目标会话的 `chat_id` 填入 `notify_chat_id`（如需限定仅在指定会话响应指令，也可填入 `allowed_chat_ids`），重启 `fuga serve` 即可生效。
 
-### 6.4 飞书交互卡片按钮与文本指令
+### 6.4 飞书交互卡片表单、按钮与文本指令
 
-任务到达阻塞（`WAITING_USER`）、阶段完成或终态（`COMPLETED` / `FAILED`）时，飞书机器人会自动推送结构化卡片：
+移动端可在飞书内全程免敲复杂 CLI 参数完成建单、忽略阻塞项、恢复与导出：
 
-- **交互卡片按钮（一键遥控）**：
+- **新建任务表单卡片**：
+  - 向机器人发送 `new` 或 `新建`，机器人会回复交互表单卡片（`fuga_create_form`），可点选全局 `remote.allowed_repos` 已注册的仓库别名（单仓库自动预选）、流程模板（标准 Feature / Feature + 设计评审 / Bug 修复）、输入任务目标（支持手机语音转文字）及可选涉及路径（写入 `FUGA_TARGET_FILES` 供 `hooks` 消费）。
+  - 提交后立即初始化隔离副本并后台启动 `fuga run`，原卡片自动替换为结果卡片（大仓克隆超过 `1500ms` 时先展示初始化中卡片，完成后异步回刷，失败降级文本提示）。
+  - 若 `remote.allowed_repos` 未配置，默认 Fail-Closed 拒绝远程建单并提示在全局 `~/.fuga/config.json` 配置。
+- **通知卡片按钮与内嵌「忽略阻塞项」表单**：
   - `WAITING_USER` / `FAILED` 态：显示 **恢复任务（Resume）** 按钮。
+  - 存在阻塞 Finding 且非 `RUNNING` 态：卡片底部内嵌 **忽略阻塞项表单**（`fuga_ignore_form`，单阻塞项自动预选），点选 Finding 并填写忽略原因提交后，原卡片原地刷新最新状态序号与剩余阻塞项；全部忽略后表单自动消失，可直接点击原卡片的 **恢复任务（Resume）** 继续推进。
   - 存在候选快照且已通过（`COMPLETED` + `PASSED` / `ACCEPTED_WITH_RISKS`）：显示 **导出补丁（Export）** 按钮。
   - 存在候选快照但质量未通过/未完成：显示 **强制导出（--force）** 红色按钮，点击会弹出飞书原生二次确认框。
-  - `RUNNING` 态：不显示写按钮。
-  - **防误触保护**：每张卡片绑定发卡时的状态序号，若任务已继续推进，再点击历史旧卡片会自动拦截、弹过期 Toast 并移除旧卡片按钮。
+  - `RUNNING` 态：不显示写按钮与忽略表单。
+  - **防误触保护**：每张卡片绑定发卡时的状态序号，若任务已继续推进，再点击历史旧卡片按钮或提交旧卡忽略表单都会自动拦截、弹过期 Toast 并移除旧卡片控件。
 - **飞书文本指令**（私聊直接发，群聊可 `@机器人`，可选带 `fuga` 前缀）：
 
 | 指令 | 作用 |
 | :--- | :--- |
 | `help` | 查看指令帮助 |
+| `new` / `新建` | 弹出新建任务交互表单卡片 |
+| `repos` | 查看 `remote.allowed_repos` 已注册仓库别名 |
 | `list` | 列出当前所有任务状态摘要 |
 | `status <task-id>` | 查看单任务状态、预算与阻塞 `finding_id` / `attempt_id` |
 | `resume <task-id> [--from <stage>]` | 异步恢复任务（秒回已受理；并发锁冲突返回拦截提示） |

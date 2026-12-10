@@ -15,12 +15,14 @@ import (
 	"fuga/internal/engine"
 	"fuga/internal/serve"
 	"fuga/internal/state"
+	"fuga/internal/validator"
 )
 
 type slowExportCommandService struct {
 	fakeCommandService
 	exportDelay time.Duration
 	exportBlock chan struct{}
+	createBlock chan struct{}
 }
 
 func (s *slowExportCommandService) Export(taskID string, force bool) (engine.ExportResult, error) {
@@ -30,6 +32,13 @@ func (s *slowExportCommandService) Export(taskID string, force bool) (engine.Exp
 		time.Sleep(s.exportDelay)
 	}
 	return s.fakeCommandService.Export(taskID, force)
+}
+
+func (s *slowExportCommandService) CreateAndStart(req serve.CreateTaskRequest) (state.TaskState, error) {
+	if s.createBlock != nil {
+		<-s.createBlock
+	}
+	return s.fakeCommandService.CreateAndStart(req)
 }
 
 func sampleDetail(taskID string, seq int64) serve.TaskDetail {
@@ -280,5 +289,289 @@ func TestHandleSDKCardActionWireMapping(t *testing.T) {
 	}
 	if resp.Card == nil || resp.Card.Type != "raw" || resp.Card.Data == nil {
 		t.Fatalf("expected raw updated card in SDK response: %+v", resp.Card)
+	}
+
+	// Verify FormValue extraction from SDK CallBackAction.
+	formEv := &callback.CardActionTriggerEvent{
+		EventV2Base: &larkevent.EventV2Base{
+			Header: &larkevent.EventHeader{EventID: "ev-wire-form"},
+		},
+		Event: &callback.CardActionTriggerRequest{
+			Operator: &callback.Operator{OpenID: "ou_owner"},
+			Context:  &callback.Context{OpenMessageID: "om_f", OpenChatID: "oc_w"},
+			Action: &callback.CallBackAction{
+				Value: map[string]any{"fuga_action": "create_task"},
+				FormValue: map[string]any{
+					"repo_alias":   "fuga",
+					"mode":         "feature_design",
+					"goal":         "wire form value",
+					"target_files": "internal/serve/**",
+				},
+			},
+		},
+	}
+	formResp := handleSDKCardAction(context.Background(), ch, formEv)
+	if formResp == nil || formResp.Toast == nil || formResp.Toast.Type != "success" {
+		t.Fatalf("expected success for create_task wire mapping, got %+v", formResp)
+	}
+	if svc.createCalls != 1 || svc.lastCreate.RepoAlias != "fuga" || !svc.lastCreate.EnableDesign ||
+		svc.lastCreate.HookEnv["FUGA_TARGET_FILES"] != "internal/serve/**" {
+		t.Fatalf("unexpected mapped CreateTaskRequest: calls=%d %+v", svc.createCalls, svc.lastCreate)
+	}
+}
+
+func TestCardActionCreateTaskValidationSyncAsyncAndAuth(t *testing.T) {
+	dir := t.TempDir()
+	w := serve.NewWatcher(filepath.Join(dir, "runs"), filepath.Join(dir, "serve-state.json"), time.Hour, nil, nil)
+	if err := w.LoadCursor(); err != nil {
+		t.Fatalf("LoadCursor: %v", err)
+	}
+
+	svc := &fakeCommandService{
+		createState: state.TaskState{TaskID: "fuga-20261210-100000", Template: "feature"},
+	}
+
+	// 1. Unauthorized user Fail-Closed.
+	hAuth := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, CardActionOptions{
+		ConsoleBaseURL: "https://fuga.ts.net",
+		ExportSyncWait: 300 * time.Millisecond,
+	})
+	unauth := hAuth.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ct-unauth",
+		OperatorOpenID: "ou_stranger",
+		OpenChatID:     "oc_1",
+		Value:          map[string]string{"fuga_action": "create_task"},
+		FormValue:      map[string]string{"repo_alias": "fuga", "goal": "hack"},
+	})
+	if unauth.Toast == nil || unauth.Toast.Type != "error" || unauth.UpdatedCard != nil || svc.createCalls != 0 {
+		t.Fatalf("unauthorized create_task unexpected: %+v calls=%d", unauth, svc.createCalls)
+	}
+
+	// 2. Missing required fields returns warning and MUST NOT claim event_id.
+	missing := hAuth.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ct-retry",
+		OperatorOpenID: "ou_owner",
+		OpenChatID:     "oc_1",
+		Value:          map[string]string{"fuga_action": "create_task"},
+		FormValue:      map[string]string{"repo_alias": "fuga", "goal": "   "},
+	})
+	if missing.Toast == nil || missing.Toast.Type != "warning" || missing.UpdatedCard != nil {
+		t.Fatalf("missing goal expected warning without card replacement, got %+v", missing)
+	}
+	if w.HasProcessedEvent("ev-ct-retry") {
+		t.Fatalf("missing required fields must not claim event_id")
+	}
+
+	// 3. Re-submitting with same event_id after filling required fields succeeds synchronously and replaces card.
+	okRes := hAuth.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ct-retry",
+		OperatorOpenID: "ou_owner",
+		OpenChatID:     "oc_1",
+		Value:          map[string]string{"fuga_action": "create_task"},
+		FormValue:      map[string]string{"repo_alias": "fuga", "mode": "bug", "goal": "fix crash"},
+	})
+	if okRes.Toast == nil || okRes.Toast.Type != "success" || okRes.UpdatedCard == nil {
+		t.Fatalf("fast create_task expected success + UpdatedCard, got %+v", okRes)
+	}
+	if svc.createCalls != 1 || svc.lastCreate.Template != "bug" || svc.lastCreate.EnableDesign {
+		t.Fatalf("unexpected create call: calls=%d req=%+v", svc.createCalls, svc.lastCreate)
+	}
+	for _, el := range okRes.UpdatedCard["elements"].([]map[string]any) {
+		if el["tag"] == "form" {
+			t.Fatalf("result card must remove form container")
+		}
+	}
+
+	// 4. Slow create_task exceeding syncWait locks card, then PatchCard -> fallback SendText on patch failure.
+	block := make(chan struct{})
+	slowSvc := &slowExportCommandService{
+		fakeCommandService: fakeCommandService{
+			createState: state.TaskState{TaskID: "fuga-20261210-100001", Template: "feature"},
+		},
+		createBlock: block,
+	}
+	jm := serve.NewJobManager()
+	var mu sync.Mutex
+	var patchedID, fallbackChat, fallbackText string
+	doneFallback := make(chan struct{})
+	hSlow := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, nil, slowSvc, CardActionOptions{
+		ConsoleBaseURL: "https://fuga.ts.net",
+		ExportSyncWait: 30 * time.Millisecond,
+		Tracker:        jm,
+		PatchCard: func(_ context.Context, msgID, _ string) error {
+			mu.Lock()
+			patchedID = msgID
+			mu.Unlock()
+			return errors.New("patch expired")
+		},
+		SendText: func(_ context.Context, chatID, text string) error {
+			mu.Lock()
+			fallbackChat = chatID
+			fallbackText = text
+			mu.Unlock()
+			close(doneFallback)
+			return nil
+		},
+	})
+	slowRes := hSlow.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ct-slow",
+		OpenMessageID:  "om_ct_slow",
+		OpenChatID:     "oc_ct_slow",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "create_task"},
+		FormValue:      map[string]string{"repo_alias": "fuga", "mode": "feature", "goal": "large clone"},
+	})
+	if slowRes.Toast == nil || slowRes.Toast.Type != "info" || slowRes.UpdatedCard == nil {
+		t.Fatalf("slow create_task expected info toast + pending card, got %+v", slowRes)
+	}
+	for _, el := range slowRes.UpdatedCard["elements"].([]map[string]any) {
+		if el["tag"] == "form" {
+			t.Fatalf("pending create_task card must remove form container to prevent duplicate submits")
+		}
+	}
+	close(block)
+	if err := jm.CancelAllAndWait(3 * time.Second); err != nil {
+		t.Fatalf("CancelAllAndWait: %v", err)
+	}
+	select {
+	case <-doneFallback:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("fallback text not sent after failed async create_task patch")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if patchedID != "om_ct_slow" {
+		t.Errorf("patchedID = %q, want om_ct_slow", patchedID)
+	}
+	if fallbackChat != "oc_ct_slow" || !strings.Contains(fallbackText, "fuga-20261210-100001") {
+		t.Errorf("unexpected fallback text: chat=%q text=%q", fallbackChat, fallbackText)
+	}
+}
+
+func TestCardActionIgnoreFormLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	w := serve.NewWatcher(filepath.Join(dir, "runs"), filepath.Join(dir, "serve-state.json"), time.Hour, nil, nil)
+	if err := w.LoadCursor(); err != nil {
+		t.Fatalf("LoadCursor: %v", err)
+	}
+
+	curSeq := int64(5)
+	findings := []serve.FindingView{
+		{ID: "F-001", Severity: "HIGH", Disposition: validator.StatusOpen, Claim: "first issue"},
+		{ID: "F-002", Severity: "CRITICAL", Disposition: validator.StatusOpen, Claim: "second issue"},
+	}
+
+	svc := &fakeCommandService{}
+	svc.detailFn = func(taskID string) (serve.TaskDetail, error) {
+		d := sampleDetail(taskID, curSeq)
+		fCopy := append([]serve.FindingView(nil), findings...)
+		d.ActiveReviews = []serve.ReviewView{{
+			Stage:     state.StageReview,
+			AttemptID: "att-9",
+			Findings:  fCopy,
+		}}
+		return d, nil
+	}
+	svc.onIgnore = func(_, _, findingID, _ string) {
+		curSeq++
+		for i := range findings {
+			if findings[i].ID == findingID {
+				findings[i].Disposition = validator.StatusIgnored
+			}
+		}
+	}
+
+	h := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, CardActionOptions{})
+
+	// 1. Stale transition_seq is rejected and removes buttons & form.
+	stale := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ig-stale",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "ignore", "task_id": "t1", "transition_seq": "4"},
+		FormValue:      map[string]string{"finding_target": "att-9|F-001", "reason": "false positive"},
+	})
+	if stale.Toast == nil || stale.Toast.Type != "warning" || svc.ignoreCalls != 0 {
+		t.Fatalf("stale ignore unexpected: %+v calls=%d", stale, svc.ignoreCalls)
+	}
+	for _, el := range stale.UpdatedCard["elements"].([]map[string]any) {
+		if el["tag"] == "form" || el["tag"] == "action" {
+			t.Fatalf("stale ignore card must remove form and action buttons")
+		}
+	}
+
+	// 2. Empty reason returns warning and does NOT consume event_id.
+	emptyReason := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ig-1",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "ignore", "task_id": "t1", "transition_seq": "5"},
+		FormValue:      map[string]string{"finding_target": "att-9|F-001", "reason": "   "},
+	})
+	if emptyReason.Toast == nil || emptyReason.Toast.Type != "warning" || emptyReason.UpdatedCard != nil {
+		t.Fatalf("empty reason expected warning without card replacement, got %+v", emptyReason)
+	}
+	if w.HasProcessedEvent("ev-ig-1") {
+		t.Fatalf("empty reason must not claim event_id")
+	}
+
+	// 3. Ignoring first of two blocking findings refreshes card with new seq=6 and remaining F-002 form.
+	first := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ig-1",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "ignore", "task_id": "t1", "transition_seq": "5"},
+		FormValue:      map[string]string{"finding_target": "att-9|F-001", "reason": "verified false positive"},
+	})
+	if first.Toast == nil || first.Toast.Type != "success" || !strings.Contains(first.Toast.Content, "剩余 1 条") {
+		t.Fatalf("first ignore toast unexpected: %+v", first.Toast)
+	}
+	if svc.ignoreCalls != 1 || svc.lastIgnore.reportID != "att-9" || svc.lastIgnore.findingID != "F-001" {
+		t.Fatalf("unexpected ignore call: %+v", svc.lastIgnore)
+	}
+	var refreshedForm map[string]any
+	for _, el := range first.UpdatedCard["elements"].([]map[string]any) {
+		if el["tag"] == "form" {
+			refreshedForm = el
+		}
+	}
+	if refreshedForm == nil {
+		t.Fatalf("expected refreshed ignore form when 1 blocking finding remains")
+	}
+	formEls := refreshedForm["elements"].([]map[string]any)
+	if formEls[0]["initial_option"] != "att-9|F-002" {
+		t.Errorf("remaining single finding should pre-select att-9|F-002, got %v", formEls[0]["initial_option"])
+	}
+	btnVal := formEls[2]["value"].(map[string]string)
+	if btnVal["transition_seq"] != "6" {
+		t.Errorf("refreshed form transition_seq = %q, want 6", btnVal["transition_seq"])
+	}
+
+	// 4. Ignoring the last blocking finding removes the form and retains Resume button with seq=7.
+	second := h.HandleCardAction(context.Background(), InboundCardAction{
+		EventID:        "ev-ig-2",
+		OperatorOpenID: "ou_owner",
+		Value:          map[string]string{"fuga_action": "ignore", "task_id": "t1", "transition_seq": "6"},
+		FormValue:      map[string]string{"finding_target": "att-9|F-002", "reason": "accepted risk"},
+	})
+	if second.Toast == nil || second.Toast.Type != "success" || !strings.Contains(second.Toast.Content, "已清空") {
+		t.Fatalf("last ignore toast unexpected: %+v", second.Toast)
+	}
+	var hasForm, hasResume bool
+	for _, el := range second.UpdatedCard["elements"].([]map[string]any) {
+		if el["tag"] == "form" {
+			hasForm = true
+		}
+		if el["tag"] == "action" {
+			for _, a := range el["actions"].([]map[string]any) {
+				v := a["value"].(map[string]string)
+				if v["fuga_action"] == "resume" && v["transition_seq"] == "7" {
+					hasResume = true
+				}
+			}
+		}
+	}
+	if hasForm {
+		t.Errorf("card after clearing all blocking findings must not retain ignore form")
+	}
+	if !hasResume {
+		t.Errorf("card after clearing all blocking findings must retain Resume button with transition_seq=7")
 	}
 }

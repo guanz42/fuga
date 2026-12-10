@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -36,9 +37,10 @@ type FeishuConfig struct {
 // the global ~/.fuga/config.json and environment variables; project-level .fuga.json is forbidden
 // from declaring a "remote" section (see Q-008).
 type RemoteConfig struct {
-	ListenAddr   string       `json:"listen_addr,omitempty"`
-	PollInterval int          `json:"poll_interval_ms,omitempty"`
-	Feishu       FeishuConfig `json:"feishu,omitempty"`
+	ListenAddr   string            `json:"listen_addr,omitempty"`
+	PollInterval int               `json:"poll_interval_ms,omitempty"`
+	AllowedRepos map[string]string `json:"allowed_repos,omitempty"`
+	Feishu       FeishuConfig      `json:"feishu,omitempty"`
 }
 
 // DefaultPollIntervalMS is the default watcher poll interval in milliseconds.
@@ -77,7 +79,10 @@ type partialHooksView struct {
 	PreCodeReview *[]HookSpec `json:"pre_code_review"`
 }
 
-var hookNameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+var (
+	hookNameRE  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	repoAliasRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`)
+)
 
 // Config holds merged Fuga settings from defaults, ~/.fuga/config.json, and <repo>/.fuga.json.
 type Config struct {
@@ -165,6 +170,11 @@ func loadFromPaths(homeDir, globalConfigPath, origRepo string) (Config, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
+	}
+	for alias, rawPath := range cfg.Remote.AllowedRepos {
+		if absPath, err := ExpandPath(rawPath); err == nil {
+			cfg.Remote.AllowedRepos[alias] = absPath
+		}
 	}
 
 	return cfg, nil
@@ -336,10 +346,73 @@ func (c Config) Validate() error {
 	if c.Remote.PollInterval != 0 && (c.Remote.PollInterval < MinPollIntervalMS || c.Remote.PollInterval > MaxPollIntervalMS) {
 		return fmt.Errorf("invalid remote.poll_interval_ms %d: must be within [%d, %d]", c.Remote.PollInterval, MinPollIntervalMS, MaxPollIntervalMS)
 	}
+	if err := validateAllowedRepos(c.Remote.AllowedRepos); err != nil {
+		return err
+	}
 	if err := validateHooks("pre_context", c.Hooks.PreContext); err != nil {
 		return err
 	}
 	return validateHooks("pre_code_review", c.Hooks.PreCodeReview)
+}
+
+func validateAllowedRepos(repos map[string]string) error {
+	if len(repos) == 0 {
+		return nil
+	}
+	aliases := make([]string, 0, len(repos))
+	for alias := range repos {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+
+	seen := make(map[string]string, len(aliases))
+	for _, alias := range aliases {
+		if !repoAliasRE.MatchString(alias) {
+			return fmt.Errorf("invalid remote.allowed_repos alias %q: must match %s", alias, repoAliasRE.String())
+		}
+		lower := strings.ToLower(alias)
+		if prev, dup := seen[lower]; dup {
+			return fmt.Errorf("duplicate remote.allowed_repos alias %q (conflicts with %q case-insensitively)", alias, prev)
+		}
+		seen[lower] = alias
+
+		absPath, err := ExpandPath(repos[alias])
+		if err != nil {
+			return fmt.Errorf("invalid remote.allowed_repos[%q]: %w", alias, err)
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return fmt.Errorf("invalid remote.allowed_repos[%q] path %q: %w", alias, absPath, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("invalid remote.allowed_repos[%q] path %q: must be a directory", alias, absPath)
+		}
+	}
+	return nil
+}
+
+// ExpandPath trims whitespace, expands a leading "~" or "~/", and returns a cleaned absolute path.
+func ExpandPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("path must not be empty")
+	}
+	expanded := trimmed
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		homeDir, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve user home directory: %w", err)
+		}
+		expanded, err = expandTilde(trimmed, homeDir)
+		if err != nil {
+			return "", err
+		}
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute path %q: %w", raw, err)
+	}
+	return filepath.Clean(abs), nil
 }
 
 func validateHooks(stage string, hooks []HookSpec) error {

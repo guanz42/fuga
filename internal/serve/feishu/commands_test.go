@@ -13,13 +13,20 @@ import (
 )
 
 type fakeCommandService struct {
-	tasks       []serve.TaskSummary
-	detail      serve.TaskDetail
-	ignoreCalls int
-	exportCalls int
-	resumeCalls int
-	lastIgnore  struct{ taskID, reportID, findingID, reason string }
-	lastExport  struct {
+	tasks        []serve.TaskSummary
+	detail       serve.TaskDetail
+	detailFn     func(taskID string) (serve.TaskDetail, error)
+	aliases      []string
+	createCalls  int
+	lastCreate   serve.CreateTaskRequest
+	createState  state.TaskState
+	createErr    error
+	ignoreCalls  int
+	exportCalls  int
+	resumeCalls  int
+	lastIgnore   struct{ taskID, reportID, findingID, reason string }
+	onIgnore     func(taskID, reportAttemptID, findingID, reason string)
+	lastExport   struct {
 		taskID string
 		force  bool
 	}
@@ -31,7 +38,26 @@ type fakeCommandService struct {
 
 func (f *fakeCommandService) ListTasks() ([]serve.TaskSummary, error) { return f.tasks, nil }
 func (f *fakeCommandService) TaskDetail(taskID string) (serve.TaskDetail, error) {
+	if f.detailFn != nil {
+		return f.detailFn(taskID)
+	}
 	return f.detail, nil
+}
+func (f *fakeCommandService) AllowedRepoAliases() []string { return f.aliases }
+func (f *fakeCommandService) CreateAndStart(req serve.CreateTaskRequest) (state.TaskState, error) {
+	f.createCalls++
+	f.lastCreate = req
+	if f.createErr != nil {
+		return f.createState, f.createErr
+	}
+	st := f.createState
+	if st.TaskID == "" {
+		st.TaskID = req.RepoAlias + "-20261210-120000"
+	}
+	if st.Template == "" {
+		st.Template = req.Template
+	}
+	return st, nil
 }
 func (f *fakeCommandService) Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error) {
 	f.ignoreCalls++
@@ -41,6 +67,9 @@ func (f *fakeCommandService) Ignore(taskID, reportAttemptID, findingID, reason s
 	f.lastIgnore.reason = reason
 	if f.ignoreErr != nil {
 		return state.TaskState{}, f.ignoreErr
+	}
+	if f.onIgnore != nil {
+		f.onIgnore(taskID, reportAttemptID, findingID, reason)
 	}
 	return state.TaskState{TaskID: taskID, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending}, nil
 }
@@ -72,6 +101,10 @@ func TestParseCommand(t *testing.T) {
 		wantErr bool
 	}{
 		{"list with mention", "@_user_1 list", ParsedCommand{Name: "list"}, false},
+		{"new english", "new", ParsedCommand{Name: "new"}, false},
+		{"new chinese with mention", "@bot 新建", ParsedCommand{Name: "new"}, false},
+		{"repos", "repos", ParsedCommand{Name: "repos"}, false},
+		{"new extra args errors", "new fuga", ParsedCommand{}, true},
 		{"status", "status task-123", ParsedCommand{Name: "status", TaskID: "task-123"}, false},
 		{"resume with from", "@bot resume task-1 --from review", ParsedCommand{Name: "resume", TaskID: "task-1", FromStage: "review"}, false},
 		{"ignore quoted reason and report", `ignore task-1 F-001 --reason "accepted risk for v0.2" --report att-9`,
@@ -199,5 +232,60 @@ func TestCommandHandlerPersistentEventDedupeAndEndToEndCommands(t *testing.T) {
 	}
 	if svc.resumeCalls != 1 {
 		t.Fatalf("duplicate event_id must not re-execute resume, got resumeCalls=%d", svc.resumeCalls)
+	}
+}
+
+func TestCommandHandlerNewAndRepos(t *testing.T) {
+	var textReplies []string
+	var cardReplies []string
+	replyText := func(_ context.Context, _, _, text string) error {
+		textReplies = append(textReplies, text)
+		return nil
+	}
+	replyCard := func(_ context.Context, _, _, cardJSON string) error {
+		cardReplies = append(cardReplies, cardJSON)
+		return nil
+	}
+
+	// 1. Empty allowed_repos -> new replies with text guidance, repos says not configured.
+	svcEmpty := &fakeCommandService{}
+	hEmpty := NewCommandHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, nil, svcEmpty, replyText)
+	hEmpty.SetCardReply(replyCard)
+
+	if err := hEmpty.HandleMessage(context.Background(), InboundMessage{EventID: "ev-n1", OpenID: "ou_owner", ChatID: "oc_1", Text: "new"}); err != nil {
+		t.Fatalf("HandleMessage(new empty): %v", err)
+	}
+	if err := hEmpty.HandleMessage(context.Background(), InboundMessage{EventID: "ev-r1", OpenID: "ou_owner", ChatID: "oc_1", Text: "repos"}); err != nil {
+		t.Fatalf("HandleMessage(repos empty): %v", err)
+	}
+	if len(cardReplies) != 0 {
+		t.Fatalf("empty allowed_repos must not send create card")
+	}
+	if len(textReplies) != 2 || !strings.Contains(textReplies[0], "remote.allowed_repos") || !strings.Contains(textReplies[1], "remote.allowed_repos") {
+		t.Fatalf("unexpected empty-repos replies: %v", textReplies)
+	}
+
+	// 2. Populated allowed_repos -> new & 新建 call replyCard with form JSON; repos lists aliases.
+	textReplies = nil
+	cardReplies = nil
+	svc := &fakeCommandService{aliases: []string{"alpha", "fuga"}}
+	h := NewCommandHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, nil, svc, replyText)
+	h.SetCardReply(replyCard)
+
+	for i, text := range []string{"new", "新建", "repos"} {
+		if err := h.HandleMessage(context.Background(), InboundMessage{
+			EventID: "ev-ok-" + string(rune('a'+i)), OpenID: "ou_owner", ChatID: "oc_1", Text: text,
+		}); err != nil {
+			t.Fatalf("HandleMessage(%q): %v", text, err)
+		}
+	}
+	if len(cardReplies) != 2 {
+		t.Fatalf("expected 2 card replies for new/新建, got %d", len(cardReplies))
+	}
+	if !strings.Contains(cardReplies[0], "fuga_create_form") || !strings.Contains(cardReplies[0], "alpha") {
+		t.Errorf("unexpected create form card JSON: %s", cardReplies[0])
+	}
+	if len(textReplies) != 1 || !strings.Contains(textReplies[0], "- alpha") || !strings.Contains(textReplies[0], "- fuga") {
+		t.Errorf("unexpected repos text reply: %v", textReplies)
 	}
 }
