@@ -200,7 +200,7 @@ func ambiguousFinding(id string) error {
 		fmt.Sprintf("%s occurs in multiple reports; use fuga status and specify --report <attempt-id>", id), nil)
 }
 
-// Export rebuilds the patch from the checkpoint and refreshes the offline delivery report.
+// Export rebuilds delivery artifacts, or returns the verified copies after merge cleanup.
 func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 	taskDir, st, lock, err := e.openDeliveryTask(taskID, "export")
 	result := ExportResult{State: st}
@@ -211,6 +211,19 @@ func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 
 	if st.CheckpointSHA == "" || st.CheckpointTree == "" {
 		return result, newBlockedErr(CodePatchVerifyFailed, "no checkpoint available for patch export", nil)
+	}
+	if mergedWorktreeRemoved(taskDir, st) {
+		patchPath := verifiedPatchPath(taskDir, st)
+		if patchPath == "" {
+			return result, newBlockedErr(CodePatchVerifyFailed, "archived patch is missing or does not match its verified digest", nil)
+		}
+		deliveryPath := filepath.Join(taskDir, "delivery.md")
+		if _, err := os.Stat(deliveryPath); err != nil {
+			return result, fmt.Errorf("read archived delivery report: %w", err)
+		}
+		result.PatchPath = patchPath
+		result.DeliveryPath = deliveryPath
+		return result, nil
 	}
 	cfg, err := e.effectiveConfig(st)
 	if err != nil {
@@ -264,9 +277,8 @@ func (e *Engine) Export(taskID string, force bool) (ExportResult, error) {
 }
 
 // CommitLocal merges and commits the verified task patch into origRepo locally (never executing
-// git push). By default it applies and commits cleanly on origRepo's current local branch; when
-// opts.NewBranch or opts.Branch is set, it creates a new local branch without modifying origRepo's
-// working tree or HEAD.
+// git push). The default mode applies the patch on the current local branch and removes the task
+// worktree after recording delivery. The new-branch mode leaves both worktrees in place.
 func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, error) {
 	taskDir, st, lock, err := e.openDeliveryTask(taskID, "commit")
 	result := CommitResult{State: st}
@@ -278,6 +290,18 @@ func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, e
 	if st.CheckpointSHA == "" || st.CheckpointTree == "" {
 		return result, newBlockedErr(CodeCommitFailed, "no checkpoint available for local commit", nil)
 	}
+	mode := CommitModeMerge
+	branchName := strings.TrimSpace(opts.Branch)
+	if opts.NewBranch || branchName != "" {
+		mode = CommitModeBranch
+		if branchName == "" {
+			branchName = "fuga/" + st.TaskID
+		}
+	}
+	if mode == CommitModeMerge && mergedWorktreeRemoved(taskDir, st) {
+		return recordedCommit(st, true), nil
+	}
+
 	cfg, err := e.effectiveConfig(st)
 	if err != nil {
 		return result, err
@@ -297,17 +321,9 @@ func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, e
 		return result, err
 	}
 
-	// Ensure candidate.patch exists and matches the verified checkpoint_tree.
-	patch := st.Evidence.Patch
-	patchValid := st.QualityEvidence().PatchVerified && patch != nil && patch.SHA256 != ""
-	var patchPath string
-	if patchValid {
-		patchPath = filepath.Join(taskDir, patch.PatchPath)
-		if digest, serr := state.SHA256File(patchPath); serr != nil || digest != patch.SHA256 {
-			patchValid = false
-		}
-	}
-	if !patchValid {
+	patchPath := verifiedPatchPath(taskDir, st)
+	patchRebuilt := patchPath == ""
+	if patchRebuilt {
 		if err := rebuildPatch(taskDir, &st); err != nil {
 			_ = e.commitState(taskDir, &st, "patch_verify_failed", state.ReasonPatchVerifyFailed, "patch", err.Error())
 			result.State = st
@@ -316,27 +332,20 @@ func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, e
 		patchPath = filepath.Join(taskDir, st.Evidence.Patch.PatchPath)
 	}
 
-	mode := CommitModeMerge
-	branchName := strings.TrimSpace(opts.Branch)
-	if opts.NewBranch || branchName != "" {
-		mode = CommitModeBranch
-		if branchName == "" {
-			branchName = "fuga/" + st.TaskID
-		}
-	}
-
-	// Idempotency guard: if this exact checkpoint_tree was already committed in the same mode/branch,
-	// return the recorded commit without re-applying the patch.
+	// Retry unfinished delivery bookkeeping without re-applying a recorded commit.
 	if del := st.Evidence.Delivery; del != nil && del.CheckpointTree == st.CheckpointTree && del.Mode == mode {
 		if mode == CommitModeMerge || del.Branch == branchName {
-			return CommitResult{
-				State:            st,
-				Mode:             del.Mode,
-				Branch:           del.Branch,
-				CommitSHA:        del.CommitSHA,
-				CommitMessage:    del.CommitMessage,
-				AlreadyCommitted: true,
-			}, nil
+			result = recordedCommit(st, true)
+			if patchRebuilt {
+				err := e.commitState(
+					taskDir, &st, "candidate_exported", state.ReasonCandidateExported, "delivery", "rebuilt and verified candidate.patch",
+				)
+				result.State = st
+				if err != nil {
+					return result, err
+				}
+			}
+			return finishLocalDelivery(taskDir, result, writeDelivery(taskDir, st))
 		}
 	}
 
@@ -387,22 +396,61 @@ func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, e
 		CheckpointTree: st.CheckpointTree,
 		CommittedAt:    e.opts.Now().Format(time.RFC3339),
 	}
-	if err := writeDelivery(taskDir, st); err != nil {
-		return result, err
-	}
+	reportErr := writeDelivery(taskDir, st)
 	summary := fmt.Sprintf("committed locally to branch %s (%s): %s", committedBranch, shortHash(commitSHA), message)
 	if err := e.commitState(taskDir, &st, eventName, reasonCode, "delivery", summary); err != nil {
-		result.State = st
-		return result, err
+		return recordedCommit(st, false), err
 	}
+	return finishLocalDelivery(taskDir, recordedCommit(st, false), reportErr)
+}
 
+func recordedCommit(st state.TaskState, alreadyCommitted bool) CommitResult {
+	del := st.Evidence.Delivery
 	return CommitResult{
-		State:         st,
-		Mode:          mode,
-		Branch:        committedBranch,
-		CommitSHA:     commitSHA,
-		CommitMessage: message,
-	}, nil
+		State:            st,
+		Mode:             del.Mode,
+		Branch:           del.Branch,
+		CommitSHA:        del.CommitSHA,
+		CommitMessage:    del.CommitMessage,
+		AlreadyCommitted: alreadyCommitted,
+	}
+}
+
+func finishLocalDelivery(taskDir string, result CommitResult, reportErr error) (CommitResult, error) {
+	if reportErr != nil {
+		return result, fmt.Errorf("local commit %s recorded; write delivery report: %w", result.CommitSHA, reportErr)
+	}
+	if result.Mode == CommitModeMerge {
+		repoDir := filepath.Join(taskDir, "repo")
+		if err := gitops.RemoveWorktree(result.State.OrigRepo, repoDir); err != nil {
+			return result, fmt.Errorf("local commit %s recorded; remove task worktree: %w", result.CommitSHA, err)
+		}
+	}
+	return result, nil
+}
+
+func mergedWorktreeRemoved(taskDir string, st state.TaskState) bool {
+	del := st.Evidence.Delivery
+	if del == nil || del.Mode != CommitModeMerge {
+		return false
+	}
+	if del.CommitSHA == "" || del.CheckpointTree != st.CheckpointTree {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(taskDir, "repo"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func verifiedPatchPath(taskDir string, st state.TaskState) string {
+	patch := st.Evidence.Patch
+	if !st.QualityEvidence().PatchVerified || patch.SHA256 == "" {
+		return ""
+	}
+	path := filepath.Join(taskDir, patch.PatchPath)
+	if digest, err := state.SHA256File(path); err == nil && digest == patch.SHA256 {
+		return path
+	}
+	return ""
 }
 
 // UpdateDecision atomically appends human architectural feedback to <task-dir>/decision.md while

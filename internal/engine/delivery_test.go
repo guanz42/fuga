@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"fuga/internal/gitops"
 	"fuga/internal/provider"
 	"fuga/internal/report"
 	"fuga/internal/state"
@@ -407,6 +409,35 @@ func TestCommitLocalSequentialIterationAndBranchFallback(t *testing.T) {
 	if !strings.Contains(res1.CommitMessage, "实现第一阶段能力") {
 		t.Errorf("default commit message should include title, got %q", res1.CommitMessage)
 	}
+	taskDir := eng1.TaskDir("T-ITER-1")
+	if _, err := os.Lstat(filepath.Join(taskDir, "repo")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("merged worktree still on disk: %v", err)
+	}
+	out, err := exec.Command("git", "-C", origRepo, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil || strings.Contains(string(out), "T-ITER-1") {
+		t.Fatalf("merged worktree still registered or list failed: %v\n%s", err, out)
+	}
+	stored, err := eng1.Status("T-ITER-1")
+	if err != nil || stored.Evidence.Delivery == nil || stored.Evidence.Delivery.CommitSHA != res1.CommitSHA {
+		t.Fatalf("local commit was not recorded: %+v, %v", stored.Evidence.Delivery, err)
+	}
+	for _, path := range []string{"events.jsonl", st1.Evidence.CodeReview.ReportPath, st1.Evidence.Test.LogPath} {
+		readDeliveryArtifact(t, filepath.Join(taskDir, path))
+	}
+	exported, err := eng1.Export("T-ITER-1", false)
+	if err != nil {
+		t.Fatalf("export after merge cleanup: %v", err)
+	}
+	readDeliveryArtifact(t, exported.PatchPath)
+	if !strings.Contains(string(readDeliveryArtifact(t, exported.DeliveryPath)), res1.CommitSHA) {
+		t.Fatal("delivery report is missing the recorded commit")
+	}
+	if err := os.WriteFile(exported.PatchPath, []byte("tampered patch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng1.Export("T-ITER-1", true)
+	assertEngineCode(t, err, CodePatchVerifyFailed)
+
 	// Repeat CommitLocal is idempotent.
 	res1Again, err := eng1.CommitLocal("T-ITER-1", CommitOptions{})
 	if err != nil || !res1Again.AlreadyCommitted || res1Again.CommitSHA != res1.CommitSHA {
@@ -446,6 +477,8 @@ func TestCommitLocalSequentialIterationAndBranchFallback(t *testing.T) {
 	if !errors.As(err, &commitErr) || commitErr.Code != CodeCommitTargetDirty {
 		t.Fatalf("dirty original worktree should block merge with %s, got %v", CodeCommitTargetDirty, err)
 	}
+	repo2 := filepath.Join(eng2.TaskDir("T-ITER-2"), "repo")
+	readDeliveryArtifact(t, filepath.Join(repo2, "iter2.txt"))
 
 	res2, err := eng2.CommitLocal("T-ITER-2", CommitOptions{NewBranch: true})
 	if err != nil {
@@ -459,6 +492,32 @@ func TestCommitLocalSequentialIterationAndBranchFallback(t *testing.T) {
 	}
 	if got, err := os.ReadFile(originalFile); err != nil || string(got) != uncommittedEdit {
 		t.Fatalf("local_branch mode must preserve original edit: got %q, err=%v", got, err)
+	}
+	readDeliveryArtifact(t, filepath.Join(repo2, "iter2.txt"))
+
+	if err := os.WriteFile(originalFile, []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", origRepo, "worktree", "lock", repo2).CombinedOutput(); err != nil {
+		t.Fatalf("lock task worktree: %v\n%s", err, out)
+	}
+	merged, err := eng2.CommitLocal("T-ITER-2", CommitOptions{})
+	if err == nil || merged.Mode != CommitModeMerge || merged.CommitSHA == "" {
+		t.Fatalf("expected a recorded commit with a cleanup error, got %+v, %v", merged, err)
+	}
+	readDeliveryArtifact(t, filepath.Join(repo2, "iter2.txt"))
+	if out, err := exec.Command("git", "-C", origRepo, "worktree", "unlock", repo2).CombinedOutput(); err != nil {
+		t.Fatalf("unlock task worktree: %v\n%s", err, out)
+	}
+	retried, err := eng2.CommitLocal("T-ITER-2", CommitOptions{})
+	if err != nil || !retried.AlreadyCommitted || retried.CommitSHA != merged.CommitSHA {
+		t.Fatalf("cleanup retry did not reuse the commit: %+v, %v", retried, err)
+	}
+	if head, err := gitops.RevParse(origRepo, "HEAD"); err != nil || head != merged.CommitSHA {
+		t.Fatalf("unexpected original HEAD after cleanup retry: %q, %v", head, err)
+	}
+	if _, err := os.Lstat(repo2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree still on disk after cleanup retry: %v", err)
 	}
 }
 

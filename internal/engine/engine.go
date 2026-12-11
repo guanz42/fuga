@@ -427,6 +427,10 @@ func (e *Engine) saveStateOnly(taskDir string, st *state.TaskState) error {
 // collectCurrentInputs hashes task.md (spec + test cmd), test rule, decision.md, active design.md,
 // and checks whether the isolated repo is dirty relative to the active checkpoint (or base_sha).
 func (e *Engine) collectCurrentInputs(taskDir string, st state.TaskState, cfg config.Config) (state.Hashes, bool, error) {
+	if mergedWorktreeRemoved(taskDir, st) {
+		return state.Hashes{}, false, newSafetyErr(CodeStageBlocked,
+			"task worktree was removed after local merge; initialize a new task to continue", nil)
+	}
 	taskMDPath := filepath.Join(taskDir, "task.md")
 	specHash, err := state.HashTaskSpec(taskMDPath)
 	if err != nil {

@@ -227,8 +227,13 @@ func RemoveWorktree(origRepo, targetRepo string) error {
 	}
 	if strings.TrimSpace(origRepo) != "" {
 		if _, err := os.Stat(origRepo); err == nil {
-			if _, err := runGitChecked(origRepo, "worktree", "remove", "--force", targetRepo); err == nil {
+			_, err := runGitChecked(origRepo, "worktree", "remove", "--force", targetRepo)
+			if err == nil {
 				return nil
+			}
+			// Keep a linked checkout intact if Git refuses to unregister it (for example, when locked).
+			if gitFile, statErr := os.Lstat(filepath.Join(targetRepo, ".git")); statErr == nil && gitFile.Mode().IsRegular() {
+				return err
 			}
 			rmErr := os.RemoveAll(targetRepo)
 			_, _, _ = runGit(origRepo, "worktree", "prune")
