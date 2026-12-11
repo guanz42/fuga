@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -14,17 +15,49 @@ import (
 // PushCardFunc sends an interactive card to a user by open_id and reports transport or API errors.
 type PushCardFunc func(ctx context.Context, openID, cardJSON string) error
 
+// CommandConfig controls Feishu menu and card authorization.
+type CommandConfig struct {
+	AllowedOpenIDs []string
+	AllowedChatIDs []string
+}
+
+type MenuHandler struct {
+	allowedOpenIDs     map[string]struct{}
+	deduper            serve.EventDeduper
+	svc                serve.CommandService
+	menuChatRestricted bool
+	menuPushCard       PushCardFunc
+	menuPushText       SendTextFunc
+	menuTracker        serve.AsyncTracker
+}
+
+// NewMenuHandler creates a menu handler with the configured operator whitelist.
+func NewMenuHandler(cfg CommandConfig, deduper serve.EventDeduper, svc serve.CommandService) *MenuHandler {
+	allowed := make(map[string]struct{}, len(cfg.AllowedOpenIDs))
+	for _, id := range cfg.AllowedOpenIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			allowed[id] = struct{}{}
+		}
+	}
+	return &MenuHandler{
+		allowedOpenIDs:     allowed,
+		deduper:            deduper,
+		svc:                svc,
+		menuChatRestricted: len(cfg.AllowedChatIDs) > 0,
+	}
+}
+
 // SetMenuPush configures proactive menu replies before building the dispatcher.
-func (h *CommandHandler) SetMenuPush(card PushCardFunc, text SendTextFunc, tracker serve.AsyncTracker) {
+func (h *MenuHandler) SetMenuPush(card PushCardFunc, text SendTextFunc, tracker serve.AsyncTracker) {
 	h.menuPushCard = card
 	h.menuPushText = text
 	h.menuTracker = tracker
 	if (card != nil || text != nil) && h.menuChatRestricted {
-		slog.Warn("feishu: bot menu replies disabled (allowed_chat_ids is non-empty; use new or list in an allowed chat)")
+		slog.Warn("feishu: bot menu replies disabled (allowed_chat_ids is non-empty)")
 	}
 }
 
-func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventReq) error {
+func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventReq) error {
 	// The platform sends a string timestamp that the SDK's P2BotMenuV6 int64 field rejects.
 	var ev struct {
 		Header struct {
@@ -49,7 +82,9 @@ func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.Even
 		slog.Warn("feishu: bot menu event missing event_key", "event_id", eventID)
 		return nil
 	}
-	if key != "new" && key != "list" {
+	switch key {
+	case "new", "list", "help", "repos":
+	default:
 		return nil
 	}
 	openID := strings.TrimSpace(ev.Event.Operator.ID.OpenID)
@@ -89,11 +124,29 @@ func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.Even
 			return h.menuPushCard(ctx, openID, cardJSON)
 		}
 	case "list":
+		if h.menuPushCard == nil {
+			return nil
+		}
+		send = func(ctx context.Context) error {
+			tasks, err := h.svc.ListTasks()
+			if err != nil {
+				return err
+			}
+			cardJSON, err := marshalCard(buildTaskListCard(tasks, 0))
+			if err != nil {
+				return err
+			}
+			return h.menuPushCard(ctx, openID, cardJSON)
+		}
+	case "help", "repos":
 		if h.menuPushText == nil {
 			return nil
 		}
 		send = func(ctx context.Context) error {
-			return h.menuPushText(ctx, openID, h.executeCommand(ParsedCommand{Name: "list"}))
+			if key == "repos" {
+				return h.menuPushText(ctx, openID, h.reposMenuText())
+			}
+			return h.menuPushText(ctx, openID, menuHelp)
 		}
 	}
 
@@ -117,4 +170,19 @@ func (h *CommandHandler) handleSDKBotMenu(_ context.Context, req *larkevent.Even
 		slog.Info("feishu: bot menu reply skipped during shutdown", "event_id", eventID, "event_key", key)
 	}
 	return nil
+}
+
+const menuHelp = "点击「新建任务」打开建单表单。点击「任务列表」并选择任务，可查看状态、设计稿、代码 Diff、交付报告和日志，也可按任务状态恢复、中止、提交设计意见、忽略评审项、导出或本地提交。点击「仓库列表」查看可用于建单的仓库。"
+
+func (h *MenuHandler) reposMenuText() string {
+	aliases := h.svc.AllowedRepoAliases()
+	if len(aliases) == 0 {
+		return "尚未配置可用于建单的仓库。请在全局 ~/.fuga/config.json 配置 remote.allowed_repos。"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "已注册仓库别名（共 %d 个）：", len(aliases))
+	for _, alias := range aliases {
+		fmt.Fprintf(&b, "\n- %s", alias)
+	}
+	return b.String()
 }

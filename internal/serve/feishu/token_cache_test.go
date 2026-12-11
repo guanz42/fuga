@@ -136,12 +136,12 @@ func TestSDKClientAutoRefreshesExpiredTokenOn99991663(t *testing.T) {
 		tokensToMint: []string{"tok-before-sleep", "tok-after-wake"},
 	}
 	client := newLarkClientWithHTTPClient("app-refresh-test", "secret-refresh-test", fake)
-	reply := NewSDKReplyFunc(client)
+	send := NewSDKSendTextFunc(client)
 
 	ctx := context.Background()
 	// 1. Initial call fetches and caches "tok-before-sleep".
-	if err := reply(ctx, "om_msg_1", "oc_chat", "first"); err != nil {
-		t.Fatalf("initial reply failed: %v", err)
+	if err := send(ctx, "oc_chat", "first"); err != nil {
+		t.Fatalf("initial send failed: %v", err)
 	}
 	if fake.tokenFetches != 1 {
 		t.Fatalf("expected 1 token fetch after first call, got %d", fake.tokenFetches)
@@ -152,9 +152,9 @@ func TestSDKClientAutoRefreshesExpiredTokenOn99991663(t *testing.T) {
 	fake.activeToken = "tok-server-expired"
 	fake.mu.Unlock()
 
-	// Single reply call should transparently hit 99991663 -> invalidate cache -> mint "tok-after-wake" -> succeed.
-	if err := reply(ctx, "om_msg_2", "oc_chat", "after wake"); err != nil {
-		t.Fatalf("reply after token expiry should auto-refresh and succeed, got: %v", err)
+	// Single send call should transparently hit 99991663 -> invalidate cache -> mint "tok-after-wake" -> succeed.
+	if err := send(ctx, "oc_chat", "after wake"); err != nil {
+		t.Fatalf("send after token expiry should auto-refresh and succeed, got: %v", err)
 	}
 
 	fake.mu.Lock()
@@ -196,9 +196,9 @@ func TestSDKClientStopsAfterSingleRetryOnPersistent99991663(t *testing.T) {
 		alwaysReject: true,
 	}
 	client := newLarkClientWithHTTPClient("app-persist-99991663", "secret-persist-99991663", fake)
-	reply := NewSDKReplyFunc(client)
+	send := NewSDKSendTextFunc(client)
 
-	err := reply(context.Background(), "om_msg", "oc_chat", "hi")
+	err := send(context.Background(), "oc_chat", "hi")
 	if err == nil || !strings.Contains(err.Error(), "99991663") {
 		t.Fatalf("expected 99991663 error on persistent rejection, got: %v", err)
 	}

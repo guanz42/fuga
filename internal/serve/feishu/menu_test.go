@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,7 +68,7 @@ func TestBotMenuDispatcherSendsCreateForm(t *testing.T) {
 		}
 	}}
 	client := newLarkClientWithHTTPClient("cli_menu_test", "secret", api)
-	commands := NewCommandHandler(cfg, watcher, svc, nil)
+	commands := NewMenuHandler(cfg, watcher, svc)
 	commands.SetMenuPush(NewSDKPushCardFunc(client), nil, menuTrackerFunc(runMenuJob))
 	cards := NewCardActionHandler(cfg, watcher, svc, CardActionOptions{})
 	disp := BuildEventDispatcher(commands, cards)
@@ -92,7 +94,7 @@ func TestBotMenuDispatcherSendsTaskList(t *testing.T) {
 	cfg := CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}
 	svc := &fakeCommandService{tasks: []serve.TaskSummary{{TaskID: "task-1", Title: "菜单建单"}}}
 	watcher := serve.NewWatcher(t.TempDir(), "", time.Hour, nil, nil)
-	var manualReply, menuReply string
+	var menuReply string
 	var sends int
 	api := &fakeHTTPClient{inspectCreate: func(req *http.Request) {
 		sends++
@@ -108,40 +110,49 @@ func TestBotMenuDispatcherSendsTaskList(t *testing.T) {
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if body.ReceiveID != "ou_owner" || body.MsgType != "text" {
+		if body.ReceiveID != "ou_owner" || body.MsgType != "interactive" {
 			t.Errorf("unexpected recipient or message type: %+v", body)
 		}
-		var content struct {
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal([]byte(body.Content), &content); err != nil {
-			t.Fatal(err)
-		}
-		menuReply = content.Text
+		menuReply = body.Content
 	}}
 	client := newLarkClientWithHTTPClient("cli_menu_list_test", "secret", api)
-	h := NewCommandHandler(
-		cfg,
-		watcher,
-		svc,
-		func(_ context.Context, _, _, text string) error {
-			manualReply = text
-			return nil
-		},
-	)
-	h.SetMenuPush(nil, NewSDKSendTextFunc(client), menuTrackerFunc(runMenuJob))
+	h := NewMenuHandler(cfg, watcher, svc)
+	h.SetMenuPush(NewSDKPushCardFunc(client), nil, menuTrackerFunc(runMenuJob))
 	ctx := context.Background()
-	if err := h.HandleMessage(ctx, InboundMessage{EventID: "manual", OpenID: "ou_owner", Text: "list"}); err != nil {
-		t.Fatal(err)
-	}
-	disp := BuildEventDispatcher(h)
+	disp := BuildEventDispatcher(h, nil)
 	for range 2 {
 		if _, err := disp.Do(ctx, menuPayload("menu", listMenuEvent)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if sends != 1 || menuReply == "" || menuReply != manualReply {
-		t.Fatalf("menu sends = %d, response = %q, want one send matching manual list = %q", sends, menuReply, manualReply)
+	if sends != 1 || !strings.Contains(menuReply, "菜单建单（task-1）") ||
+		!strings.Contains(menuReply, `"fuga_action":"task_open"`) {
+		t.Fatalf("menu sends = %d, response = %q, want one task list with task-1", sends, menuReply)
+	}
+}
+
+func TestBotMenuHelpAndRepos(t *testing.T) {
+	watcher := serve.NewWatcher(t.TempDir(), "", time.Hour, nil, nil)
+	cfg := CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}
+	svc := &fakeCommandService{aliases: []string{"fuga"}}
+	h := NewMenuHandler(cfg, watcher, svc)
+	var replies []string
+	h.SetMenuPush(nil, func(_ context.Context, openID, text string) error {
+		if openID != "ou_owner" {
+			t.Errorf("menu response recipient = %q", openID)
+		}
+		replies = append(replies, text)
+		return nil
+	}, menuTrackerFunc(runMenuJob))
+	disp := BuildEventDispatcher(h, nil)
+	for _, key := range []string{"help", "repos"} {
+		event := strings.Replace(listMenuEvent, `"list"`, strconv.Quote(key), 1)
+		if _, err := disp.Do(context.Background(), menuPayload("ev_"+key, event)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(replies) != 2 || !strings.Contains(replies[0], "任务列表") || !strings.Contains(replies[1], "- fuga") {
+		t.Fatalf("unexpected menu replies: %q", replies)
 	}
 }
 
@@ -172,7 +183,7 @@ func TestBotMenuRejectsInvalidEvents(t *testing.T) {
 				tc.repos = []string{"alpha"}
 			}
 			watcher := serve.NewWatcher(t.TempDir(), "", time.Hour, nil, nil)
-			h := NewCommandHandler(CommandConfig{AllowedOpenIDs: tc.users, AllowedChatIDs: tc.chats}, watcher, &fakeCommandService{aliases: tc.repos}, nil)
+			h := NewMenuHandler(CommandConfig{AllowedOpenIDs: tc.users, AllowedChatIDs: tc.chats}, watcher, &fakeCommandService{aliases: tc.repos})
 			rejectSend := func(context.Context, string, string) error {
 				t.Error("unexpected menu send")
 				return nil
@@ -181,7 +192,7 @@ func TestBotMenuRejectsInvalidEvents(t *testing.T) {
 				t.Error("rejected event scheduled a job")
 				return runMenuJob(fn)
 			}))
-			if _, err := BuildEventDispatcher(h).Do(context.Background(), menuPayload(tc.eventID, tc.event)); err != nil {
+			if _, err := BuildEventDispatcher(h, nil).Do(context.Background(), menuPayload(tc.eventID, tc.event)); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -194,12 +205,12 @@ func TestBotMenuClaimsBeforeSendingAndDeduplicates(t *testing.T) {
 	watcher := serve.NewWatcher(dir, path, time.Hour, nil, nil)
 	var sends atomic.Int32
 	makeDispatcher := func(w *serve.Watcher) func(string) {
-		h := NewCommandHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, &fakeCommandService{aliases: []string{"alpha"}}, nil)
+		h := NewMenuHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, &fakeCommandService{aliases: []string{"alpha"}})
 		h.SetMenuPush(func(context.Context, string, string) error {
 			sends.Add(1)
 			return errors.New("send failed with unknown outcome")
 		}, nil, menuTrackerFunc(runMenuJob))
-		disp := BuildEventDispatcher(h)
+		disp := BuildEventDispatcher(h, nil)
 		return func(eventID string) {
 			if _, err := disp.Do(context.Background(), menuPayload(eventID, newMenuEvent)); err != nil {
 				t.Error(err)
@@ -250,7 +261,7 @@ func TestBotMenuAcknowledgesBeforeSendCompletesAndCancelsOnShutdown(t *testing.T
 		}
 	})
 	watcher := serve.NewWatcher(t.TempDir(), "", time.Hour, nil, nil)
-	h := NewCommandHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, watcher, &fakeCommandService{aliases: []string{"alpha"}}, nil)
+	h := NewMenuHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, watcher, &fakeCommandService{aliases: []string{"alpha"}})
 	started := make(chan context.Context, 1)
 	finished := make(chan error, 1)
 	h.SetMenuPush(func(ctx context.Context, _, _ string) error {
@@ -259,7 +270,7 @@ func TestBotMenuAcknowledgesBeforeSendCompletesAndCancelsOnShutdown(t *testing.T
 		finished <- ctx.Err()
 		return ctx.Err()
 	}, nil, jobs)
-	disp := BuildEventDispatcher(h)
+	disp := BuildEventDispatcher(h, nil)
 	callbackCtx, cancelCallback := context.WithCancel(context.Background())
 	defer cancelCallback()
 	ack := make(chan error, 1)

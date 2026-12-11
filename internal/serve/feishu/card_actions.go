@@ -14,6 +14,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"fuga/internal/engine"
+	"fuga/internal/presentation"
 	"fuga/internal/serve"
 	"fuga/internal/state"
 	"fuga/internal/validator"
@@ -85,8 +86,7 @@ type CardActionHandler struct {
 	now            func() time.Time
 }
 
-// NewCardActionHandler builds a CardActionHandler sharing the same Fail-Closed whitelist semantics
-// as CommandHandler.
+// NewCardActionHandler builds a CardActionHandler with Fail-Closed operator and chat whitelists.
 func NewCardActionHandler(cfg CommandConfig, deduper serve.EventDeduper, svc serve.CommandService, opts CardActionOptions) *CardActionHandler {
 	openSet := make(map[string]struct{}, len(cfg.AllowedOpenIDs))
 	for _, id := range cfg.AllowedOpenIDs {
@@ -163,20 +163,28 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 	}
 
 	action := strings.TrimSpace(act.Value["fuga_action"])
+	var result CardActionResult
 	switch action {
+	case "task_list", "task_open":
+		return h.handleTaskMenu(act, eventID, action)
 	case "create_task":
 		return h.handleCreateTaskCallback(act, eventID, openID)
 	case "ignore":
-		return h.handleIgnoreCallback(act, eventID)
+		result = h.handleIgnoreCallback(act, eventID)
 	case "design_feedback":
-		return h.handleDesignFeedbackCallback(act, eventID, openID)
+		result = h.handleDesignFeedbackCallback(act, eventID, openID)
 	case "preview":
 		return h.handlePreviewCallback(act, eventID)
 	case "resume", "export", "cancel", "commit_local":
-		return h.handleTaskButtonCallback(act, eventID, openID, action)
+		result = h.handleTaskButtonCallback(act, eventID, openID, action)
 	default:
 		return toastResult("error", "无效的卡片按钮载荷")
 	}
+	// Pending async operations will add the navigation when they patch the final card.
+	if result.UpdatedCard != nil && (result.Toast == nil || result.Toast.Type != "info") {
+		addTaskMenuResultNavigation(result.UpdatedCard, act)
+	}
+	return result
 }
 
 func (h *CardActionHandler) claimEvent(eventID string) (CardActionResult, bool) {
@@ -518,12 +526,7 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 		targetChat = strings.TrimSpace(act.OperatorOpenID)
 	}
 	if targetChat == "" || (h.sendCard == nil && h.sendText == nil) {
-		return toastResult("warning", fmt.Sprintf("无法推送到聊天，请发送 show %s %s 查看", taskID, kind))
-	}
-
-	content, err := h.svc.TaskFullPreview(taskID, kind)
-	if err != nil {
-		return toastResult("error", fmt.Sprintf("读取内容失败。%s", serve.ActionErrorText(err)))
+		return toastResult("warning", "当前无法向聊天发送预览")
 	}
 	if res, ok := h.claimEvent(eventID); !ok {
 		return res
@@ -538,8 +541,12 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 	case "logs":
 		label = "验证日志"
 	}
-	chunks := splitTextChunks(content, 2800)
 	sendAll := func(bgCtx context.Context) {
+		content, err := h.svc.TaskFullPreview(taskID, kind)
+		if err != nil {
+			content = "读取内容失败。" + serve.ActionErrorText(err)
+		}
+		chunks := splitTextChunks(content, 2800)
 		for idx, chunk := range chunks {
 			sendCtx, cancel := context.WithTimeout(bgCtx, sdkReqTimeout)
 			title := fmt.Sprintf("%s · %s", taskID, label)
@@ -582,7 +589,7 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 	}
 
 	// Keep the original confirmation/completion card intact so the user can act right after reading.
-	return toastResult("info", fmt.Sprintf("已将%s发送至当前聊天（共 %d 段）", label, len(chunks)))
+	return toastResult("info", fmt.Sprintf("正在向当前聊天发送%s", label))
 }
 
 func splitTextChunks(s string, maxRunes int) []string {
@@ -662,6 +669,38 @@ func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, even
 		}
 	}
 
+	resumeOpts := engine.ResumeOptions{}
+	commitOpts := engine.CommitOptions{}
+	switch action {
+	case "resume":
+		fromStage := strings.TrimSpace(act.FormValue["from_stage"])
+		if fromStage == "auto" {
+			fromStage = ""
+		}
+		if fromStage != "" && !state.IsValidStage(fromStage) {
+			return toastResult("warning", "请选择有效的恢复阶段")
+		}
+		rebind := strings.TrimSpace(act.FormValue["rebind_models"])
+		if rebind != "" && rebind != "false" && rebind != "true" {
+			return toastResult("warning", "请选择有效的模型选项")
+		}
+		resumeOpts = engine.ResumeOptions{FromStage: fromStage, RebindModels: rebind == "true"}
+	case "commit_local":
+		mode := strings.TrimSpace(act.FormValue["mode"])
+		if mode == "" {
+			mode = strings.ToLower(strings.TrimSpace(act.Value["mode"]))
+		}
+		branch := strings.TrimSpace(act.FormValue["branch"])
+		if (mode != "" && mode != "merge" && mode != "branch") || (branch != "" && mode != "branch") {
+			return toastResult("warning", "请先选择新建本地分支，再填写分支名")
+		}
+		commitOpts = engine.CommitOptions{
+			NewBranch: mode == "branch",
+			Branch:    branch,
+			Message:   strings.TrimSpace(act.FormValue["message"]),
+		}
+	}
+
 	// Atomically persist event_id BEFORE any write side effects.
 	if res, ok := h.claimEvent(eventID); !ok {
 		return res
@@ -669,15 +708,13 @@ func (h *CardActionHandler) handleTaskButtonCallback(act InboundCardAction, even
 
 	switch action {
 	case "resume":
-		return h.handleResumeAction(taskID, openID, notif)
+		return h.handleResumeAction(taskID, openID, notif, resumeOpts)
 	case "export":
 		return h.handleExportAction(act, taskID, openID, force, notif)
 	case "cancel":
 		return h.handleCancelAction(taskID, openID, notif)
 	case "commit_local":
-		mode := strings.ToLower(strings.TrimSpace(act.Value["mode"]))
-		opts := engine.CommitOptions{NewBranch: mode == "branch"}
-		return h.handleCommitLocalAction(act, taskID, openID, opts, notif)
+		return h.handleCommitLocalAction(act, taskID, openID, commitOpts, notif)
 	default:
 		return toastResult("error", "不支持的卡片动作")
 	}
@@ -766,12 +803,12 @@ func (h *CardActionHandler) finishAsyncCommitLocal(ctx context.Context, act Inbo
 	var fallbackText string
 	if out.err != nil {
 		note := fmt.Sprintf("本地提交失败（%s）。%s", h.now().Format("15:04:05"), serve.ActionErrorText(out.err))
-		finalCard, _ = BuildResolvedCardContent(notif, note)
+		finalCard, _ = resolvedTaskActionCard(act, notif, note)
 		fallbackText = fmt.Sprintf("任务 %s 本地提交失败。%s", taskID, serve.ActionErrorText(out.err))
 	} else {
 		updatedNotif := applyCommitResult(notif, out.res)
 		note := commitText(out.res)
-		finalCard, _ = BuildResolvedCardContent(updatedNotif, note)
+		finalCard, _ = resolvedTaskActionCard(act, updatedNotif, note)
 		fallbackText = commitText(out.res)
 	}
 
@@ -803,8 +840,10 @@ func applyCommitResult(n serve.Notification, res engine.CommitResult) serve.Noti
 	return n
 }
 
-func (h *CardActionHandler) handleResumeAction(taskID, openID string, notif serve.Notification) CardActionResult {
-	if err := h.svc.StartResume(taskID, ""); err != nil {
+func (h *CardActionHandler) handleResumeAction(
+	taskID, openID string, notif serve.Notification, opts engine.ResumeOptions,
+) CardActionResult {
+	if err := h.svc.StartResumeWithOptions(taskID, opts); err != nil {
 		return toastResult("error", fmt.Sprintf("恢复被拒绝。%s", serve.ActionErrorText(err)))
 	}
 	note := fmt.Sprintf("已受理恢复任务 %s（操作者：%s · %s）", taskID, openID, h.now().Format("15:04:05"))
@@ -886,12 +925,12 @@ func (h *CardActionHandler) finishAsyncExport(ctx context.Context, act InboundCa
 	var fallbackText string
 	if out.err != nil {
 		note := fmt.Sprintf("导出失败（%s）。%s", h.now().Format("15:04:05"), serve.ActionErrorText(out.err))
-		finalCard, _ = BuildResolvedCardContent(notif, note)
+		finalCard, _ = resolvedTaskActionCard(act, notif, note)
 		fallbackText = fmt.Sprintf("任务 %s 导出失败。%s", taskID, serve.ActionErrorText(out.err))
 	} else {
 		updatedNotif := applyExportResult(notif, out.res)
 		note := exportText(taskID, out.res)
-		finalCard, _ = BuildResolvedCardContent(updatedNotif, note)
+		finalCard, _ = resolvedTaskActionCard(act, updatedNotif, note)
 		fallbackText = exportText(taskID, out.res)
 	}
 
@@ -1044,4 +1083,37 @@ func NewSDKSendCardFunc(client *lark.Client) SendCardFunc {
 		}
 		return nil
 	}
+}
+
+func commitText(res engine.CommitResult) string {
+	modeLabel := "本地合并提交"
+	if res.Mode == engine.CommitModeBranch {
+		modeLabel = "新建本地分支"
+	}
+	prefix := fmt.Sprintf("任务 %s %s成功（未 push）", res.State.TaskID, modeLabel)
+	if res.AlreadyCommitted {
+		prefix = fmt.Sprintf("任务 %s 当前快照已完成%s（幂等返回，未 push）", res.State.TaskID, modeLabel)
+	}
+	nextHint := "可点击「新建任务」开启下一轮本地迭代。"
+	if res.Mode == engine.CommitModeBranch {
+		nextHint = fmt.Sprintf("新建迭代任务时可将基线引用填为 %s。", res.Branch)
+	}
+	return fmt.Sprintf("%s\n分支：%s\n提交：%s\n说明：%s\n%s",
+		prefix, res.Branch, shortCommitSHA(res.CommitSHA), res.CommitMessage, nextHint)
+}
+
+func taskStatus(value string) string {
+	return presentation.WithRaw(presentation.TaskStatusLabel(value), value)
+}
+
+func qualityStatus(value string) string {
+	return presentation.WithRaw(presentation.QualityStatusLabel(value), value)
+}
+
+func exportText(taskID string, result engine.ExportResult) string {
+	return fmt.Sprintf(
+		"任务 %s 导出成功\n补丁：%s\n交付报告：%s\n任务状态 %s | 质量结论 %s",
+		taskID, result.PatchPath, result.DeliveryPath,
+		taskStatus(result.State.TaskStatus), qualityStatus(result.State.QualityStatus),
+	)
 }

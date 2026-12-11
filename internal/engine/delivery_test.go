@@ -435,7 +435,18 @@ func TestCommitLocalSequentialIterationAndBranchFallback(t *testing.T) {
 	if _, err := eng2.Run(context.Background(), "T-ITER-2"); err != nil {
 		t.Fatalf("task 2 run: %v", err)
 	}
-	// Exercise fallback local branch mode without touching origRepo working tree.
+
+	originalFile := filepath.Join(origRepo, "iter1.txt")
+	const uncommittedEdit = "uncommitted edit\n"
+	if err := os.WriteFile(originalFile, []byte(uncommittedEdit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng2.CommitLocal("T-ITER-2", CommitOptions{})
+	var commitErr *EngineError
+	if !errors.As(err, &commitErr) || commitErr.Code != CodeCommitTargetDirty {
+		t.Fatalf("dirty original worktree should block merge with %s, got %v", CodeCommitTargetDirty, err)
+	}
+
 	res2, err := eng2.CommitLocal("T-ITER-2", CommitOptions{NewBranch: true})
 	if err != nil {
 		t.Fatalf("CommitLocal branch: %v", err)
@@ -445,6 +456,9 @@ func TestCommitLocalSequentialIterationAndBranchFallback(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(origRepo, "iter2.txt")); !os.IsNotExist(err) {
 		t.Fatalf("local_branch mode must not modify origRepo working tree")
+	}
+	if got, err := os.ReadFile(originalFile); err != nil || string(got) != uncommittedEdit {
+		t.Fatalf("local_branch mode must preserve original edit: got %q, err=%v", got, err)
 	}
 }
 

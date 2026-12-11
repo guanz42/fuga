@@ -624,18 +624,30 @@ func TestCardActionCommitLocalAndCancel(t *testing.T) {
 	}
 
 	// Commit locally (merge mode).
-	commitRes := h.HandleCardAction(context.Background(), InboundCardAction{
+	commitAction := InboundCardAction{
 		EventID:        "ev-commit-1",
 		OpenMessageID:  "om_done_1",
 		OpenChatID:     "oc_mobile",
 		OperatorOpenID: "ou_owner",
 		Value:          map[string]string{"fuga_action": "commit_local", "task_id": "t-done", "transition_seq": "8", "mode": "merge"},
-	})
+	}
+	commitRes := h.HandleCardAction(context.Background(), commitAction)
 	if commitRes.Toast == nil || commitRes.Toast.Type != "success" || !strings.Contains(commitRes.Toast.Content, "未 push") {
 		t.Fatalf("commit_local toast unexpected: %+v", commitRes.Toast)
 	}
 	if svc.commitCalls != 1 || svc.lastCommit.opts.NewBranch {
 		t.Fatalf("unexpected commit call: %d %+v", svc.commitCalls, svc.lastCommit)
+	}
+
+	commitAction.EventID = "ev-commit-dirty"
+	svc.commitErr = &engine.EngineError{Code: engine.CodeCommitTargetDirty}
+	dirtyRes := h.HandleCardAction(context.Background(), commitAction)
+	if dirtyRes.Toast == nil || dirtyRes.Toast.Type != "error" {
+		t.Fatalf("dirty repository should produce an error toast, got %+v", dirtyRes.Toast)
+	}
+	message := dirtyRes.Toast.Content
+	if !strings.Contains(message, "未提交") || !strings.Contains(message, "新建本地分支") {
+		t.Fatalf("dirty repository toast should show the cause and branch option, got %q", message)
 	}
 
 	// Cancel running task.

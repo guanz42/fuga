@@ -190,11 +190,10 @@ type CreateTaskRequest struct {
 }
 
 // CommandService exposes the controlled remote read/write operations shared by the HTTP write
-// endpoints and the Feishu long-connection command dispatcher.
+// endpoints and the Feishu menu and card handlers.
 type CommandService interface {
 	ListTasks() ([]TaskSummary, error)
 	TaskDetail(taskID string) (TaskDetail, error)
-	TaskPreview(taskID, kind string) (string, error)
 	TaskFullPreview(taskID, kind string) (string, error)
 	AllowedRepoAliases() []string
 	CreateAndStart(req CreateTaskRequest) (state.TaskState, error)
@@ -203,7 +202,6 @@ type CommandService interface {
 	SubmitDecisionAndResume(taskID, feedback string) error
 	Export(taskID string, force bool) (engine.ExportResult, error)
 	CommitLocal(taskID string, opts engine.CommitOptions) (engine.CommitResult, error)
-	StartResume(taskID, fromStage string) error
 	StartResumeWithOptions(taskID string, opts engine.ResumeOptions) error
 }
 
@@ -255,10 +253,6 @@ func (a *ActionService) TaskDetail(taskID string) (TaskDetail, error) {
 }
 
 // TaskPreview implements CommandService.
-func (a *ActionService) TaskPreview(taskID, kind string) (string, error) {
-	return BuildTaskPreview(a.runsRoot, taskID, kind)
-}
-
 // TaskFullPreview implements CommandService.
 func (a *ActionService) TaskFullPreview(taskID, kind string) (string, error) {
 	return BuildTaskFullPreview(a.runsRoot, taskID, kind)
@@ -666,6 +660,7 @@ func mapActionError(err error) (status int, code string, message string) {
 			engine.CodeTestsFailed,
 			engine.CodePatchVerifyFailed,
 			engine.CodeCommitFailed,
+			engine.CodeCommitTargetDirty,
 			engine.CodeTamperDetected,
 			engine.CodeValidationFailed:
 			return http.StatusUnprocessableEntity, ee.Code, ee.Error()

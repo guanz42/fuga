@@ -15,9 +15,8 @@ import (
 // sdkReqTimeout bounds all Feishu REST requests so a network black hole can never hang a caller.
 const sdkReqTimeout = 10 * time.Second
 
-// LongConn manages the lifecycle of a Feishu self-built app WebSocket long connection. The concrete
-// inbound event handling (im.message.receive_v1 → command dispatch) is wired by T4.8 via the
-// InstallHandler hook; this type owns connect / auto-reconnect / graceful shutdown only.
+// LongConn manages connection, reconnect, and graceful shutdown for the Feishu WebSocket.
+// InstallHandler wires incoming menu events and card callbacks.
 type LongConn struct {
 	appID     string
 	appSecret string

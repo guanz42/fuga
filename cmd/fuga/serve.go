@@ -141,15 +141,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			AllowedOpenIDs: cfg.Remote.Feishu.AllowedOpenIDs,
 			AllowedChatIDs: cfg.Remote.Feishu.AllowedChatIDs,
 		}
-		cmdHandler := feishu.NewCommandHandler(
-			cmdCfg,
-			srv.Watcher(),
-			actions,
-			feishu.NewSDKReplyFunc(sdkClient),
-		)
-		cmdHandler.SetCardReply(feishu.NewSDKReplyCardFunc(sdkClient))
+		menuHandler := feishu.NewMenuHandler(cmdCfg, srv.Watcher(), actions)
 		sendText := feishu.NewSDKSendTextFunc(sdkClient)
-		cmdHandler.SetMenuPush(feishu.NewSDKPushCardFunc(sdkClient), sendText, actions.Jobs())
+		menuHandler.SetMenuPush(feishu.NewSDKPushCardFunc(sdkClient), sendText, actions.Jobs())
 		cardHandler := feishu.NewCardActionHandler(
 			cmdCfg,
 			srv.Watcher(),
@@ -164,7 +158,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				SendCard:       feishu.NewSDKSendCardFunc(sdkClient),
 			},
 		)
-		if err := longConn.InstallHandler(feishu.BuildEventDispatcher(cmdHandler, cardHandler)); err != nil {
+		if err := longConn.InstallHandler(feishu.BuildEventDispatcher(menuHandler, cardHandler)); err != nil {
 			return cliError(stderr, "serve", err, exitFailed)
 		}
 	}

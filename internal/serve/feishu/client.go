@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -424,6 +425,24 @@ func BuildProgressCardObject(n serve.Notification, actionNote string) map[string
 // actionNote is empty, state-aware interactive action buttons (Resume / Commit / Branch / Export /
 // Cancel) and inline ignore form are attached; when actionNote is non-empty, controls are removed.
 func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
+	card := BuildCreateTaskResultCard(cardHeaderTitle(n), headerColor(n), taskCardMarkdown(n), actionNote)
+	if strings.TrimSpace(actionNote) != "" || n.Stale {
+		return card
+	}
+	elements := card["elements"].([]map[string]any)
+	if actions := buildCardActions(n); len(actions) > 0 {
+		elements = append(elements, actionRow(actions...))
+	}
+	if n.TaskID != "" && len(n.Blocking) > 0 && n.TaskStatus != "RUNNING" {
+		elements = append(elements, map[string]any{"tag": "hr"}, buildIgnoreBlockingForm(n, nil))
+	} else if n.TaskID != "" && n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" && len(n.Blocking) == 0 {
+		elements = append(elements, map[string]any{"tag": "hr"}, buildDesignFeedbackForm(n, nil))
+	}
+	card["elements"] = elements
+	return card
+}
+
+func taskCardMarkdown(n serve.Notification) string {
 	var b strings.Builder
 	title := cardHeaderTitle(n)
 	b.WriteString("**" + escapeMarkdown(title) + "**\n")
@@ -484,42 +503,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		b.WriteString("\n[打开控制台](" + n.ConsoleURL + ")")
 	}
 
-	elements := []map[string]any{
-		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": b.String()}},
-	}
-
-	if note := strings.TrimSpace(actionNote); note != "" {
-		elements = append(elements, map[string]any{
-			"tag": "note",
-			"elements": []map[string]any{
-				{"tag": "plain_text", "content": note},
-			},
-		})
-	} else if !n.Stale {
-		if actions := buildCardActions(n); len(actions) > 0 {
-			elements = append(elements, map[string]any{
-				"tag":     "action",
-				"actions": actions,
-			})
-		}
-		if n.TaskID != "" && len(n.Blocking) > 0 && n.TaskStatus != "RUNNING" {
-			elements = append(elements,
-				map[string]any{"tag": "hr"},
-				buildIgnoreBlockingForm(n),
-			)
-		} else if n.TaskID != "" && n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" && len(n.Blocking) == 0 {
-			elements = append(elements,
-				map[string]any{"tag": "hr"},
-				buildDesignFeedbackForm(n),
-			)
-		}
-	}
-
-	return map[string]any{
-		"config":   map[string]any{"wide_screen_mode": true},
-		"header":   map[string]any{"template": headerColor(n), "title": map[string]any{"tag": "plain_text", "content": title}},
-		"elements": elements,
-	}
+	return b.String()
 }
 
 func appendDiagnosticAndSummary(b *strings.Builder, n serve.Notification) {
@@ -595,10 +579,16 @@ func shortCommitSHA(sha string) string {
 	return sha[:12]
 }
 
-func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
+func buildIgnoreBlockingForm(n serve.Notification, extra map[string]string) map[string]any {
 	options := make([]map[string]any, 0, len(n.Blocking))
 	for _, it := range n.Blocking {
-		label := fmt.Sprintf("[%s] %s: %s", presentation.SeverityLabel(it.Severity), it.FindingID, truncateRunes(it.Claim, 40))
+		label := fmt.Sprintf(
+			"[%s] %s（%s）: %s",
+			presentation.SeverityLabel(it.Severity),
+			it.FindingID,
+			it.AttemptID,
+			truncateRunes(it.Claim, 40),
+		)
 		options = append(options, map[string]any{
 			"text":  map[string]any{"tag": "plain_text", "content": label},
 			"value": it.AttemptID + "|" + it.FindingID,
@@ -634,7 +624,9 @@ func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
 			"task_id":        n.TaskID,
 			"transition_seq": strconv.FormatInt(n.TransitionSeq, 10),
 		},
+		"confirm": cardConfirm("确认忽略所选评审项？", "该操作会记录忽略原因并影响任务质量结论。"),
 	}
+	maps.Copy(submitBtn["value"].(map[string]string), extra)
 
 	return map[string]any{
 		"tag":  "form",
@@ -647,7 +639,7 @@ func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
 	}
 }
 
-func buildDesignFeedbackForm(n serve.Notification) map[string]any {
+func buildDesignFeedbackForm(n serve.Notification, extra map[string]string) map[string]any {
 	feedbackInput := map[string]any{
 		"tag":         "input",
 		"name":        "feedback",
@@ -666,7 +658,9 @@ func buildDesignFeedbackForm(n serve.Notification) map[string]any {
 			"task_id":        n.TaskID,
 			"transition_seq": strconv.FormatInt(n.TransitionSeq, 10),
 		},
+		"confirm": cardConfirm("确认提交设计意见？", "将写入设计意见并触发任务重新执行。"),
 	}
+	maps.Copy(submitBtn["value"].(map[string]string), extra)
 	return map[string]any{
 		"tag":  "form",
 		"name": "fuga_design_feedback_form",

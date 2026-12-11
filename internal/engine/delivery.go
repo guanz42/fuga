@@ -361,7 +361,11 @@ func (e *Engine) CommitLocal(taskID string, opts CommitOptions) (CommitResult, e
 	if mode == CommitModeMerge {
 		committedBranch, commitSHA, err = gitops.ApplyPatchAndCommit(st.OrigRepo, st.BaseSHA, st.CheckpointTree, patchPath, message)
 		if err != nil {
-			return result, newBlockedErr(CodeCommitFailed, "local merge-commit failed", err)
+			code := CodeCommitFailed
+			if errors.Is(err, gitops.ErrDirtyDeliveryWorktree) {
+				code = CodeCommitTargetDirty
+			}
+			return result, newBlockedErr(code, "local merge-commit failed", err)
 		}
 		eventName = "local_committed"
 		reasonCode = state.ReasonLocalCommitted

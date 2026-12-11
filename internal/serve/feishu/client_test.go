@@ -511,8 +511,8 @@ func TestBuildCardObjectIgnoreBlockingForm(t *testing.T) {
 			t.Errorf("unexpected option value: %+v", opt)
 		}
 		label := opt["text"].(map[string]any)["content"].(string)
-		if !strings.HasPrefix(label, "[高] F-001: ") || !strings.HasSuffix(label, "…") {
-			t.Errorf("expected truncated claim label, got %q", label)
+		if !strings.Contains(label, "F-001（att-3）") || !strings.HasSuffix(label, "…") {
+			t.Errorf("expected finding, report attempt, and truncated claim, got %q", label)
 		}
 		btn := els[2].(map[string]any)
 		val := btn["value"].(map[string]any)

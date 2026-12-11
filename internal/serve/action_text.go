@@ -32,6 +32,7 @@ var actionErrors = map[string]string{
 	engine.CodeTestsFailed:       "工程验证未通过。请查看任务时间线和验证日志。",
 	engine.CodePatchVerifyFailed: "无法重建并校验补丁。请查看检查点和补丁证据。",
 	engine.CodeCommitFailed:      "本地提交失败。请确认原仓库无未提交改动、未处于游离 HEAD，或改用新建本地分支。",
+	engine.CodeCommitTargetDirty: "原仓库有未提交的改动，无法合并到当前分支。可选择「新建本地分支」提交任务产物并保留原仓改动。",
 	"NOT_MANAGED":                "当前任务未由本服务托管运行，无法远程中止。",
 	"NOT_FOUND":                  "找不到任务。",
 	"SHUTTING_DOWN":              "服务正在关闭。请稍后重试。",

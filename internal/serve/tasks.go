@@ -287,24 +287,9 @@ func trimTaskID(raw string) string {
 	return strings.TrimSpace(strings.TrimSuffix(raw, "/"))
 }
 
-const (
-	maxPreviewRunes  = 2800
-	maxFullReadRunes = 24000
-)
-
-// BuildTaskPreview returns a read-only truncated text preview of task artifacts ("diff", "design",
-// "delivery", or "logs") for mobile inspection without exposing arbitrary host paths.
-func BuildTaskPreview(runsRoot, taskID, kind string) (string, error) {
-	return buildTaskPreviewWithLimit(runsRoot, taskID, kind, maxPreviewRunes)
-}
-
-// BuildTaskFullPreview returns a larger read-only text view (up to 24k runes) suitable for chunked
-// delivery into Feishu chat when the user clicks "View full design" or "View code diff".
+// BuildTaskFullPreview returns up to 24k runes of a task artifact for chunked delivery into Feishu.
 func BuildTaskFullPreview(runsRoot, taskID, kind string) (string, error) {
-	return buildTaskPreviewWithLimit(runsRoot, taskID, kind, maxFullReadRunes)
-}
-
-func buildTaskPreviewWithLimit(runsRoot, taskID, kind string, limit int) (string, error) {
+	const limit = 24000
 	taskDir, err := resolveTaskDir(runsRoot, taskID)
 	if err != nil {
 		return "", err

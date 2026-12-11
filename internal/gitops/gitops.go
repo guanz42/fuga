@@ -11,6 +11,11 @@ import (
 	"strings"
 )
 
+// ErrDirtyDeliveryWorktree indicates that a local merge would touch uncommitted changes.
+var ErrDirtyDeliveryWorktree = errors.New(
+	"original repository has uncommitted tracked or staged changes; clean workspace or use local branch mode",
+)
+
 // gitEnv returns os.Environ() with ambient GIT_* repository-override variables stripped,
 // so isolated repo commands are never hijacked by caller environment variables.
 func gitEnv() []string {
@@ -678,7 +683,7 @@ func ApplyPatchAndCommit(origRepo, baseSHA, checkpointTree, patchPath, message s
 		return "", "", fmt.Errorf("check origRepo status: %w", statusErr)
 	}
 	if len(bytes.TrimSpace(trackedStatus)) > 0 {
-		return "", "", errors.New("original repository has uncommitted tracked or staged changes; clean workspace or use local branch mode")
+		return "", "", ErrDirtyDeliveryWorktree
 	}
 
 	absPatchPath, err := filepath.Abs(patchPath)
