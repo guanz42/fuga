@@ -6,12 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"fuga/internal/config"
-	"fuga/internal/gitops"
 	"fuga/internal/report"
 	"fuga/internal/state"
 	"fuga/internal/validator"
@@ -276,6 +276,27 @@ func buildReviewViews(taskDir string, st state.TaskState) []ReviewView {
 	return views
 }
 
+// OpenBlockingItems returns findings the current reports still require the user to address.
+func (d TaskDetail) OpenBlockingItems() []BlockingItem {
+	return openBlockingItems(d.ActiveReviews)
+}
+
+func openBlockingItems(reviews []ReviewView) []BlockingItem {
+	items := []BlockingItem{}
+	for _, rev := range reviews {
+		for _, f := range rev.Findings {
+			if f.Disposition != validator.StatusOpen || !slices.Contains(rev.BlockingIDs, f.ID) {
+				continue
+			}
+			items = append(items, BlockingItem{
+				Stage: rev.Stage, FindingID: f.ID, AttemptID: rev.AttemptID,
+				Severity: f.Severity, Claim: f.Claim,
+			})
+		}
+	}
+	return items
+}
+
 // errNotFound signals a 404 for an unknown or unsafe task id.
 var errNotFound = errors.New("task not found")
 
@@ -287,123 +308,78 @@ func trimTaskID(raw string) string {
 	return strings.TrimSpace(strings.TrimSuffix(raw, "/"))
 }
 
-// BuildTaskFullPreview returns up to 24k runes of a task artifact for chunked delivery into Feishu.
-func BuildTaskFullPreview(runsRoot, taskID, kind string) (string, error) {
-	const limit = 24000
+const (
+	DesignPreviewPageRunes = 2800
+	maxFullDesignRunes     = 24000
+	noDesignPreview        = "当前任务暂无设计稿（design.md）。"
+)
+
+// buildDesignPreview loads the current design for paged delivery in Feishu.
+func buildDesignPreview(runsRoot, taskID string) (string, error) {
 	taskDir, err := resolveTaskDir(runsRoot, taskID)
 	if err != nil {
 		return "", err
 	}
 	st, err := state.Load(taskDir)
 	if err != nil {
-		return "", fmt.Errorf("load state: %w", err)
+		return "", err
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "diff":
-		if st.CheckpointSHA == "" {
-			return "当前任务尚无代码检查点，暂无 diff。", nil
-		}
-		repoDir := filepath.Join(taskDir, "repo")
-		summary, serr := gitops.ChangeSummary(repoDir, st.BaseSHA, st.CheckpointSHA)
-		diffText, derr := gitops.DiffRange(repoDir, st.BaseSHA, st.CheckpointSHA)
-		if serr != nil && derr != nil {
-			return "", fmt.Errorf("read diff: %w", derr)
-		}
-		var b strings.Builder
-		if strings.TrimSpace(summary) != "" {
-			b.WriteString("变更统计：\n")
-			b.WriteString(strings.TrimSpace(summary))
-			b.WriteString("\n\n")
-		}
-		if strings.TrimSpace(diffText) != "" {
-			b.WriteString("补丁摘录：\n")
-			b.WriteString(truncatePreviewHead(diffText, limit))
-		}
-		if b.Len() == 0 {
-			return "基线与当前检查点之间无代码变更。", nil
-		}
-		return strings.TrimSpace(b.String()), nil
-
-	case "design":
-		if st.ActiveDesignPath == "" || !filepath.IsLocal(st.ActiveDesignPath) {
-			return "当前任务暂无设计稿（design.md）。", nil
-		}
-		text, err := readLocalRegularFile(taskDir, st.ActiveDesignPath)
-		if err != nil {
-			return "", err
-		}
-		return truncatePreviewHead(text, limit), nil
-
-	case "delivery":
-		text, err := readLocalRegularFile(taskDir, "delivery.md")
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return "当前任务尚未生成交付报告（delivery.md）。", nil
-			}
-			return "", err
-		}
-		return truncatePreviewHead(text, limit), nil
-
-	case "logs":
-		rel := ""
-		if st.Evidence.Test != nil && st.Evidence.Test.LogPath != "" {
-			rel = st.Evidence.Test.LogPath
-		}
-		if rel == "" {
-			for i := len(st.StageHistory) - 1; i >= 0; i-- {
-				if st.StageHistory[i].ReportPath != "" {
-					rel = st.StageHistory[i].ReportPath
-					break
-				}
-			}
-		}
-		if rel == "" || !filepath.IsLocal(rel) {
-			return "当前任务暂无可查看的验证或尝试日志。", nil
-		}
-		text, err := readLocalRegularFile(taskDir, rel)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("文件：%s\n\n%s", rel, truncatePreviewTail(text, limit)), nil
-
-	default:
-		return "", fmt.Errorf("不支持的查看类型 %q（支持 diff / design / delivery / logs）", kind)
+	design, err := loadActiveDesign(taskDir, st)
+	if err != nil {
+		return "", err
 	}
+	return truncateDesign(design, maxFullDesignRunes, "\n\n…（内容已截断，完整内容请查看控制台或本地产物）"), nil
 }
 
-func readLocalRegularFile(taskDir, rel string) (string, error) {
+func loadActiveDesign(taskDir string, st state.TaskState) (string, error) {
+	if !safeTaskIDRe.MatchString(st.TaskID) || st.TaskID != filepath.Base(taskDir) {
+		return "", errNotFound
+	}
+	rel := st.ActiveDesignPath
+	if rel == "" {
+		return noDesignPreview, nil
+	}
 	if !filepath.IsLocal(rel) {
 		return "", errNotFound
 	}
-	abs := filepath.Join(taskDir, rel)
-	info, err := os.Lstat(abs)
+	root, err := filepath.EvalSymlinks(taskDir)
 	if err != nil {
 		return "", err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	path := filepath.Join(root, rel)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return noDesignPreview, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
 		return "", errNotFound
 	}
-	data, err := os.ReadFile(abs)
+	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", err
 	}
-	return string(data), nil
+	local, err := filepath.Rel(root, resolved)
+	if err != nil || !filepath.IsLocal(local) {
+		return "", errNotFound
+	}
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		return "", err
+	}
+	design := strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n"))
+	if design == "" {
+		return noDesignPreview, nil
+	}
+	return design, nil
 }
 
-func truncatePreviewHead(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
+func truncateDesign(design string, limit int, note string) string {
+	runes := []rune(design)
+	if len(runes) <= limit {
+		return design
 	}
-	return string(runes[:maxRunes]) + "\n\n...（内容已截断，完整内容请查看控制台或本地产物）"
-}
-
-func truncatePreviewTail(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return "...（前文已截断）\n\n" + string(runes[len(runes)-maxRunes:])
+	return strings.TrimSpace(string(runes[:limit-len([]rune(note))])) + note
 }

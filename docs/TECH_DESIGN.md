@@ -339,9 +339,13 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 ### 8.1 出站通知触发规则与交互卡片按钮矩阵
 - **通知分层（方案 A，ADR-006）**：
-  - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、五阶段进度与耗时、修订/调用预算及 `Summary` 详情；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
+  - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、五阶段进度与耗时、修订/调用预算、质量与工程验证结论，以及截断后的 `Summary`；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
   - **告警/终态发新卡强提醒**：全部阻塞、失败、等待设计确认、取消与完成事件（含 `probe_failed`、`stage_failed`、`validation_failed`、`hook_blocked`、`verification_tamper`、`workspace_dirty`、`model_identity_violation`、`checkpoint_failed`、`rebind_rejected`、`task_waiting`、`task_cancelled`、`task_completed`、`local_committed`、`branch_committed` 等）新发独立告警卡并同步刷新主卡；抑制 `task_initialized`，同批次折叠紧邻终态/确认前的冗余 `stage_completed`。
   - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`），任务通知优先回推发起会话，回退全局 `notify_chat_id`。
+- **工程验证结论**：`status` 从同一份 `TaskDetail` 读取质量和验证结论。验证证据必须与当前检查点、验证命令哈希及证据规则哈希匹配。验证进程正在启动或运行时显示进行中。当前验证取消记录与状态序号匹配时显示已取消。验证前工作区不一致由事件诊断说明，只有状态快照的 `status` 在无验证证据时显示「暂无当前验证结论」。
+  - Watcher 优先采用事件明确记录的验证结果，再读取任务 ID 和非零 `transition_seq` 均匹配的状态。历史事件仅凭自身事实显示结论。无原因码的旧 `test/stage_completed`，以及事件本身为 `delivery/task_completed`、任务已完成且质量通过或接受风险的记录，可显示验证通过。无法判定时显示「暂无该事件的验证结论」。
+  - 主进度卡与告警共用诊断。验证事件的未知原因码按事件类型回退到固定文案，原始摘要按 ADR-006 截断后另行显示。仅展示固定诊断的例外见 [ADR-007 草案](../.ket/decisions/007-feishu-verification-conclusion-only.md)及 [Q-010](../.ket/questions/Q-010.md)。
+  - 完成卡和强制导出卡在操作按钮前显示质量与验证结论。控制台链接不可用时提示在任务所在主机查阅证据。导出或本地提交回刷采用操作返回的状态计算验证结论。
 - **按钮渲染矩阵（Card JSON 1.0 `action` 组件）**：
 
 | 任务状态条件 | 渲染按钮 | 样式与二次确认 |
@@ -366,7 +370,9 @@ func ComputeQualityStatus(ev QualityEvidence) string {
    - （`resume`/`export`/`ignore` 卡片回调）比对 `state.json` 的 `TransitionSeq`：若 `current.TransitionSeq != cardSeq`，**不执行写操作**，返回过期 `Toast` 并同步回刷原卡片移除按钮与表单；
    - （`create_task`/`ignore` 表单回调）必填项校验前置在 `ClaimEvent` 之前，缺失仅返警告 `Toast`、不消费 `event_id` 也不替换卡片，允许用户补填后原地重试；
    - `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` 后再执行业务动作。
-2. **任务列表和任务卡片**：任务列表卡片按更新时间分页，`task_list` 翻页，`task_open` 读取最新任务并原地替换卡片。任务卡片提供状态与四种预览，并用表单提交恢复阶段、模型重绑、意见、忽略原因、提交说明和可选本地分支。写操作复用现有回调、状态序号校验和原生二次确认。
+2. **任务列表和任务卡片**：任务列表卡片按更新时间分页，显示任务标题、状态、阶段及质量结论。`task_list` 翻页，`task_open` 读取最新任务并原地替换卡片，显示进程状态、工程验证结论及待处置阻塞项。表单支持选择恢复阶段及是否重绑模型、填写设计意见、忽略原因、提交说明和可选本地分支。写操作复用现有回调、状态序号校验和原生二次确认。
+   - 设计确认卡概要与设计稿预览共用 `active_design_path`。预览在后台分页发送，正文总计最多 24,000 字符，每段最多 2,800 字符。超限提示查阅控制台或本地产物，分页卡片发送失败时降级为文本。
+   - 旧 Diff、验证日志和交付报告预览按钮通过鉴权后仅返回停用 Toast。详细证据仍可在 Web 控制台及本机查阅，Web 任务详情继续返回 `delivery_markdown`。
 3. **卡片回调 3 秒超时兜底与原地刷新（`CardActionHandler`）**：
    - `create_task`：在受管异步 goroutine 中调用 `CreateAndStart`，复用 `1500ms` 同步窗口 + `PatchCard` / `SendText` 降级回刷模式；快速完成同步替换为结果卡片（移除表单），超时未完先替换为初始化中状态卡片防连点，完成后异步调用 `Im.Message.Patch` 回刷结果卡片（Patch 失败则降级补发文本消息）；同步窗口内失败仅返错误 `Toast` 保留表单内容便于修正；
    - `ignore`：同步调用 `Ignore` 后重读任务详情原地刷新原卡片——仍有阻塞项时更新为最新 `transition_seq` 与剩余下拉项，全部清空时自动去掉忽略表单并保留最新 `transition_seq` 的一键 `Resume` 按钮；

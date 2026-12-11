@@ -25,7 +25,6 @@ type fakeCommandService struct {
 	lastFeedback  struct{ taskID, text string }
 	feedbackErr   error
 	lastCancel    string
-	lastPreview   struct{ taskID, kind string }
 	previewText   string
 	previewErr    error
 	lastCommit    struct {
@@ -46,9 +45,10 @@ type fakeCommandService struct {
 		from   string
 		rebind bool
 	}
-	resumeErr error
-	ignoreErr error
-	exportErr error
+	resumeErr   error
+	ignoreErr   error
+	exportErr   error
+	exportState state.TaskState
 }
 
 func (f *fakeCommandService) ListTasks() ([]serve.TaskSummary, error) { return f.tasks, nil }
@@ -58,17 +58,15 @@ func (f *fakeCommandService) TaskDetail(taskID string) (serve.TaskDetail, error)
 	}
 	return f.detail, nil
 }
-func (f *fakeCommandService) TaskFullPreview(taskID, kind string) (string, error) {
+func (f *fakeCommandService) TaskDesignPreview(taskID string) (string, error) {
 	f.previewCalls++
-	f.lastPreview.taskID = taskID
-	f.lastPreview.kind = kind
 	if f.previewErr != nil {
 		return "", f.previewErr
 	}
 	if f.previewText != "" {
 		return f.previewText, nil
 	}
-	return "preview:" + kind + ":" + taskID, nil
+	return "preview:design:" + taskID, nil
 }
 func (f *fakeCommandService) SubmitDecisionAndResume(taskID, feedback string) error {
 	f.feedbackCalls++
@@ -145,8 +143,12 @@ func (f *fakeCommandService) Export(taskID string, force bool) (engine.ExportRes
 	if f.exportErr != nil {
 		return engine.ExportResult{}, f.exportErr
 	}
+	st := f.exportState
+	if st.TaskID == "" {
+		st = state.TaskState{TaskID: taskID, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed}
+	}
 	return engine.ExportResult{
-		State:        state.TaskState{TaskID: taskID, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed},
+		State:        st,
 		PatchPath:    "/runs/" + taskID + "/candidate.patch",
 		DeliveryPath: "/runs/" + taskID + "/delivery.md",
 	}, nil

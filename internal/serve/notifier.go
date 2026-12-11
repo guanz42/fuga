@@ -4,13 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"fuga/internal/gitops"
 	"fuga/internal/report"
 	"fuga/internal/state"
 	"fuga/internal/validator"
@@ -23,12 +20,11 @@ const (
 
 // BlockingItem describes one currently-blocking finding surfaced to a notification.
 type BlockingItem struct {
-	Stage      string `json:"stage"`
-	FindingID  string `json:"finding_id"`
-	AttemptID  string `json:"attempt_id"` // report attempt_id used to disambiguate ignore --report
-	ReportPath string `json:"report_path,omitempty"`
-	Severity   string `json:"severity"`
-	Claim      string `json:"claim"`
+	Stage     string `json:"stage"`
+	FindingID string `json:"finding_id"`
+	AttemptID string `json:"attempt_id"` // report attempt_id used to disambiguate ignore --report
+	Severity  string `json:"severity"`
+	Claim     string `json:"claim"`
 }
 
 // StageTimelineItem summarizes one required workflow stage for progress card rendering.
@@ -42,41 +38,42 @@ type StageTimelineItem struct {
 // Notification is the structured payload handed to a Notifier when a task undergoes a real
 // state transition worth telling a human about (docs/TECH_DESIGN.md §8.1).
 type Notification struct {
-	TaskID             string
-	TaskTitle          string
-	TransitionSeq      int64
-	Stage              string
-	Event              string
-	DeliveryMode       string // DeliveryModeProgress | DeliveryModeAlert
-	TargetChatID       string // optional per-task override chat_id (empty -> notifier default)
-	TaskStatus         string
-	QualityStatus      string
-	Summary            string
-	ReasonCode         string
-	StageExecutor      string
-	StageDurationMS    int64
-	DevModel           string
-	ReviewModel        string
-	DesignRevision     int
-	CodeRevision       int
-	MaxRevisions       int
-	AgentCallsUsed     int
-	MaxAgentCalls      int
-	TokensUsed         *int64
-	CostUSD            *float64
-	StageTimeline       []StageTimelineItem
-	ChangeSummary       string
-	DesignReviewSummary string
-	DesignPreview       string
-	IsDesignConfirm     bool
-	DeliveryModeLabel   string
-	DeliveryBranch     string
-	DeliveryCommitSHA  string
-	Blocking           []BlockingItem
-	ConsoleURL         string
-	CandidateAvailable bool
-	CanCancel          bool
-	Stale              bool
+	TaskID                 string
+	TaskTitle              string
+	TransitionSeq          int64
+	Stage                  string
+	Event                  string
+	DeliveryMode           string // DeliveryModeProgress | DeliveryModeAlert
+	TargetChatID           string // optional per-task override chat_id (empty -> notifier default)
+	TaskStatus             string
+	QualityStatus          string
+	Summary                string
+	ReasonCode             string
+	StageExecutor          string
+	StageDurationMS        int64
+	DevModel               string
+	ReviewModel            string
+	DesignRevision         int
+	CodeRevision           int
+	MaxRevisions           int
+	AgentCallsUsed         int
+	MaxAgentCalls          int
+	TokensUsed             *int64
+	CostUSD                *float64
+	StageTimeline          []StageTimelineItem
+	VerificationConclusion VerificationConclusion
+	VerificationHistorical bool
+	DesignReviewSummary    string
+	DesignPreview          string
+	IsDesignConfirm        bool
+	DeliveryModeLabel      string
+	DeliveryBranch         string
+	DeliveryCommitSHA      string
+	Blocking               []BlockingItem
+	ConsoleURL             string
+	CandidateAvailable     bool
+	CanCancel              bool
+	Stale                  bool
 }
 
 // Notifier is a pluggable outbound notification sink (Feishu in production, FakeNotifier in tests).
@@ -203,7 +200,15 @@ func (w *Watcher) buildNotification(taskDir string, ev state.Event, mode string)
 		ReasonCode:    ev.ReasonCode,
 		ConsoleURL:    w.consoleURL(ev.TaskID),
 	}
-	populateTaskNotificationFacts(taskDir, &n, w.jobActive)
+	var st state.TaskState
+	if taskDir != "" {
+		if loaded, err := state.Load(taskDir); err == nil && loaded.TaskID == ev.TaskID {
+			st = loaded
+			PopulateNotificationFromState(taskDir, st, &n, w.jobActive)
+		}
+	}
+	n.VerificationHistorical = st.TaskID == "" || ev.TransitionSeq == 0 || st.TransitionSeq != ev.TransitionSeq
+	n.VerificationConclusion = n.verificationForEvent(st)
 	return n
 }
 
@@ -389,35 +394,7 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 	}
 
 	if taskDir != "" {
-		var items []BlockingItem
-		for _, rev := range report.CurrentReviews(st) {
-			raw, rerr := rev.Read(taskDir)
-			if rerr != nil {
-				continue
-			}
-			for _, id := range rev.BlockingFindingIDs {
-				if st.HasIgnoredFinding(rev.Stage, rev.TargetHash, rev.AttemptID, id) {
-					continue
-				}
-				item := BlockingItem{Stage: rev.Stage, FindingID: id, AttemptID: rev.AttemptID, ReportPath: rev.ReportPath}
-				for _, f := range raw.Findings {
-					if f.ID == id {
-						item.Severity = f.Severity
-						item.Claim = f.Claim
-						break
-					}
-				}
-				items = append(items, item)
-			}
-		}
-		n.Blocking = items
-
-		if st.CheckpointSHA != "" && st.BaseSHA != "" &&
-			(n.Event == "task_completed" || n.Event == "local_committed" || n.Event == "branch_committed") {
-			if summary, err := gitops.ChangeSummary(filepath.Join(taskDir, "repo"), st.BaseSHA, st.CheckpointSHA); err == nil {
-				n.ChangeSummary = strings.TrimSpace(summary)
-			}
-		}
+		n.Blocking = openBlockingItems(buildReviewViews(taskDir, st))
 
 		if n.IsDesignConfirm {
 			if rev := st.Evidence.DesignReview; rev != nil && rev.ReportPath != "" {
@@ -437,33 +414,11 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 					n.DesignReviewSummary = strings.TrimSpace(sum)
 				}
 			}
-			if st.ActiveDesignPath != "" && filepath.IsLocal(st.ActiveDesignPath) {
-				if data, rerr := os.ReadFile(filepath.Join(taskDir, st.ActiveDesignPath)); rerr == nil {
-					n.DesignPreview = truncateDesignPreview(string(data), 550)
-				}
+			if design, err := loadActiveDesign(taskDir, st); err == nil {
+				n.DesignPreview = truncateDesign(design, 550, "\n…（点击下方「查看完整设计稿」阅读全文）")
 			}
 		}
 	}
-}
-
-func truncateDesignPreview(s string, maxRunes int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return strings.TrimSpace(string(runes[:maxRunes])) + "\n…（点击下方「查看完整设计稿」阅读全文）"
-}
-
-func populateTaskNotificationFacts(taskDir string, n *Notification, active jobActive) {
-	if taskDir == "" {
-		return
-	}
-	st, err := state.Load(taskDir)
-	if err != nil {
-		return
-	}
-	PopulateNotificationFromState(taskDir, st, n, active)
 }
 
 // consoleURL returns the deep link for a task. It requires a configured console base URL: external

@@ -17,7 +17,10 @@ func TestTaskMenuPagesAndLoadsFreshDetail(t *testing.T) {
 	detail.State.Title = "当前任务标题"
 	svc := &fakeCommandService{detail: detail, tasks: []serve.TaskSummary{
 		{TaskID: "t1"}, {TaskID: "t2"}, {TaskID: "t3"}, {TaskID: "t4"},
-		{TaskID: "t5"}, {TaskID: "t6"}, {TaskID: "t7", Title: "列表时的标题"},
+		{TaskID: "t5"}, {TaskID: "t6"}, {
+			TaskID: "t7", Title: "列表时的标题", TaskStatus: state.TaskCompleted,
+			CurrentStage: state.StageTest, QualityStatus: state.QualityPassed,
+		},
 	}}
 	h := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, nil, svc, CardActionOptions{})
 	ctx := context.Background()
@@ -30,6 +33,9 @@ func TestTaskMenuPagesAndLoadsFreshDetail(t *testing.T) {
 		strings.Contains(listJSON, `"task_id":"t1"`) || strings.Contains(listJSON, "下一页") {
 		t.Fatalf("unexpected second page: %s (%v)", listJSON, err)
 	}
+	if !strings.Contains(listJSON, "工程验证") || !strings.Contains(listJSON, "通过") {
+		t.Fatalf("task list missing stage or quality: %s", listJSON)
+	}
 	act.Value["fuga_action"] = "task_open"
 	act.Value["task_id"] = "t7"
 	opened := h.HandleCardAction(ctx, act)
@@ -38,9 +44,12 @@ func TestTaskMenuPagesAndLoadsFreshDetail(t *testing.T) {
 		!strings.Contains(cardJSON, `"transition_seq":"23"`) {
 		t.Fatalf("task card did not show fresh detail: %s (%v)", cardJSON, err)
 	}
-	for _, kind := range []string{"design", "diff", "delivery", "logs"} {
-		if !strings.Contains(cardJSON, `"kind":"`+kind+`"`) {
-			t.Errorf("task card missing preview %s", kind)
+	if !strings.Contains(cardJSON, `"kind":"design"`) || !strings.Contains(cardJSON, "工程验证") {
+		t.Fatalf("task card missing design preview or verification: %s", cardJSON)
+	}
+	for _, kind := range []string{"diff", "delivery", "logs"} {
+		if strings.Contains(cardJSON, `"kind":"`+kind+`"`) {
+			t.Errorf("task card exposes obsolete preview %s", kind)
 		}
 	}
 	for _, action := range []string{"resume", "design_feedback", "export", "commit_local"} {

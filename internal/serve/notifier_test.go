@@ -251,7 +251,7 @@ type fakeProgressNotifier struct {
 	nextID int
 }
 
-func (f *fakeProgressNotifier) Name() string                       { return "fake-progress" }
+func (f *fakeProgressNotifier) Name() string                                   { return "fake-progress" }
 func (f *fakeProgressNotifier) Notify(_ context.Context, _ Notification) error { return nil }
 func (f *fakeProgressNotifier) SendAndTrack(_ context.Context, n Notification) (string, error) {
 	f.mu.Lock()
@@ -278,6 +278,7 @@ func TestProgressNotifierSchemeACollapseAndRouting(t *testing.T) {
 	st.TransitionSeq = 4
 	st.TaskStatus = state.TaskCompleted
 	st.QualityStatus = state.QualityPassed
+	setPassingVerification(&st)
 	st.Models.Dev = &state.ModelBinding{CLI: "codex", ActualModel: "gpt-5.3-codex"}
 	st.Models.Review = &state.ModelBinding{CLI: "claude", ActualModel: "claude-sonnet-4-6"}
 	writeTask(t, runsRoot, st,
@@ -328,5 +329,9 @@ func TestProgressNotifierSchemeACollapseAndRouting(t *testing.T) {
 	}
 	if len(pn.patched) != 2 || pn.patched[1].n.Event != "task_completed" {
 		t.Fatalf("expected main progress card synced on terminal alert, got %+v", pn.patched)
+	}
+	if pn.sent[0].VerificationConclusion != VerificationPassed || pn.patched[1].n.VerificationConclusion != VerificationPassed {
+		t.Fatalf("collapsed verification result was lost: alert=%q, progress=%q",
+			pn.sent[0].VerificationConclusion, pn.patched[1].n.VerificationConclusion)
 	}
 }

@@ -194,7 +194,7 @@ type CreateTaskRequest struct {
 type CommandService interface {
 	ListTasks() ([]TaskSummary, error)
 	TaskDetail(taskID string) (TaskDetail, error)
-	TaskFullPreview(taskID, kind string) (string, error)
+	TaskDesignPreview(taskID string) (string, error)
 	AllowedRepoAliases() []string
 	CreateAndStart(req CreateTaskRequest) (state.TaskState, error)
 	Cancel(taskID string) error
@@ -252,10 +252,9 @@ func (a *ActionService) TaskDetail(taskID string) (TaskDetail, error) {
 	return LoadTaskDetail(a.runsRoot, taskID, a.jobs.IsActive)
 }
 
-// TaskPreview implements CommandService.
-// TaskFullPreview implements CommandService.
-func (a *ActionService) TaskFullPreview(taskID, kind string) (string, error) {
-	return BuildTaskFullPreview(a.runsRoot, taskID, kind)
+// TaskDesignPreview implements CommandService.
+func (a *ActionService) TaskDesignPreview(taskID string) (string, error) {
+	return buildDesignPreview(a.runsRoot, taskID)
 }
 
 // AllowedRepoAliases returns the sorted list of repository aliases configured in global

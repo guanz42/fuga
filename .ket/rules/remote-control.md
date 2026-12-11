@@ -18,4 +18,6 @@ summary: "远程执行、鉴权、飞书卡片与持久化去重"
 
 - **飞书交互卡片与阶段通知边界（v0.3–v0.4）：** 阶段通知采用「单任务主进度卡原地 `Patch` 刷新 + 阻塞/失败/确认/终态发新卡强提醒」模式：`models_admitted`/`resume_started`/`stage_started`/`stage_completed`/`stage_needs_fix`/`finding_ignored` 原地更新主卡（呈现任务标题、五阶段进度与执行 Agent/模型、耗时与预算，托管 `RUNNING` 态提供带二次确认的「中止任务」按钮）；所有失败、阻断、等待确认、取消与完成事件必须发新告警卡（过滤 `task_initialized`，同批折叠紧邻终态的冗余 `stage_completed`）且保留中文诊断与 `Summary` 原文；飞书建单任务通知优先回推发起会话，回退全局 `notify_chat_id`。飞书只注册菜单推送与卡片回调。无参数操作通过 `new`、`list`、`repos`、`help` 菜单触发，有参数操作绑定所选任务并通过卡片完成。单聊文本与群聊 @ 都不触发指令。卡片交互支持 `new` 表单建单（`repo_alias`/`mode`/`title`/`goal`/`base_ref`/`test_cmd`/`target_files`）、阻塞卡内嵌 `fuga_ignore_form`、`Resume`、`Cancel`、`Export`（未通过或未完成候选的 `Export --force` 附原生 `confirm` 弹窗）以及完成通过卡的「本地合并提交」/「新建本地分支」（均附原生 `confirm` 弹窗、严禁 `git push`）。按钮与阻塞表单载荷绑定发卡时的 `task_id` 与 `transition_seq`，点击陈旧卡片直接拒绝并弹 `Toast` 提示过期同时移除控件；慢操作（`create_task`/`export`/`commit_local`）均采用短同步窗口 + 异步 `Patch` / 文本降级回刷以防触碰飞书 3 秒回调超时（见 [Q-009](../questions/Q-009.md)、[ADR-006](../decisions/006-local-merge-commit-and-progress-cards.md)、`docs/PRD.md` §4.3 与 `docs/TECH_DESIGN.md` §8）。
 
+- **任务查看**：飞书任务列表展示任务标题、状态、当前阶段和质量结论。详情卡展示工程验证结论、待处置阻塞项，并仅提供当前设计稿预览。旧 Diff、验证日志和交付报告预览按钮通过鉴权后仅返停用提示。详细证据仍通过控制台及本机任务产物查阅。验证事件的摘要展示遵循 ADR-006，例外提案见 [Q-010](../questions/Q-010.md)。
+
 来源见[工作流规则](workflow-orchestration.md#来源与未知项)。

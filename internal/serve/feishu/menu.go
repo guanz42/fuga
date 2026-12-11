@@ -172,7 +172,7 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 	return nil
 }
 
-const menuHelp = "点击「新建任务」打开建单表单。点击「任务列表」并选择任务，可查看状态、设计稿、代码 Diff、交付报告和日志，也可按任务状态恢复、中止、提交设计意见、忽略评审项、导出或本地提交。点击「仓库列表」查看可用于建单的仓库。"
+const menuHelp = "点击「新建任务」打开建单表单。点击「任务列表」并选择任务，可查看任务状态、验证结论和当前设计稿，也可按任务状态恢复、中止、提交设计意见、忽略评审项、导出或本地提交。点击「仓库列表」查看可用于建单的仓库。"
 
 func (h *MenuHandler) reposMenuText() string {
 	aliases := h.svc.AllowedRepoAliases()

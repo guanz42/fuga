@@ -40,9 +40,13 @@ func TestAPIListAndDetail(t *testing.T) {
 		Stage: state.StageDesign, Result: state.StageResultFailed, AttemptID: "a1",
 		ReasonCode: state.ReasonDesignOutputEmpty, Summary: "design output is empty",
 	}}
-	writeTask(t, runsRoot, st,
+	taskDir := writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-http", TransitionSeq: 1, Stage: state.StageDev, Event: "stage_started", TaskStatus: state.TaskRunning, QualityStatus: state.QualityPending},
 	)
+	const delivery = "# Delivery\nEvidence is available in Web."
+	if err := os.WriteFile(filepath.Join(taskDir, "delivery.md"), []byte(delivery), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h := srv.Handler()
 
 	// GET /api/tasks
@@ -71,6 +75,10 @@ func TestAPIListAndDetail(t *testing.T) {
 	}
 	if detail.TaskID != "task-http" || detail.State.TaskStatus != state.TaskRunning {
 		t.Errorf("unexpected detail: %+v", detail)
+	}
+
+	if detail.DeliveryMarkdown != delivery {
+		t.Errorf("delivery_markdown = %q, want %q", detail.DeliveryMarkdown, delivery)
 	}
 
 	if len(detail.State.StageHistory) != 1 || detail.State.StageHistory[0] != st.StageHistory[0] {

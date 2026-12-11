@@ -31,7 +31,12 @@ func buildTaskListCard(tasks []serve.TaskSummary, page int) map[string]any {
 		if task.Title != "" {
 			label = truncateRunes(task.Title, 70) + "（" + task.TaskID + "）"
 		}
-		label += " · " + presentation.TaskStatusLabel(task.TaskStatus)
+		label = strings.Join([]string{
+			label,
+			presentation.TaskStatusLabel(task.TaskStatus),
+			presentation.StageLabel(task.CurrentStage),
+			presentation.QualityStatusLabel(task.QualityStatus),
+		}, " · ")
 		button := cardButton("打开任务", map[string]string{
 			"fuga_action": "task_open", "task_id": task.TaskID, "menu_page": strconv.Itoa(page),
 		})
@@ -99,15 +104,9 @@ func buildTaskMenuCard(detail serve.TaskDetail, n serve.Notification, page int) 
 			"menu_page":      strconv.Itoa(page),
 		}
 	}
-	var previews []map[string]any
-	for _, item := range []struct{ kind, label string }{
-		{"design", "设计稿"}, {"diff", "代码 Diff"}, {"delivery", "交付报告"}, {"logs", "日志"},
-	} {
-		payload := value("preview")
-		payload["kind"] = item.kind
-		previews = append(previews, cardButton(item.label, payload))
-	}
-	elements = append(elements, actionRow(previews...))
+	preview := value("preview")
+	preview["kind"] = "design"
+	elements = append(elements, actionRow(cardButton("设计稿", preview)))
 
 	if n.CanCancel {
 		cancel := buildCancelButton(n)
