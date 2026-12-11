@@ -16,7 +16,6 @@ import (
 	"fuga/internal/engine"
 	"fuga/internal/serve"
 	"fuga/internal/state"
-	"fuga/internal/validator"
 )
 
 const defaultExportSyncWait = 1500 * time.Millisecond
@@ -510,7 +509,14 @@ func (h *CardActionHandler) handleDesignFeedbackCallback(act InboundCardAction, 
 func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID string) CardActionResult {
 	taskID := strings.TrimSpace(act.Value["task_id"])
 	kind := strings.ToLower(strings.TrimSpace(act.Value["kind"]))
-	if taskID == "" || (kind != "design" && kind != "diff" && kind != "delivery" && kind != "logs") {
+	switch kind {
+	case "diff", "delivery", "logs":
+		return toastResult("info", previewDisabledText)
+	case "design":
+		if taskID == "" {
+			return toastResult("error", "无效的预览按钮载荷")
+		}
+	default:
 		return toastResult("error", "无效的预览按钮载荷")
 	}
 	targetChat := strings.TrimSpace(act.OpenChatID)
@@ -518,10 +524,10 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 		targetChat = strings.TrimSpace(act.OperatorOpenID)
 	}
 	if targetChat == "" || (h.sendCard == nil && h.sendText == nil) {
-		return toastResult("warning", fmt.Sprintf("无法推送到聊天，请发送 show %s %s 查看", taskID, kind))
+		return toastResult("warning", fmt.Sprintf("无法推送到聊天，请发送 show %s design 查看", taskID))
 	}
 
-	content, err := h.svc.TaskFullPreview(taskID, kind)
+	content, err := h.svc.TaskDesignPreview(taskID, true)
 	if err != nil {
 		return toastResult("error", fmt.Sprintf("读取内容失败。%s", serve.ActionErrorText(err)))
 	}
@@ -529,36 +535,23 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 		return res
 	}
 
-	label := "设计稿"
-	switch kind {
-	case "diff":
-		label = "代码 Diff"
-	case "delivery":
-		label = "交付报告"
-	case "logs":
-		label = "验证日志"
-	}
-	chunks := splitTextChunks(content, 2800)
+	chunks := splitTextChunks(content, serve.DesignPreviewPageRunes)
+	title := taskID + " · 设计稿"
 	sendAll := func(bgCtx context.Context) {
 		for idx, chunk := range chunks {
 			sendCtx, cancel := context.WithTimeout(bgCtx, sdkReqTimeout)
-			title := fmt.Sprintf("%s · %s", taskID, label)
 			note := fmt.Sprintf("第 %d/%d 段", idx+1, len(chunks))
 			if len(chunks) == 1 {
 				note = "完整内容"
 			}
 			sent := false
 			if h.sendCard != nil {
-				md := chunk
-				if kind == "diff" || kind == "logs" {
-					md = "```text\n" + chunk + "\n```"
-				}
-				if cardJSON, merr := BuildDocumentPreviewCard(title, md, note); merr == nil {
+				if cardJSON, merr := BuildDocumentPreviewCard(title, chunk, note); merr == nil {
 					if serr := h.sendCard(sendCtx, targetChat, cardJSON); serr == nil {
 						sent = true
 					} else {
 						slog.Warn("feishu: send preview card failed, falling back to text",
-							"task_id", taskID, "kind", kind, "chunk", idx+1, "error", serr)
+							"task_id", taskID, "chunk", idx+1, "error", serr)
 					}
 				}
 			}
@@ -566,7 +559,7 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 				text := fmt.Sprintf("%s（%s）\n\n%s", title, note, chunk)
 				if serr := h.sendText(sendCtx, targetChat, text); serr != nil {
 					slog.Warn("feishu: send preview text failed",
-						"task_id", taskID, "kind", kind, "chunk", idx+1, "error", serr)
+						"task_id", taskID, "chunk", idx+1, "error", serr)
 				}
 			}
 			cancel()
@@ -582,16 +575,13 @@ func (h *CardActionHandler) handlePreviewCallback(act InboundCardAction, eventID
 	}
 
 	// Keep the original confirmation/completion card intact so the user can act right after reading.
-	return toastResult("info", fmt.Sprintf("已将%s发送至当前聊天（共 %d 段）", label, len(chunks)))
+	return toastResult("info", fmt.Sprintf("设计稿共 %d 段，将发送至当前聊天。", len(chunks)))
 }
 
 func splitTextChunks(s string, maxRunes int) []string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
 	if s == "" {
 		return []string{"（内容为空）"}
-	}
-	if maxRunes <= 0 {
-		maxRunes = 2800
 	}
 	var chunks []string
 	var cur strings.Builder
@@ -797,6 +787,7 @@ func applyCommitResult(n serve.Notification, res engine.CommitResult) serve.Noti
 	n.TaskStatus = res.State.TaskStatus
 	n.QualityStatus = res.State.QualityStatus
 	n.TransitionSeq = res.State.TransitionSeq
+	n.VerificationConclusion = serve.VerificationConclusionForState(res.State)
 	n.DeliveryModeLabel = res.Mode
 	n.DeliveryBranch = res.Branch
 	n.DeliveryCommitSHA = res.CommitSHA
@@ -915,21 +906,6 @@ func (h *CardActionHandler) finishAsyncExport(ctx context.Context, act InboundCa
 
 func (h *CardActionHandler) notificationFromDetail(d serve.TaskDetail) serve.Notification {
 	st := d.State
-	var blocking []serve.BlockingItem
-	for _, rev := range d.ActiveReviews {
-		for _, f := range rev.Findings {
-			if f.Disposition == validator.StatusOpen {
-				blocking = append(blocking, serve.BlockingItem{
-					Stage:      rev.Stage,
-					FindingID:  f.ID,
-					AttemptID:  rev.AttemptID,
-					ReportPath: rev.ReportPath,
-					Severity:   f.Severity,
-					Claim:      f.Claim,
-				})
-			}
-		}
-	}
 	consoleURL := ""
 	if h.consoleBaseURL != "" {
 		consoleURL = h.consoleBaseURL + "/tasks/" + st.TaskID
@@ -942,12 +918,12 @@ func (h *CardActionHandler) notificationFromDetail(d serve.TaskDetail) serve.Not
 		Event:              "card_action",
 		TaskStatus:         st.TaskStatus,
 		QualityStatus:      st.QualityStatus,
-		Blocking:           blocking,
+		Blocking:           d.OpenBlockingItems(),
 		ConsoleURL:         consoleURL,
 		CandidateAvailable: st.CandidateAvailable && st.CheckpointSHA != "",
 	}
 	serve.PopulateNotificationFromState("", st, &n, func(string) bool { return d.ActiveJob })
-	n.Blocking = blocking
+	n.VerificationConclusion = serve.VerificationConclusionForState(st)
 	return n
 }
 
@@ -955,6 +931,7 @@ func applyExportResult(n serve.Notification, res engine.ExportResult) serve.Noti
 	n.TaskStatus = res.State.TaskStatus
 	n.QualityStatus = res.State.QualityStatus
 	n.TransitionSeq = res.State.TransitionSeq
+	n.VerificationConclusion = serve.VerificationConclusionForState(res.State)
 	n.CandidateAvailable = res.State.CandidateAvailable && res.State.CheckpointSHA != ""
 	return n
 }

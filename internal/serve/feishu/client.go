@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 
 	"fuga/internal/presentation"
 	"fuga/internal/serve"
+	"fuga/internal/state"
 )
 
 const (
@@ -359,6 +361,7 @@ func BuildProgressCardObject(n serve.Notification, actionNote string) map[string
 		}
 		fmt.Fprintf(&b, "当前阶段：%s\n", escapeMarkdown(stageLine))
 	}
+	appendConclusions(&b, n)
 	if metrics := formatMetricsLine(n); metrics != "" {
 		fmt.Fprintf(&b, "%s\n", escapeMarkdown(metrics))
 	}
@@ -392,9 +395,7 @@ func BuildProgressCardObject(n serve.Notification, actionNote string) map[string
 		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
 			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
 	}
-	if isAbsoluteURL(n.ConsoleURL) {
-		b.WriteString("\n[打开控制台](" + n.ConsoleURL + ")")
-	}
+	appendEvidenceLink(&b, n)
 
 	elements := []map[string]any{
 		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": b.String()}},
@@ -444,9 +445,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		fmt.Fprintf(&b, "Agent 模型：%s\n", escapeMarkdown(modelLine))
 	}
 	fmt.Fprintf(&b, "事件：%s · 序号 %d\n", escapeMarkdown(presentation.EventLabel(n.Event)), n.TransitionSeq)
-	if n.QualityStatus != "" {
-		fmt.Fprintf(&b, "质量结论：%s\n", escapeMarkdown(presentation.QualityStatusLabel(n.QualityStatus)))
-	}
+	appendConclusions(&b, n)
 	if metrics := formatMetricsLine(n); metrics != "" {
 		fmt.Fprintf(&b, "%s\n", escapeMarkdown(metrics))
 	}
@@ -465,24 +464,17 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
 			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
 	}
-	if strings.TrimSpace(n.ChangeSummary) != "" {
-		b.WriteString("\n**变更统计**\n")
-		b.WriteString(escapeMarkdown(truncateRunesPreserveNewlines(n.ChangeSummary, 600)))
-		b.WriteString("\n")
-	}
 	if len(n.Blocking) > 0 {
 		b.WriteString("\n**阻塞项**\n")
 		for _, it := range n.Blocking {
 			fmt.Fprintf(&b, "- %s · %s · %s · %s（报告尝试 %s）\n",
 				escapeMarkdown(presentation.StageLabel(it.Stage)),
 				escapeMarkdown(presentation.SeverityLabel(it.Severity)),
-				escapeMarkdown(it.FindingID), escapeMarkdown(it.Claim), escapeMarkdown(it.AttemptID),
+				escapeMarkdown(it.FindingID), escapeMarkdown(blockingClaim(it.Claim)), escapeMarkdown(it.AttemptID),
 			)
 		}
 	}
-	if isAbsoluteURL(n.ConsoleURL) {
-		b.WriteString("\n[打开控制台](" + n.ConsoleURL + ")")
-	}
+	appendEvidenceLink(&b, n)
 
 	elements := []map[string]any{
 		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": b.String()}},
@@ -522,15 +514,87 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 	}
 }
 
+func appendConclusions(b *strings.Builder, n serve.Notification) {
+	fmt.Fprintf(b, "质量结论：%s\n", escapeMarkdown(presentation.QualityStatusLabel(n.QualityStatus)))
+	fmt.Fprintf(b, "工程验证：%s\n", verificationConclusionText(n.VerificationConclusion, n.VerificationHistorical))
+}
+
+func verificationConclusionText(conclusion serve.VerificationConclusion, historical bool) string {
+	switch conclusion {
+	case serve.VerificationRunning:
+		return "验证进行中"
+	case serve.VerificationFailed:
+		return "验证未通过"
+	case serve.VerificationUnconfirmed:
+		return "未确认测试执行"
+	case serve.VerificationPassed:
+		return "验证通过"
+	case serve.VerificationCancelled:
+		return "验证已取消"
+	default:
+		if historical {
+			return "暂无该事件的验证结论"
+		}
+		return "暂无当前验证结论"
+	}
+}
+
+func appendEvidenceLink(b *strings.Builder, n serve.Notification) {
+	if isAbsoluteURL(n.ConsoleURL) {
+		b.WriteString("\n[打开控制台](" + n.ConsoleURL + ")")
+		return
+	}
+	if n.TaskStatus == state.TaskCompleted || (n.CandidateAvailable && n.TaskStatus != state.TaskRunning) {
+		b.WriteString("\n详细证据请在运行 Fuga 的主机上查看此任务的产物。")
+	}
+}
+
 func appendDiagnosticAndSummary(b *strings.Builder, n serve.Notification) {
-	diagnosis := strings.TrimSpace(presentation.Diagnostic(n.ReasonCode, n.Summary))
-	rawSummary := strings.TrimSpace(n.Summary)
+	diagnosis := presentation.ReasonText(n.ReasonCode)
+	if n.IsVerificationEvent() {
+		diagnosis = verificationDiagnostic(n)
+	}
 	if diagnosis != "" {
 		b.WriteString("\n" + escapeMarkdown(diagnosis) + "\n")
 	}
-	if rawSummary != "" && rawSummary != diagnosis {
-		b.WriteString("详情：" + escapeMarkdown(truncateRunes(rawSummary, 300)) + "\n")
+
+	// ADR-006 requires a bounded excerpt until the Q-010 exception is approved.
+	if raw := strings.TrimSpace(n.Summary); raw != "" && raw != diagnosis {
+		prefix := ""
+		if diagnosis != "" {
+			prefix = "详情："
+		}
+		b.WriteString(prefix + escapeMarkdown(truncateRunes(raw, 300)) + "\n")
 	}
+}
+
+func verificationDiagnostic(n serve.Notification) string {
+	switch n.ReasonCode {
+	case state.ReasonVerificationCommandMissing, state.ReasonVerificationWorkspaceChanged,
+		state.ReasonVerificationExecutionFailed, state.ReasonVerificationExecutionUnconfirmed,
+		state.ReasonVerificationPassed, state.ReasonWorkspaceCheckpointMismatch, state.ReasonTaskCancelled:
+		return presentation.ReasonText(n.ReasonCode)
+	}
+	switch n.Event {
+	case "stage_started":
+		return "已开始工程验证。"
+	case "stage_completed":
+		return "工程验证阶段已结束。"
+	case "verification_failed":
+		return "工程验证未满足通过条件，请查看控制台或本地验证日志。"
+	case "verification_tamper":
+		return presentation.ReasonText(state.ReasonVerificationWorkspaceChanged)
+	case "workspace_dirty":
+		return presentation.ReasonText(state.ReasonWorkspaceCheckpointMismatch)
+	case "task_cancelled":
+		return presentation.ReasonText(state.ReasonTaskCancelled)
+	default:
+		return "工程验证状态已更新，详细原因请查阅验证证据。"
+	}
+}
+
+func blockingClaim(claim string) string {
+	return truncateRunes(strings.Join(strings.Fields(claim), " "), 160)
 }
 
 func formatModelLine(n serve.Notification) string {
@@ -598,7 +662,7 @@ func shortCommitSHA(sha string) string {
 func buildIgnoreBlockingForm(n serve.Notification) map[string]any {
 	options := make([]map[string]any, 0, len(n.Blocking))
 	for _, it := range n.Blocking {
-		label := fmt.Sprintf("[%s] %s: %s", presentation.SeverityLabel(it.Severity), it.FindingID, truncateRunes(it.Claim, 40))
+		label := fmt.Sprintf("[%s] %s: %s", presentation.SeverityLabel(it.Severity), it.FindingID, truncateRunes(blockingClaim(it.Claim), 40))
 		options = append(options, map[string]any{
 			"text":  map[string]any{"tag": "plain_text", "content": label},
 			"value": it.AttemptID + "|" + it.FindingID,
@@ -677,7 +741,7 @@ func buildDesignFeedbackForm(n serve.Notification) map[string]any {
 	}
 }
 
-// BuildDocumentPreviewCard renders a read-only Feishu card carrying a chunk of design.md or code diff.
+// BuildDocumentPreviewCard renders a read-only Feishu card carrying a chunk of the current design.
 func BuildDocumentPreviewCard(title, contentMarkdown, note string) (string, error) {
 	return marshalCard(BuildCreateTaskResultCard(title, "blue", contentMarkdown, note))
 }
@@ -807,17 +871,6 @@ func buildCardActions(n serve.Notification) []map[string]any {
 			actions = append(actions, map[string]any{
 				"tag":  "button",
 				"type": "default",
-				"text": map[string]any{"tag": "plain_text", "content": "查看代码 Diff"},
-				"value": map[string]string{
-					"fuga_action":    "preview",
-					"kind":           "diff",
-					"task_id":        n.TaskID,
-					"transition_seq": seqStr,
-				},
-			})
-			actions = append(actions, map[string]any{
-				"tag":  "button",
-				"type": "default",
 				"text": map[string]any{"tag": "plain_text", "content": "导出补丁"},
 				"value": map[string]string{
 					"fuga_action":    "export",
@@ -881,7 +934,8 @@ func escapeMarkdown(s string) string {
 // isAbsoluteURL reports whether s is an http(s) URL suitable for a lark_md link. Relative paths are
 // rejected because Feishu requires absolute URLs and an external notification has no request context.
 func isAbsoluteURL(s string) bool {
-	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+	u, err := url.Parse(s)
+	return err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https")
 }
 
 func buildStrPtr(s string) *string { return &s }

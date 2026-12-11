@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"fuga/internal/state"
 )
@@ -160,6 +162,69 @@ func TestLoadTaskDetail(t *testing.T) {
 	}
 	if _, err := LoadTaskDetail(runsRoot, "../escape", nil); !isNotFound(err) {
 		t.Errorf("expected not-found for unsafe id, got %v", err)
+	}
+}
+
+func TestDesignPreviewUsesActiveSafePathAndBounds(t *testing.T) {
+	runsRoot := t.TempDir()
+	st := mkState("task-design", "2026-12-01T10:00:00Z")
+	st.ActiveDesignPath = "v2/design.md"
+	taskDir := writeTask(t, runsRoot, st)
+
+	if got, err := buildDesignPreview(runsRoot, st.TaskID, false); err != nil || got != noDesignPreview {
+		t.Fatalf("missing design preview = %q, %v", got, err)
+	}
+	if _, err := buildDesignPreview(runsRoot, "../task-design", false); !isNotFound(err) {
+		t.Fatalf("unsafe task ID accepted: %v", err)
+	}
+
+	versionDir := filepath.Join(taskDir, "v2")
+	if err := os.Mkdir(versionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("当前设计", maxFullDesignRunes)
+	if err := os.WriteFile(filepath.Join(versionDir, "design.md"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, full := range []bool{false, true} {
+		want := DesignPreviewPageRunes
+		if full {
+			want = maxFullDesignRunes
+		}
+		got, err := buildDesignPreview(runsRoot, st.TaskID, full)
+		if err != nil || utf8.RuneCountInString(got) != want || !strings.Contains(got, "内容已截断") ||
+			!strings.HasPrefix(got, "当前设计") {
+			t.Fatalf("full=%t preview runes=%d, want %d with truncation note, err=%v",
+				full, utf8.RuneCountInString(got), want, err)
+		}
+	}
+
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "design.md"), []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(taskDir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "design.md"), filepath.Join(taskDir, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"../outside/design.md", "escape/design.md", "escape.md", "v2"} {
+		st.ActiveDesignPath = path
+		if err := state.SaveAtomic(taskDir, st); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildDesignPreview(runsRoot, st.TaskID, true); !isNotFound(err) {
+			t.Fatalf("unsafe design path %q accepted: %v", path, err)
+		}
+	}
+	taskID := st.TaskID
+	st.TaskID, st.ActiveDesignPath = "other-task", "v2/design.md"
+	if err := state.SaveAtomic(taskDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDesignPreview(runsRoot, taskID, false); !isNotFound(err) {
+		t.Fatalf("mismatched task ID accepted: %v", err)
 	}
 }
 

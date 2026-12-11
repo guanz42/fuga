@@ -13,17 +13,17 @@ import (
 )
 
 type fakeCommandService struct {
-	tasks        []serve.TaskSummary
-	detail       serve.TaskDetail
-	detailFn     func(taskID string) (serve.TaskDetail, error)
-	aliases      []string
-	createCalls  int
-	lastCreate   serve.CreateTaskRequest
-	createState  state.TaskState
-	createErr    error
-	ignoreCalls  int
-	exportCalls  int
-	resumeCalls  int
+	tasks         []serve.TaskSummary
+	detail        serve.TaskDetail
+	detailFn      func(taskID string) (serve.TaskDetail, error)
+	aliases       []string
+	createCalls   int
+	lastCreate    serve.CreateTaskRequest
+	createState   state.TaskState
+	createErr     error
+	ignoreCalls   int
+	exportCalls   int
+	resumeCalls   int
 	cancelCalls   int
 	commitCalls   int
 	previewCalls  int
@@ -31,10 +31,10 @@ type fakeCommandService struct {
 	lastFeedback  struct{ taskID, text string }
 	feedbackErr   error
 	lastCancel    string
-	lastPreview  struct{ taskID, kind string }
-	previewText  string
-	previewErr   error
-	lastCommit   struct {
+	lastPreview   string
+	previewText   string
+	previewErr    error
+	lastCommit    struct {
 		taskID string
 		opts   engine.CommitOptions
 	}
@@ -42,8 +42,8 @@ type fakeCommandService struct {
 	commitErr  error
 	cancelErr  error
 	lastIgnore struct{ taskID, reportID, findingID, reason string }
-	onIgnore     func(taskID, reportAttemptID, findingID, reason string)
-	lastExport   struct {
+	onIgnore   func(taskID, reportAttemptID, findingID, reason string)
+	lastExport struct {
 		taskID string
 		force  bool
 	}
@@ -52,9 +52,10 @@ type fakeCommandService struct {
 		from   string
 		rebind bool
 	}
-	resumeErr  error
-	ignoreErr  error
-	exportErr  error
+	resumeErr   error
+	ignoreErr   error
+	exportErr   error
+	exportState state.TaskState
 }
 
 func (f *fakeCommandService) ListTasks() ([]serve.TaskSummary, error) { return f.tasks, nil }
@@ -64,20 +65,16 @@ func (f *fakeCommandService) TaskDetail(taskID string) (serve.TaskDetail, error)
 	}
 	return f.detail, nil
 }
-func (f *fakeCommandService) TaskPreview(taskID, kind string) (string, error) {
+func (f *fakeCommandService) TaskDesignPreview(taskID string, _ bool) (string, error) {
 	f.previewCalls++
-	f.lastPreview.taskID = taskID
-	f.lastPreview.kind = kind
+	f.lastPreview = taskID
 	if f.previewErr != nil {
 		return "", f.previewErr
 	}
 	if f.previewText != "" {
 		return f.previewText, nil
 	}
-	return "preview:" + kind + ":" + taskID, nil
-}
-func (f *fakeCommandService) TaskFullPreview(taskID, kind string) (string, error) {
-	return f.TaskPreview(taskID, kind)
+	return "preview:design:" + taskID, nil
 }
 func (f *fakeCommandService) SubmitDecisionAndResume(taskID, feedback string) error {
 	f.feedbackCalls++
@@ -154,8 +151,12 @@ func (f *fakeCommandService) Export(taskID string, force bool) (engine.ExportRes
 	if f.exportErr != nil {
 		return engine.ExportResult{}, f.exportErr
 	}
+	st := f.exportState
+	if st.TaskID == "" {
+		st = state.TaskState{TaskID: taskID, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed}
+	}
 	return engine.ExportResult{
-		State:        state.TaskState{TaskID: taskID, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed},
+		State:        st,
 		PatchPath:    "/runs/" + taskID + "/candidate.patch",
 		DeliveryPath: "/runs/" + taskID + "/delivery.md",
 	}, nil
@@ -257,9 +258,14 @@ func TestCommandHandlerPersistentEventDedupeAndEndToEndCommands(t *testing.T) {
 			TaskID: "t1",
 			State:  state.TaskState{TaskID: "t1", TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending, CurrentStage: state.StageReview, ProcessState: state.ProcessIdle},
 			ActiveReviews: []serve.ReviewView{{
-				Stage:     state.StageReview,
-				AttemptID: "att-9",
-				Findings:  []serve.FindingView{{ID: "F-001", Severity: "HIGH", Disposition: "OPEN", Claim: "bug"}},
+				Stage:       state.StageReview,
+				AttemptID:   "att-9",
+				BlockingIDs: []string{"F-001", "F-003"},
+				Findings: []serve.FindingView{
+					{ID: "F-001", Severity: "HIGH", Disposition: "OPEN", Claim: "bug"},
+					{ID: "F-002", Severity: "LOW", Disposition: "OPEN", Claim: "optional"},
+					{ID: "F-003", Severity: "HIGH", Disposition: "IGNORED", Claim: "ignored"},
+				},
 			}},
 		},
 	}
@@ -297,7 +303,12 @@ func TestCommandHandlerPersistentEventDedupeAndEndToEndCommands(t *testing.T) {
 		t.Errorf("status reply missing blocking finding/attempt: %q", replies[3])
 	}
 
-	if !strings.Contains(replies[3], "等待人工处理（WAITING_USER）") ||
+	for _, id := range []string{"F-002", "F-003"} {
+		if strings.Contains(replies[3], id) {
+			t.Errorf("status surfaced non-blocking finding %s: %q", id, replies[3])
+		}
+	}
+	if !strings.Contains(replies[3], "工程验证") || !strings.Contains(replies[3], "等待人工处理（WAITING_USER）") ||
 		!strings.Contains(replies[4], "代码评审（review）") ||
 		!strings.Contains(commandHelp(), "--report <attempt-id>") {
 		t.Fatalf("expected localized status, list, and copyable help: %q", replies)
@@ -324,7 +335,7 @@ func TestCommandHandlerNewMobileCommands(t *testing.T) {
 	dir := t.TempDir()
 	w := serve.NewWatcher(filepath.Join(dir, "runs"), filepath.Join(dir, "serve-state.json"), time.Hour, nil, nil)
 	svc := &fakeCommandService{
-		previewText: "1 file changed, 10 insertions(+)",
+		previewText: "当前设计正文",
 		tasks: []serve.TaskSummary{
 			{TaskID: "t1", Title: "支持本地提交", TaskStatus: state.TaskCompleted, QualityStatus: state.QualityPassed, CurrentStage: state.StageTest},
 		},
@@ -346,8 +357,10 @@ func TestCommandHandlerNewMobileCommands(t *testing.T) {
 	})
 
 	for _, m := range []InboundMessage{
-		{EventID: "ev-diff", OpenID: "ou_owner", ChatID: "oc_1", Text: "diff t1"},
+		{EventID: "ev-diff", OpenID: "ou_owner", ChatID: "oc_1", Text: "@_user_1 fuga diff t1"},
 		{EventID: "ev-show", OpenID: "ou_owner", ChatID: "oc_1", Text: "show t1 delivery"},
+		{EventID: "ev-logs", OpenID: "ou_owner", ChatID: "oc_1", Text: "show t1 logs"},
+		{EventID: "ev-design", OpenID: "ou_owner", ChatID: "oc_1", Text: "show t1 design"},
 		{EventID: "ev-fb", OpenID: "ou_owner", ChatID: "oc_1", Text: `feedback t1 "拆分菜单守卫到独立函数"`},
 		{EventID: "ev-cancel", OpenID: "ou_owner", ChatID: "oc_1", Text: "cancel t1"},
 		{EventID: "ev-commit", OpenID: "ou_owner", ChatID: "oc_1", Text: `commit t1 --message "feat: done"`},
@@ -359,7 +372,7 @@ func TestCommandHandlerNewMobileCommands(t *testing.T) {
 			t.Fatalf("HandleMessage(%s): %v", m.EventID, err)
 		}
 	}
-	if svc.previewCalls != 2 || svc.lastPreview.kind != "delivery" {
+	if svc.previewCalls != 1 || svc.lastPreview != "t1" {
 		t.Fatalf("unexpected preview calls: %d %+v", svc.previewCalls, svc.lastPreview)
 	}
 	if svc.cancelCalls != 1 || svc.lastCancel != "t1" {
@@ -371,11 +384,20 @@ func TestCommandHandlerNewMobileCommands(t *testing.T) {
 	if svc.feedbackCalls != 1 || svc.lastFeedback.text != "拆分菜单守卫到独立函数" {
 		t.Fatalf("unexpected feedback calls: %d %+v", svc.feedbackCalls, svc.lastFeedback)
 	}
-	if !strings.Contains(replies[4], "未 push") || !strings.Contains(replies[6], "支持本地提交") || !strings.Contains(replies[6], "codex / gpt-5.3-codex") {
+	for _, reply := range replies[:3] {
+		if !strings.Contains(reply, "已停用") || !strings.Contains(reply, "status") {
+			t.Errorf("unexpected disabled preview reply: %q", reply)
+		}
+	}
+	if !strings.Contains(replies[3], svc.previewText) {
+		t.Errorf("missing current design: %q", replies[3])
+	}
+	if !strings.Contains(replies[6], "未 push") || !strings.Contains(replies[8], "支持本地提交") ||
+		!strings.Contains(replies[8], "codex / gpt-5.3-codex") {
 		t.Errorf("unexpected replies: %q", replies)
 	}
-	if !strings.Contains(replies[7], "支持本地提交（t1）") {
-		t.Errorf("list reply missing title: %q", replies[7])
+	if !strings.Contains(replies[9], "支持本地提交（t1）") {
+		t.Errorf("list reply missing title: %q", replies[9])
 	}
 }
 

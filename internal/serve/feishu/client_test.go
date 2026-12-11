@@ -266,10 +266,15 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 
 	t.Run("WAITING_USER with candidate shows Resume + force Export with confirm", func(t *testing.T) {
 		c, err := BuildCardContent(serve.Notification{
-			TaskID: "t-1", TransitionSeq: 7, TaskStatus: "WAITING_USER", QualityStatus: "FAILED", CandidateAvailable: true,
+			TaskID: "t-1", TransitionSeq: 7, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed,
+			CandidateAvailable: true, VerificationConclusion: serve.VerificationFailed,
 		})
 		if err != nil {
 			t.Fatalf("BuildCardContent: %v", err)
+		}
+		if verification, action := strings.Index(c, "验证未通过"), strings.Index(c, "强制导出"); verification < 0 ||
+			action < verification || !strings.Contains(c, "运行 Fuga 的主机") {
+			t.Fatalf("force export card missing conclusions or local evidence hint before its actions: %s", c)
 		}
 		acts := extractActions(t, c)
 		if len(acts) != 2 {
@@ -289,16 +294,18 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("COMPLETED PASSED with candidate shows local commit, branch, diff preview, and non-force Export", func(t *testing.T) {
+	t.Run("COMPLETED with accepted risk shows local commit, branch, and non-force Export", func(t *testing.T) {
 		c, err := BuildCardContent(serve.Notification{
-			TaskID: "t-2", TaskTitle: "优化通知卡片", TransitionSeq: 9, TaskStatus: "COMPLETED", QualityStatus: "PASSED", CandidateAvailable: true,
+			TaskID: "t-2", TaskTitle: "优化通知卡片", TransitionSeq: 9,
+			TaskStatus: state.TaskCompleted, QualityStatus: state.QualityAcceptedWithRisks,
+			CandidateAvailable: true, VerificationConclusion: serve.VerificationPassed,
 		})
 		if err != nil {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
 		acts := extractActions(t, c)
-		if len(acts) != 4 {
-			t.Fatalf("expected 4 buttons (commit, branch, diff, export), got %d: %+v", len(acts), acts)
+		if len(acts) != 3 {
+			t.Fatalf("expected 3 buttons (commit, branch, export), got %d: %+v", len(acts), acts)
 		}
 		v0 := acts[0]["value"].(map[string]any)
 		if v0["fuga_action"] != "commit_local" || v0["mode"] != "merge" || acts[0]["confirm"] == nil {
@@ -309,15 +316,12 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 			t.Errorf("unexpected local branch button: %+v", acts[1])
 		}
 		v2 := acts[2]["value"].(map[string]any)
-		if v2["fuga_action"] != "preview" || v2["kind"] != "diff" {
-			t.Errorf("unexpected diff preview button: %+v", acts[2])
+		if v2["fuga_action"] != "export" || v2["force"] != "false" || acts[2]["confirm"] != nil {
+			t.Errorf("unexpected normal export button: %+v", acts[2])
 		}
-		v3 := acts[3]["value"].(map[string]any)
-		if v3["fuga_action"] != "export" || v3["force"] != "false" || acts[3]["confirm"] != nil {
-			t.Errorf("unexpected normal export button: %+v", acts[3])
-		}
-		if !strings.Contains(c, "优化通知卡片 · 已完成") {
-			t.Errorf("card header should use task title, got %s", c)
+		if !strings.Contains(c, "优化通知卡片 · 已完成") || !strings.Contains(c, "验证通过") ||
+			!strings.Contains(c, "接受风险") || !strings.Contains(c, "运行 Fuga 的主机") {
+			t.Errorf("card missing title, conclusions, or local evidence hint: %s", c)
 		}
 	})
 
@@ -560,24 +564,59 @@ func TestBuildCardObjectIgnoreBlockingForm(t *testing.T) {
 	})
 }
 
-func TestCardUsesBranchDiagnosticAndSummaryDetail(t *testing.T) {
-	n := serve.Notification{
-		TaskID: "task-1", Event: "workspace_dirty", Stage: state.StageReview,
-		TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending,
-		ReasonCode: state.ReasonWorkspaceCheckpointMismatch, Summary: "diff <workspace>",
+func TestCardDiagnosticAndSummary(t *testing.T) {
+	tests := []struct {
+		name string
+		n    serve.Notification
+		want string
+	}{
+		{
+			name: "non-verification mismatch",
+			n: serve.Notification{Event: "workspace_dirty", Stage: state.StageReview,
+				ReasonCode: state.ReasonWorkspaceCheckpointMismatch},
+			want: "工作区与检查点不一致",
+		},
+		{
+			name: "known verification reason",
+			n: serve.Notification{Event: "verification_failed", Stage: state.StageTest,
+				ReasonCode: state.ReasonVerificationExecutionUnconfirmed},
+			want: "未能确认有测试实际执行",
+		},
+		{
+			name: "legacy verification failure",
+			n:    serve.Notification{Event: "verification_failed", VerificationHistorical: true},
+			want: "工程验证未满足通过条件",
+		},
+		{
+			name: "unknown verification reason",
+			n:    serve.Notification{Event: "stage_blocked", Stage: state.StageTest, ReasonCode: "future_reason"},
+			want: "工程验证状态已更新",
+		},
+		{
+			name: "non-verification unknown reason",
+			n:    serve.Notification{Event: "stage_blocked", Stage: state.StageDev, ReasonCode: "future_reason"},
+		},
 	}
-	body := func() string {
-		card := BuildCardObject(n, "")
-		elements := card["elements"].([]map[string]any)
-		return elements[0]["text"].(map[string]any)["content"].(string)
+	renderers := map[string]func(serve.Notification, string) map[string]any{
+		"progress": BuildProgressCardObject,
+		"alert":    BuildCardObject,
 	}
-	if got := body(); !strings.Contains(got, "工作区与检查点不一致") || !strings.Contains(got, "详情：diff \\<workspace\\>") {
-		t.Fatalf("expected branch diagnosis plus escaped summary detail, got %q", got)
-	}
-	for _, code := range []string{"", "unknown_reason"} {
-		n.ReasonCode = code
-		if got := body(); !strings.Contains(got, "diff \\<workspace\\>") {
-			t.Fatalf("expected escaped detail, got %q", got)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// ADR-006 requires a bounded, escaped excerpt while Q-010 is open.
+			tt.n.Summary = "diff <workspace>" + strings.Repeat("长", 400) + "OUTSIDE_LIMIT"
+			for mode, render := range renderers {
+				card := render(tt.n, "")
+				elements := card["elements"].([]map[string]any)
+				body := elements[0]["text"].(map[string]any)["content"].(string)
+				if !strings.Contains(body, tt.want) || !strings.Contains(body, `diff \<workspace\>`) ||
+					strings.Contains(body, "OUTSIDE_LIMIT") || strings.Count(body, "diff ") != 1 {
+					t.Errorf("%s did not render the fixed diagnosis and bounded excerpt: %q", mode, body)
+				}
+				if tt.n.VerificationHistorical && !strings.Contains(body, "暂无该事件的验证结论") {
+					t.Errorf("%s missing the historical fallback: %q", mode, body)
+				}
+			}
+		})
 	}
 }

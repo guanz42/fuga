@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -180,7 +181,15 @@ func TestCardActionResumeSuccessErrorAndPersistentDedupe(t *testing.T) {
 
 func TestCardActionFastAndSlowExportWithPatchFallbackAndShutdown(t *testing.T) {
 	// 1. Fast export (--force) completes inside sync window and returns final card synchronously.
-	fastSvc := &fakeCommandService{detail: sampleDetail("t-fast", 3)}
+	fastSvc := &fakeCommandService{
+		detail: sampleDetail("t-fast", 3),
+		exportState: state.TaskState{
+			TaskID: "t-fast", TransitionSeq: 4, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed,
+			CheckpointSHA: "cp", Evidence: state.EvidenceState{
+				Test: &state.TestEvidence{CheckpointSHA: "cp", ExitCode: 1, Consistent: true},
+			},
+		},
+	}
 	hFast := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, nil, fastSvc, CardActionOptions{
 		ExportSyncWait: 500 * time.Millisecond,
 	})
@@ -193,6 +202,10 @@ func TestCardActionFastAndSlowExportWithPatchFallbackAndShutdown(t *testing.T) {
 	})
 	if res.Toast == nil || res.Toast.Type != "success" || res.UpdatedCard == nil {
 		t.Fatalf("fast export expected success + UpdatedCard, got %+v", res)
+	}
+	elements := res.UpdatedCard["elements"].([]map[string]any)
+	if body := elements[0]["text"].(map[string]any)["content"].(string); !strings.Contains(body, "验证未通过") || !strings.Contains(body, "序号 4") {
+		t.Errorf("export refresh did not use returned verification state: %q", body)
 	}
 	if !fastSvc.lastExport.force {
 		t.Errorf("expected force=true passed to Export")
@@ -466,9 +479,10 @@ func TestCardActionIgnoreFormLifecycle(t *testing.T) {
 		d := sampleDetail(taskID, curSeq)
 		fCopy := append([]serve.FindingView(nil), findings...)
 		d.ActiveReviews = []serve.ReviewView{{
-			Stage:     state.StageReview,
-			AttemptID: "att-9",
-			Findings:  fCopy,
+			Stage:       state.StageReview,
+			AttemptID:   "att-9",
+			BlockingIDs: []string{"F-001", "F-002"},
+			Findings:    fCopy,
 		}}
 		return d, nil
 	}
@@ -596,6 +610,15 @@ func TestCardActionCommitLocalAndCancel(t *testing.T) {
 			},
 		},
 	}
+	svc.commitRes = engine.CommitResult{
+		State: state.TaskState{
+			TaskID: "t-done", TransitionSeq: 9, TaskStatus: state.TaskCompleted, QualityStatus: state.QualityPassed,
+			CheckpointSHA: "cp1", Evidence: state.EvidenceState{
+				Test: &state.TestEvidence{CheckpointSHA: "cp1", Passed: true, Consistent: true, ExecutedConfirmed: true},
+			},
+		},
+		CommitSHA: "abcdef1234567890", Branch: "main", Mode: engine.CommitModeMerge,
+	}
 	h := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, CardActionOptions{
 		TaskChats: w,
 	})
@@ -638,6 +661,11 @@ func TestCardActionCommitLocalAndCancel(t *testing.T) {
 		t.Fatalf("unexpected commit call: %d %+v", svc.commitCalls, svc.lastCommit)
 	}
 
+	commitElements := commitRes.UpdatedCard["elements"].([]map[string]any)
+	if body := commitElements[0]["text"].(map[string]any)["content"].(string); !strings.Contains(body, "验证通过") || !strings.Contains(body, "序号 9") {
+		t.Errorf("commit refresh did not use returned verification state: %q", body)
+	}
+
 	// Cancel running task.
 	cancelRes := h.HandleCardAction(context.Background(), InboundCardAction{
 		EventID:        "ev-cancel-1",
@@ -672,33 +700,59 @@ func TestCardActionPreviewAndDesignFeedback(t *testing.T) {
 		},
 	}
 
-	var sentCards []string
-	done := make(chan struct{}, 4)
+	cards := make(chan string, 4)
+	fallbacks := make(chan string, 4)
 	h := NewCardActionHandler(CommandConfig{AllowedOpenIDs: []string{"ou_owner"}}, w, svc, CardActionOptions{
 		SendCard: func(_ context.Context, chatID, cardJSON string) error {
 			if chatID != "oc_mobile" {
 				t.Errorf("chatID = %q, want oc_mobile", chatID)
 			}
-			sentCards = append(sentCards, cardJSON)
-			done <- struct{}{}
+			cards <- cardJSON
+			return errors.New("card unavailable")
+		},
+		SendText: func(_ context.Context, _, text string) error {
+			fallbacks <- text
 			return nil
 		},
 	})
 
-	// 1. Clicking preview sends chunked cards and leaves the original card intact (UpdatedCard == nil).
-	prevRes := h.HandleCardAction(context.Background(), InboundCardAction{
+	act := InboundCardAction{
 		EventID:        "ev-prev-1",
 		OpenChatID:     "oc_mobile",
 		OperatorOpenID: "ou_owner",
-		Value:          map[string]string{"fuga_action": "preview", "kind": "design", "task_id": "t-des", "transition_seq": "11"},
-	})
-	if prevRes.Toast == nil || prevRes.Toast.Type != "info" || prevRes.UpdatedCard != nil {
-		t.Fatalf("preview must keep original card intact and show info toast: %+v", prevRes)
+		Value:          map[string]string{"fuga_action": "preview", "task_id": "t-des", "transition_seq": "11"},
 	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for preview card delivery")
+	for _, kind := range []string{"diff", "delivery", "logs"} {
+		act.Value["kind"] = kind
+		res := h.HandleCardAction(context.Background(), act)
+		if res.Toast == nil || !strings.Contains(res.Toast.Content, "已停用") || res.UpdatedCard != nil {
+			t.Fatalf("legacy preview %s must return only a disabled toast: %+v", kind, res)
+		}
+	}
+	if svc.previewCalls != 0 || w.HasProcessedEvent(act.EventID) {
+		t.Fatalf("disabled buttons reached the preview path: calls=%d", svc.previewCalls)
+	}
+
+	act.Value["kind"] = "design"
+	prevRes := h.HandleCardAction(context.Background(), act)
+	if prevRes.Toast == nil || prevRes.Toast.Type != "info" || prevRes.UpdatedCard != nil {
+		t.Fatalf("preview must keep the original card intact: %+v", prevRes)
+	}
+	if replay := h.HandleCardAction(context.Background(), act); !w.HasProcessedEvent(act.EventID) || svc.previewCalls != 1 {
+		t.Fatalf("design preview replay repeated the read: %+v, calls=%d", replay, svc.previewCalls)
+	}
+
+	for page := 1; page <= 2; page++ {
+		select {
+		case fallback := <-fallbacks:
+			if !strings.Contains(<-cards, "设计段落内容") ||
+				!strings.Contains(fallback, fmt.Sprintf("第 %d/2 段", page)) ||
+				!strings.Contains(fallback, "设计段落内容") {
+				t.Fatalf("preview page %d was not sent via card and fallback text", page)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for preview page %d", page)
+		}
 	}
 
 	// 2. Empty design feedback warns without claiming event_id or replacing the card.

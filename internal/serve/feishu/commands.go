@@ -15,7 +15,6 @@ import (
 	"fuga/internal/engine"
 	"fuga/internal/presentation"
 	"fuga/internal/serve"
-	"fuga/internal/validator"
 )
 
 // InboundMessage is the normalized representation of a Feishu im.message.receive_v1 text message,
@@ -208,9 +207,9 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 			if strings.TrimSpace(t.Title) != "" {
 				label = fmt.Sprintf("%s（%s）", t.Title, t.TaskID)
 			}
-			b.WriteString(fmt.Sprintf("- %s | %s | 质量结论 %s | 当前阶段 %s | 模型调用 %d/%d\n",
+			b.WriteString(fmt.Sprintf("- %s | %s | 质量结论 %s | 当前阶段 %s\n",
 				label, taskStatus(t.TaskStatus), qualityStatus(t.QualityStatus),
-				presentation.WithRaw(presentation.StageLabel(t.CurrentStage), t.CurrentStage), t.AgentCallsUsed, t.MaxAgentCalls))
+				presentation.WithRaw(presentation.StageLabel(t.CurrentStage), t.CurrentStage)))
 		}
 		return strings.TrimRight(b.String(), "\n")
 
@@ -239,23 +238,15 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 		if del := st.Evidence.Delivery; del != nil && del.CommitSHA != "" {
 			b.WriteString(fmt.Sprintf("本地提交：分支 %s（%s，未 push）\n", del.Branch, shortCommitSHA(del.CommitSHA)))
 		}
-		var blockingLines []string
-		for _, rev := range d.ActiveReviews {
-			if rev.Error != "" {
-				fmt.Fprintf(&b, "评审报告无法读取（%s，--report %s）\n", rev.ReportPath, rev.AttemptID)
-				continue
-			}
-			for _, f := range rev.Findings {
-				if f.Disposition == validator.StatusOpen {
-					blockingLines = append(blockingLines, fmt.Sprintf("- [%s] %s (%s) --report %s: %s",
-						presentation.SeverityLabel(f.Severity), f.ID, presentation.StageLabel(rev.Stage), rev.AttemptID, f.Claim))
-				}
-			}
-		}
-		if len(blockingLines) > 0 {
+		fmt.Fprintf(&b, "工程验证：%s\n", verificationConclusionText(serve.VerificationConclusionForState(st), false))
+		if items := d.OpenBlockingItems(); len(items) > 0 {
 			b.WriteString("阻塞项：\n")
-			for _, l := range blockingLines {
-				b.WriteString(l + "\n")
+			for _, it := range items {
+				fmt.Fprintf(
+					&b, "- [%s] %s (%s) --report %s: %s\n",
+					presentation.SeverityLabel(it.Severity), it.FindingID,
+					presentation.StageLabel(it.Stage), it.AttemptID, blockingClaim(it.Claim),
+				)
 			}
 		}
 		return strings.TrimRight(b.String(), "\n")
@@ -317,19 +308,15 @@ func (h *CommandHandler) executeCommand(cmd ParsedCommand) string {
 		}
 		return fmt.Sprintf("已请求中止任务 %s，正在安全停止当前阶段子进程组。", cmd.TaskID)
 
-	case "diff":
-		preview, err := h.svc.TaskPreview(cmd.TaskID, "diff")
-		if err != nil {
-			return fmt.Sprintf("查看任务 %s 变更失败。%s", cmd.TaskID, serve.ActionErrorText(err))
-		}
-		return fmt.Sprintf("任务 %s 代码变更：\n%s", cmd.TaskID, preview)
+	case "preview_disabled":
+		return previewDisabledText
 
 	case "show":
-		preview, err := h.svc.TaskPreview(cmd.TaskID, cmd.PreviewKind)
+		preview, err := h.svc.TaskDesignPreview(cmd.TaskID, false)
 		if err != nil {
-			return fmt.Sprintf("查看任务 %s %s 失败。%s", cmd.TaskID, cmd.PreviewKind, serve.ActionErrorText(err))
+			return fmt.Sprintf("查看任务 %s 的设计稿失败。%s", cmd.TaskID, serve.ActionErrorText(err))
 		}
-		return fmt.Sprintf("任务 %s（%s）：\n%s", cmd.TaskID, cmd.PreviewKind, preview)
+		return fmt.Sprintf("任务 %s（设计稿）：\n%s", cmd.TaskID, preview)
 
 	case "feedback":
 		if err := h.svc.SubmitDecisionAndResume(cmd.TaskID, cmd.Reason); err != nil {
@@ -382,14 +369,15 @@ func exportText(taskID string, result engine.ExportResult) string {
 	)
 }
 
+const previewDisabledText = "此预览已停用。请发送 status <task-id> 查看结论，或前往控制台查看详细证据。"
+
 func commandHelp() string {
 	return strings.TrimSpace(`可用指令：
 - new / 新建（弹出新建任务表单卡片）
 - repos（查看已注册仓库别名）
 - list
 - status <task-id>
-- diff <task-id>（查看代码变更统计与摘要）
-- show <task-id> <design|delivery|logs>（查看设计稿/交付报告/日志摘要）
+- show <task-id> design（查看当前设计稿）
 - feedback <task-id> "<意见>"（写入 decision.md 并自动重跑设计/开发）
 - cancel <task-id>（中止运行中的托管任务）
 - resume <task-id> [--from <stage>] [--rebind-models]
@@ -406,7 +394,6 @@ type ParsedCommand struct {
 	FindingID    string
 	Reason       string
 	ReportID     string
-	PreviewKind  string
 	Branch       string
 	Message      string
 	NewBranch    bool
@@ -579,20 +566,22 @@ func ParseCommand(raw string) (ParsedCommand, error) {
 
 	case "diff":
 		if len(args) != 1 {
-			return ParsedCommand{}, fmt.Errorf("用法：diff <task-id>")
+			return ParsedCommand{}, fmt.Errorf("%s", previewDisabledText)
 		}
-		return ParsedCommand{Name: "diff", TaskID: args[0]}, nil
+		return ParsedCommand{Name: "preview_disabled"}, nil
 
 	case "show":
 		if len(args) != 2 {
-			return ParsedCommand{}, fmt.Errorf("用法：show <task-id> <design|delivery|logs>")
+			return ParsedCommand{}, fmt.Errorf("用法：show <task-id> design")
 		}
 		kind := strings.ToLower(strings.TrimSpace(args[1]))
 		switch kind {
-		case "design", "delivery", "logs":
-			return ParsedCommand{Name: "show", TaskID: args[0], PreviewKind: kind}, nil
+		case "design":
+			return ParsedCommand{Name: "show", TaskID: args[0]}, nil
+		case "delivery", "logs":
+			return ParsedCommand{Name: "preview_disabled"}, nil
 		default:
-			return ParsedCommand{}, fmt.Errorf("show 类型仅支持 design / delivery / logs，收到 %q", args[1])
+			return ParsedCommand{}, fmt.Errorf("用法：show <task-id> design")
 		}
 
 	case "feedback", "decide":
