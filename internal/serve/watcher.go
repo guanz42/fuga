@@ -2,10 +2,12 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"fuga/internal/config"
 	"fuga/internal/state"
 )
 
@@ -69,6 +71,7 @@ type Watcher struct {
 
 	hub       *TaskEventHub
 	notifier  Notifier
+	feishu    config.FeishuConfig
 	jobActive jobActive
 
 	// consoleBaseURL optionally prefixes task deep links in notifications (e.g. a Tailscale URL).
@@ -115,17 +118,32 @@ func (w *Watcher) SetJobActive(fn func(taskID string) bool) { w.jobActive = fn }
 // RegisterTaskChat records the originating chat_id and optional initial progress card message_id
 // for taskID so subsequent progress updates patch the card in place and route to the right chat.
 func (w *Watcher) RegisterTaskChat(taskID, chatID, progressMsgID string) {
+	_ = w.registerTaskChat(taskID, chatID, progressMsgID, false)
+}
+
+func (w *Watcher) registerTaskChat(taskID, chatID, progressMsgID string, reserved bool) error {
 	if taskID == "" {
-		return
+		return nil
 	}
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.state.TaskNotifyChats == nil {
 		w.state.TaskNotifyChats = make(map[string]string)
 	}
 	if w.state.TaskProgressCards == nil {
 		w.state.TaskProgressCards = make(map[string]string)
 	}
+	oldChat := w.state.TaskNotifyChats[taskID]
+	oldCard := w.state.TaskProgressCards[taskID]
+	if reserved && (chatID == "" || oldChat != "" && oldChat != chatID || oldChat == "" && oldCard != "") {
+		return errors.New("conflicting discussion task route")
+	}
 	changed := false
+	_, hadCursor := w.state.TaskCursors[taskID]
+	if reserved && !hadCursor {
+		w.state.TaskCursors[taskID] = TaskCursor{UpdatedAt: w.now().Format(time.RFC3339)}
+		changed = true
+	}
 	if chatID != "" && w.state.TaskNotifyChats[taskID] != chatID {
 		w.state.TaskNotifyChats[taskID] = chatID
 		changed = true
@@ -135,9 +153,16 @@ func (w *Watcher) RegisterTaskChat(taskID, chatID, progressMsgID string) {
 		changed = true
 	}
 	if changed {
-		_ = w.persist()
+		if err := w.persist(); err != nil {
+			w.state.TaskNotifyChats[taskID] = oldChat
+			w.state.TaskProgressCards[taskID] = oldCard
+			if !hadCursor {
+				delete(w.state.TaskCursors, taskID)
+			}
+			return err
+		}
 	}
-	w.mu.Unlock()
+	return nil
 }
 
 func (w *Watcher) taskChatID(taskID string) string {

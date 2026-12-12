@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -473,6 +475,32 @@ func collapseBatchEvents(items []classifiedEvent) []classifiedEvent {
 	return out
 }
 
+// A missing or revoked private route must never fall back to the global chat.
+func (w *Watcher) discussionRouteAllowed(taskDir string) bool {
+	id := filepath.Base(taskDir)
+	if !strings.HasPrefix(id, "disc-") || !validDiscussionID(strings.TrimPrefix(id, "disc-")) {
+		return true
+	}
+	st, err := state.Load(taskDir)
+	if err != nil || st.TaskID != id {
+		return false
+	}
+	if st.DiscussionSource == nil {
+		return true
+	}
+	chat := w.taskChatID(id)
+	f := w.feishu
+	if chat == "" || len(f.AllowedChatIDs) > 0 && !slices.ContainsFunc(f.AllowedChatIDs, func(v string) bool { return strings.TrimSpace(v) == chat }) {
+		return false
+	}
+	for _, user := range f.AllowedOpenIDs {
+		if discussionRouteHash(strings.TrimSpace(f.AppID), strings.TrimSpace(user), chat) == st.DiscussionSource.RouteHash {
+			return true
+		}
+	}
+	return false
+}
+
 // dispatchNotifications sends notifications for the given notifiable events via the notifier with
 // bounded retries. When the notifier implements ProgressNotifier (Feishu), routine progress events
 // patch the task's live progress card in place while alert/terminal events send fresh cards.
@@ -493,7 +521,7 @@ func (w *Watcher) dispatchNotifications(ctx context.Context, taskDir string, eve
 		}
 	}
 	classified = collapseBatchEvents(classified)
-	if len(classified) == 0 {
+	if len(classified) == 0 || !w.discussionRouteAllowed(taskDir) {
 		return
 	}
 

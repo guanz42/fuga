@@ -83,6 +83,7 @@ func New(cfg config.Config, devProv, revProv provider.Provider, optFns ...func(*
 
 // InitRequest holds parameters for initializing an isolated Fuga task workspace.
 type InitRequest struct {
+	DiscussionSource   *state.DiscussionSource
 	TaskID             string
 	Title              string
 	OrigRepo           string
@@ -194,7 +195,7 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 		testCmd = strings.TrimSpace(e.cfg.DefaultTestCmd)
 	}
 	taskMDPath := filepath.Join(taskDir, "task.md")
-	taskMDContent := renderInitialTaskMD(taskID, req.Goal, req.NonGoals, req.AcceptanceCriteria, testCmd)
+	taskMDContent := RenderInitialTaskMD(taskID, req.Goal, req.NonGoals, req.AcceptanceCriteria, testCmd)
 	if err := os.WriteFile(taskMDPath, []byte(taskMDContent), 0o644); err != nil {
 		return cleanupOnErr(fmt.Errorf("write task.md: %w", err))
 	}
@@ -215,6 +216,9 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	if err != nil {
 		return cleanupOnErr(err)
 	}
+	if req.DiscussionSource != nil && extractedCmd != testCmd {
+		return cleanupOnErr(newUsageErr(CodeInvalidInput, "confirmed verification command changed during rendering", nil))
+	}
 
 	nowStr := e.opts.Now().Format(time.RFC3339)
 	firstStage := state.StageDev
@@ -223,6 +227,7 @@ func (e *Engine) Init(req InitRequest) (state.TaskState, error) {
 	}
 
 	st := state.TaskState{
+		DiscussionSource:  req.DiscussionSource,
 		TaskID:            taskID,
 		Title:             state.NormalizeTitle(req.Title, req.Goal),
 		OrigRepo:          absOrigRepo,
@@ -833,7 +838,8 @@ func (e *Engine) runTrackedProbe(
 	return id, nil
 }
 
-func renderInitialTaskMD(taskID, goal string, nonGoals, acs []string, testCmd string) string {
+// RenderInitialTaskMD renders the exact initial specification for creation and reconciliation.
+func RenderInitialTaskMD(taskID, goal string, nonGoals, acs []string, testCmd string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Task: %s\n\n## Goal\n%s\n\n## Non-Goals\n", taskID, strings.TrimSpace(goal))
 	if len(nonGoals) == 0 {

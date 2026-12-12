@@ -162,7 +162,7 @@ func (f *fakeHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		if f.inspectCreate != nil {
 			f.inspectCreate(req)
 		}
-		body = `{"code":` + strconv.Itoa(f.code) + `,"msg":"` + f.msg + `","data":{"message_id":"om_x"}}`
+		body = `{"code":` + strconv.Itoa(f.code) + `,"msg":"` + f.msg + `","data":{"message_id":"om_x","chat_id":"oc_single"}}`
 	default:
 		status = 404
 		body = `{"code":404,"msg":"not found"}`

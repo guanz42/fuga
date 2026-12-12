@@ -91,6 +91,10 @@ internal/
     "allowed_repos": {},
     "feishu": {
       "enabled": false,
+      "discussion": {
+        "enabled": true,
+        "provider": {"cli": "codex", "model": "gpt-6.3-astra", "effort": "high"}
+      },
       "app_id": "",
       "app_secret": "",
       "notify_chat_id": "",
@@ -341,7 +345,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 - **通知分层（方案 A，ADR-006）**：
   - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、五阶段进度与耗时、修订/调用预算、质量与工程验证结论，以及截断后的 `Summary`；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
   - **告警/终态发新卡强提醒**：全部阻塞、失败、等待设计确认、取消与完成事件（含 `probe_failed`、`stage_failed`、`validation_failed`、`hook_blocked`、`verification_tamper`、`workspace_dirty`、`model_identity_violation`、`checkpoint_failed`、`rebind_rejected`、`task_waiting`、`task_cancelled`、`task_completed`、`local_committed`、`branch_committed` 等）新发独立告警卡并同步刷新主卡；抑制 `task_initialized`，同批次折叠紧邻终态/确认前的冗余 `stage_completed`。
-  - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`），任务通知优先回推发起会话，回退全局 `notify_chat_id`。
+  - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`）。直接建单的任务通知优先回推发起会话，其次使用全局 `notify_chat_id`。经需求讨论建立的任务只向经复核的原会话投递。
 - **工程验证结论**：`status` 从同一份 `TaskDetail` 读取质量和验证结论。验证证据必须与当前检查点、验证命令哈希及证据规则哈希匹配。验证进程正在启动或运行时显示进行中。当前验证取消记录与状态序号匹配时显示已取消。验证前工作区不一致由事件诊断说明，只有状态快照的 `status` 在无验证证据时显示「暂无当前验证结论」。
   - Watcher 优先采用事件明确记录的验证结果，再读取任务 ID 和非零 `transition_seq` 均匹配的状态。历史事件仅凭自身事实显示结论。无原因码的旧 `test/stage_completed`，以及事件本身为 `delivery/task_completed`、任务已完成且质量通过或接受风险的记录，可显示验证通过。无法判定时显示「暂无该事件的验证结论」。
   - 主进度卡与告警共用诊断。验证事件的未知原因码按事件类型回退到固定文案，原始摘要按 ADR-006 截断后另行显示。仅展示固定诊断的例外见 [ADR-007 草案](../.ket/decisions/007-feishu-verification-conclusion-only.md)及 [Q-010](../.ket/questions/Q-010.md)。
@@ -361,7 +365,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
   - 阻塞卡片内嵌忽略表单（`fuga_ignore_form`）：当 `actionNote == ""`、`len(Blocking) > 0` 且 `TaskStatus != "RUNNING"` 时，在按钮行下方渲染 `hr` 与 `form`，含 `finding_target`（值 `attempt_id|finding_id`，单条阻塞自动预选）、`reason` 与提交按钮（`{"fuga_action":"ignore","task_id":"...","transition_seq":"<N>"}`）。
 
 ### 8.2 卡片回调与菜单事件安全链
-同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中注册 `OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）及 `OnCustomizedEvent("application.bot.menu_v6", ...)`。不注册入站文本消息。菜单处理器只解码分发、鉴权与去重所需字段，以兼容平台事件样例中的字符串 `timestamp`。该版本的 `OnP2BotMenuV6` 将此字段解码为整数。 [Lark 菜单事件样例](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/bot-v3/bot-customized-menu)
+同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中注册 `OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）及 `OnCustomizedEvent("application.bot.menu_v6", ...)`。飞书通道启用时默认注册 `OnP2MessageReceiveV1`，只处理授权用户的单聊讨论输入。配置 `remote.feishu.discussion.enabled: false` 可取消该订阅处理。讨论的 Agent 和模型由全局 `remote.feishu.discussion.provider` 选择。菜单处理器只解码分发、鉴权与去重所需字段，以兼容平台事件样例中的字符串 `timestamp`。该版本的 `OnP2BotMenuV6` 将此字段解码为整数。 [Lark 菜单事件样例](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/bot-v3/bot-customized-menu)
 
 1. **卡片回调的安全守卫顺序**：
    - `HasProcessedEvent(event_id)` 幂等防重放预检；
@@ -380,7 +384,26 @@ func ComputeQualityStatus(ev QualityEvidence) string {
    - `export`：在受管异步 goroutine（随 `SIGTERM` 优雅等待）中执行，回调主路径等待 `1500ms` 同步窗口（互斥锁协调切换防止边界竞态）：窗口内完成则直接返回终态 `Toast` + 更新卡片；超时未完先返回「已受理导出」`Toast` 与进行中卡片，后台完成后异步调用 `Im.Message.Patch` 回刷原卡片（Patch 失败则降级补发文本结果消息）。
 4. **菜单推送（`application.bot.menu_v6`）**：精确匹配事件键 `new`、`list`、`repos` 或 `help`，校验非空 `header.event_id` 和 `event.operator.operator_id.open_id`，并检查 `allowed_open_ids`。`new` 还要求有可选仓库。事件缺少 `chat_id`，所以 `allowed_chat_ids` 非空时 Fail-Closed 拒绝并记录启动诊断。
    - 由 `ActionService.Jobs()` 受理后台任务，事件回调随即结束，由 SDK 应答。停机时若任务未受理，记录事件 ID 并结束。后台任务调用 `Watcher.ClaimEvent` 原子落盘，去重或落盘失败时结束处理。
-   - 认领成功后，`new` 复用 `BuildCreateTaskCard` 发送交互表单，提交后走独立鉴权的 `create_task` 卡片回调。`list` 返回可选任务的列表卡片。`repos` 与 `help` 返回文本结果。响应通过现有 REST 客户端按点击者 `open_id` 发送，随服务停机取消。出站失败记录事件 ID 和可用的飞书错误码，保留认领记录。
+   - 认领成功后，`new` 在讨论开启时发送讨论入口，关闭时复用 `BuildCreateTaskCard` 发送交互表单，表单提交走独立鉴权的 `create_task` 回调。`list` 返回可选任务的列表卡片。`repos` 与 `help` 返回文本结果。响应通过现有 REST 客户端按点击者 `open_id` 发送，随服务停机取消。出站失败记录事件 ID 和可用的飞书错误码，保留认领记录。
+
+### 8.3 需求讨论与建单恢复
+
+讨论会话独立于正式任务。入站校验应用、租户、用户、单聊会话及白名单。无活动讨论时只限频发送入口，正文不落盘。入口卡绑定发送回执的会话和消息 ID，草稿操作还核对版本。快捷建单表单只消费一次，补充、切换和重启使旧卡失效，引用回复只接受当前卡。
+
+按所有者保存到 `~/.fuga/discussions/<owner_hash>/state.json`。目录权限为 `0700`，文件权限为 `0600`。事件去重、活动草稿、版本和待发标记在同一个快照原子写入。重启后向获准的活动会话补发卡片，暂存稿通过入口恢复。普通草稿按保留期限清理，未决建单和进程待核对记录保留。
+
+分析只从固定提交读取白名单内的普通文本，每轮最多 64 KiB，跳过链接、二进制、敏感文件和未生效的 KET 规则。引用须能定位到实际提供的文件和行号。受限适配器使用私有目录和最小环境，关闭宿主工具和 MCP。探测、分析和重试占用独立讨论额度。变更 Agent、模型或推理档位时重新验证身份，沿用原草稿调用计数。迟到结果不得覆盖新输入。
+
+确认事务要求目标、范围、可验证的验收条件与有效执行设置齐备，且已处理补充和待决问题。事务核对 `READY`、卡片版本和摘要后，冻结需求来源、执行设置和唯一任务号。服务在调用引擎前复核授权、仓库、配置和基线。基线前移后，用户可固定原提交或更新基线再确认新版。建单保留目标、范围、约束、非目标及验收条件，并使用已确认的验证命令。
+
+| 交接记录 | 恢复行为 |
+| --- | --- |
+| `RESERVED`，任务路径不存在 | 复核授权与冻结配置后沿用预留任务号。先持久化原会话路由，再记录 `INIT_INTENT` 并初始化 |
+| 已有任务路径或已记录 `INIT_INTENT` | 只核对已有任务的来源、正文、基线、执行设置及进程状态。匹配时补记关联，从任务详情查看或恢复 |
+| 初始化意图已落盘但任务缺失，或证据不匹配、路由冲突、权限撤销 | 标记 `UNCERTAIN` 并保留现场，等待本机核对 |
+| `INITIALIZED` | 重启仅恢复建单回执或提供任务入口，后续沿用正式任务的恢复流程 |
+
+首次启动作业之前持久化任务关联。讨论回执和正式任务进度分别投递。讨论建单的进度通知校验原会话指纹和当前白名单，路由缺失、冲突或撤权时停止投递。
 
 ---
 

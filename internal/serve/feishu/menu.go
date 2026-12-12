@@ -22,6 +22,7 @@ type CommandConfig struct {
 }
 
 type MenuHandler struct {
+	Discussion         *serve.DiscussionService
 	allowedOpenIDs     map[string]struct{}
 	deduper            serve.EventDeduper
 	svc                serve.CommandService
@@ -62,6 +63,8 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 	var ev struct {
 		Header struct {
 			EventID string `json:"event_id"`
+			AppID   string `json:"app_id"`
+			Tenant  string `json:"tenant_key"`
 		} `json:"header"`
 		Event struct {
 			Key      string `json:"event_key"`
@@ -108,6 +111,10 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 	var send func(context.Context) error
 	switch key {
 	case "new":
+		owner := serve.DiscussionOwner{App: ev.Header.AppID, Tenant: ev.Header.Tenant, User: openID}
+		if h.Discussion != nil && !h.Discussion.Allows(owner) {
+			return nil
+		}
 		if h.menuPushCard == nil {
 			return nil
 		}
@@ -117,6 +124,9 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 			return nil
 		}
 		send = func(ctx context.Context) error {
+			if h.Discussion != nil {
+				return h.Discussion.Entry(ctx, owner)
+			}
 			cardJSON, err := BuildCreateTaskCard(aliases)
 			if err != nil {
 				return err
@@ -145,6 +155,9 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 		send = func(ctx context.Context) error {
 			if key == "repos" {
 				return h.menuPushText(ctx, openID, h.reposMenuText())
+			}
+			if h.Discussion != nil {
+				return h.menuPushText(ctx, openID, "点击「新建任务」开始需求讨论、继续草稿或快速创建。"+menuHelp)
 			}
 			return h.menuPushText(ctx, openID, menuHelp)
 		}

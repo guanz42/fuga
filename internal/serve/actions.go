@@ -274,6 +274,18 @@ func (a *ActionService) AllowedRepoAliases() []string {
 // CreateAndStart validates the whitelisted repository alias, synchronously initializes an isolated
 // task via engine.Init, and immediately launches engine.Run asynchronously under JobManager.
 func (a *ActionService) CreateAndStart(req CreateTaskRequest) (state.TaskState, error) {
+	return a.createAndStart(req, nil)
+}
+
+type reservedCreation struct {
+	id                   string
+	source               state.DiscussionSource
+	nonGoals, acceptance []string
+	beforeInit           func(config.Config, string) error
+	afterInit            func(state.TaskState) error
+}
+
+func (a *ActionService) createAndStart(req CreateTaskRequest, reserved *reservedCreation) (state.TaskState, error) {
 	a.jobs.mu.Lock()
 	if a.jobs.shuttingDown {
 		a.jobs.mu.Unlock()
@@ -364,6 +376,9 @@ func (a *ActionService) CreateAndStart(req CreateTaskRequest) (state.TaskState, 
 	var initErr error
 	for suffix := 0; suffix < 100; suffix++ {
 		taskID := formatGeneratedTaskID(repoAlias, now, suffix)
+		if reserved != nil {
+			taskID = reserved.id
+		}
 		if !safeTaskIDRe.MatchString(taskID) {
 			return state.TaskState{}, &engine.EngineError{
 				Kind:    engine.ErrKindUsageOrConfig,
@@ -371,10 +386,16 @@ func (a *ActionService) CreateAndStart(req CreateTaskRequest) (state.TaskState, 
 				Message: fmt.Sprintf("generated task_id %q is invalid", taskID),
 			}
 		}
-		if _, statErr := os.Stat(filepath.Join(a.runsRoot, taskID)); statErr == nil {
-			continue
+		if _, statErr := os.Lstat(filepath.Join(a.runsRoot, taskID)); !errors.Is(statErr, os.ErrNotExist) {
+			if reserved != nil {
+				return state.TaskState{}, fmt.Errorf("reserved task path unavailable: %s", taskID)
+			}
+			if statErr == nil {
+				continue
+			}
+			return state.TaskState{}, statErr
 		}
-		st, initErr = eng.Init(engine.InitRequest{
+		initReq := engine.InitRequest{
 			TaskID:            taskID,
 			Title:             req.Title,
 			OrigRepo:          repoPath,
@@ -385,7 +406,24 @@ func (a *ActionService) CreateAndStart(req CreateTaskRequest) (state.TaskState, 
 			Goal:              goal,
 			TestCmd:           strings.TrimSpace(req.TestCmd),
 			HookEnv:           req.HookEnv,
-		})
+		}
+		if reserved != nil {
+			initReq.DiscussionSource = &reserved.source
+			initReq.NonGoals = reserved.nonGoals
+			initReq.AcceptanceCriteria = reserved.acceptance
+			if err := reserved.beforeInit(taskCfg, repoPath); err != nil {
+				return state.TaskState{}, err
+			}
+		}
+		st, initErr = eng.Init(initReq)
+		if reserved != nil {
+			if initErr != nil {
+				return st, initErr
+			}
+			if err := reserved.afterInit(st); err != nil {
+				return st, err
+			}
+		}
 		if initErr == nil {
 			break
 		}

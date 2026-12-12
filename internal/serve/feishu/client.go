@@ -190,6 +190,10 @@ func BuildCreateTaskCard(aliases []string) (string, error) {
 // BuildCreateTaskCardObject builds the Card JSON 1.0 object containing the "fuga_create_form"
 // container for whitelisted repository aliases.
 func BuildCreateTaskCardObject(aliases []string) map[string]any {
+	return buildCreateTaskCard(aliases, "create_task")
+}
+
+func buildCreateTaskCard(aliases []string, action string) map[string]any {
 	repoOptions := make([]map[string]any, 0, len(aliases))
 	for _, alias := range aliases {
 		repoOptions = append(repoOptions, map[string]any{
@@ -268,7 +272,7 @@ func BuildCreateTaskCardObject(aliases []string) map[string]any {
 		"type":        "primary",
 		"text":        map[string]any{"tag": "plain_text", "content": "创建并启动"},
 		"value": map[string]string{
-			"fuga_action": "create_task",
+			"fuga_action": action,
 		},
 	}
 

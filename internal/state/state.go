@@ -218,7 +218,15 @@ type StageRecord struct {
 }
 
 // TaskState is the sole authoritative state persisted atomically in state.json.
+type DiscussionSource struct {
+	RouteHash string `json:"route_hash,omitempty"`
+	ID        string `json:"id"`
+	Version   int    `json:"version"`
+	Digest    string `json:"digest"`
+}
+
 type TaskState struct {
+	DiscussionSource  *DiscussionSource `json:"discussion_source,omitempty"`
 	TaskID            string            `json:"task_id"`
 	Title             string            `json:"title,omitempty"`
 	OrigRepo          string            `json:"orig_repo"`

@@ -32,13 +32,14 @@ type ProviderConfig struct {
 // FeishuConfig configures the Feishu (Lark) self-built app adapter for outbound notifications
 // and inbound long-connection remote commands.
 type FeishuConfig struct {
-	Enabled        bool     `json:"enabled"`
-	AppID          string   `json:"app_id,omitempty"`
-	AppSecret      string   `json:"app_secret,omitempty"`
-	NotifyChatID   string   `json:"notify_chat_id,omitempty"`
-	AllowedOpenIDs []string `json:"allowed_open_ids,omitempty"`
-	AllowedChatIDs []string `json:"allowed_chat_ids,omitempty"`
-	ConsoleBaseURL string   `json:"console_base_url,omitempty"`
+	Discussion     DiscussionConfig `json:"discussion,omitempty"`
+	Enabled        bool             `json:"enabled"`
+	AppID          string           `json:"app_id,omitempty"`
+	AppSecret      string           `json:"app_secret,omitempty"`
+	NotifyChatID   string           `json:"notify_chat_id,omitempty"`
+	AllowedOpenIDs []string         `json:"allowed_open_ids,omitempty"`
+	AllowedChatIDs []string         `json:"allowed_chat_ids,omitempty"`
+	ConsoleBaseURL string           `json:"console_base_url,omitempty"`
 }
 
 // RemoteConfig configures the `fuga serve` remote control plane. It is loaded exclusively from
@@ -94,22 +95,22 @@ var (
 
 // Config holds merged Fuga settings from defaults, ~/.fuga/config.json, and <repo>/.fuga.json.
 type Config struct {
-	RunsRoot          string            `json:"runs_root"`
-	MaxRevisions      int               `json:"max_revisions"`
-	MaxAgentCalls     int               `json:"max_agent_calls"`
-	MaxTaskTokens     int64             `json:"max_task_tokens,omitempty"`
-	MaxTaskCostUSD    float64           `json:"max_task_cost_usd,omitempty"`
+	RunsRoot            string            `json:"runs_root"`
+	MaxRevisions        int               `json:"max_revisions"`
+	MaxAgentCalls       int               `json:"max_agent_calls"`
+	MaxTaskTokens       int64             `json:"max_task_tokens,omitempty"`
+	MaxTaskCostUSD      float64           `json:"max_task_cost_usd,omitempty"`
 	StageTimeoutSec     int               `json:"stage_timeout_sec"`
 	StageIdleTimeoutSec int               `json:"stage_idle_timeout_sec,omitempty"`
 	StageTimeouts       map[string]int    `json:"stage_timeouts,omitempty"`
-	StageEfforts      map[string]string `json:"stage_efforts,omitempty"`
-	IgnoreBuildGlobs  []string          `json:"ignore_build_globs"`
-	DefaultTestCmd    string            `json:"default_test_cmd"`
-	TestEvidenceRegex string            `json:"test_evidence_regex"`
-	DevProvider       ProviderConfig    `json:"dev_provider"`
-	ReviewProvider    ProviderConfig    `json:"review_provider"`
-	Remote            RemoteConfig      `json:"remote,omitempty"`
-	Hooks             HooksConfig       `json:"hooks,omitempty"`
+	StageEfforts        map[string]string `json:"stage_efforts,omitempty"`
+	IgnoreBuildGlobs    []string          `json:"ignore_build_globs"`
+	DefaultTestCmd      string            `json:"default_test_cmd"`
+	TestEvidenceRegex   string            `json:"test_evidence_regex"`
+	DevProvider         ProviderConfig    `json:"dev_provider"`
+	ReviewProvider      ProviderConfig    `json:"review_provider"`
+	Remote              RemoteConfig      `json:"remote,omitempty"`
+	Hooks               HooksConfig       `json:"hooks,omitempty"`
 }
 
 // StageTimeout returns the effective timeout for stage, falling back to StageTimeoutSec.
@@ -144,8 +145,8 @@ const defaultClaudeDisallowedTools = "Edit,Write,Bash"
 // Default returns the built-in default configuration matching docs/TECH_DESIGN.md §2.2.
 func Default() Config {
 	return Config{
-		RunsRoot:        "~/.fuga/runs",
-		MaxRevisions:    2,
+		RunsRoot:            "~/.fuga/runs",
+		MaxRevisions:        2,
 		MaxAgentCalls:       16,
 		StageTimeoutSec:     600,
 		StageIdleTimeoutSec: 300,
@@ -172,6 +173,7 @@ func Default() Config {
 		Remote: RemoteConfig{
 			ListenAddr:   "127.0.0.1:7788",
 			PollInterval: DefaultPollIntervalMS,
+			Feishu:       FeishuConfig{Discussion: DiscussionConfig{Enabled: true}},
 		},
 	}
 }
@@ -204,6 +206,7 @@ func loadFromPaths(homeDir, globalConfigPath, origRepo string) (Config, error) {
 	}
 
 	applyRemoteEnvOverrides(&cfg.Remote)
+	cfg.Remote.Feishu.Discussion = cfg.Remote.Feishu.Discussion.WithDefaults()
 
 	resolvedRunsRoot, err := expandAndResolveRunsRoot(cfg.RunsRoot, homeDir, origRepo)
 	if err != nil {
@@ -259,21 +262,21 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		// Defense in depth: decode the project file into a view that structurally omits Remote,
 		// so even a future JSON-decoder quirk can never populate Config.Remote from a repo file.
 		var projectView struct {
-			RunsRoot          *string              `json:"runs_root"`
-			MaxRevisions      *int                 `json:"max_revisions"`
-			MaxAgentCalls     *int                 `json:"max_agent_calls"`
-			MaxTaskTokens     *int64               `json:"max_task_tokens"`
-			MaxTaskCostUSD    *float64             `json:"max_task_cost_usd"`
+			RunsRoot            *string              `json:"runs_root"`
+			MaxRevisions        *int                 `json:"max_revisions"`
+			MaxAgentCalls       *int                 `json:"max_agent_calls"`
+			MaxTaskTokens       *int64               `json:"max_task_tokens"`
+			MaxTaskCostUSD      *float64             `json:"max_task_cost_usd"`
 			StageTimeoutSec     *int                 `json:"stage_timeout_sec"`
 			StageIdleTimeoutSec *int                 `json:"stage_idle_timeout_sec"`
 			StageTimeouts       map[string]int       `json:"stage_timeouts"`
-			StageEfforts      map[string]string    `json:"stage_efforts"`
-			IgnoreBuildGlobs  []string             `json:"ignore_build_globs"`
-			DefaultTestCmd    *string              `json:"default_test_cmd"`
-			TestEvidenceRegex *string              `json:"test_evidence_regex"`
-			DevProvider       *partialProviderView `json:"dev_provider"`
-			ReviewProvider    *partialProviderView `json:"review_provider"`
-			Hooks             *partialHooksView    `json:"hooks"`
+			StageEfforts        map[string]string    `json:"stage_efforts"`
+			IgnoreBuildGlobs    []string             `json:"ignore_build_globs"`
+			DefaultTestCmd      *string              `json:"default_test_cmd"`
+			TestEvidenceRegex   *string              `json:"test_evidence_regex"`
+			DevProvider         *partialProviderView `json:"dev_provider"`
+			ReviewProvider      *partialProviderView `json:"review_provider"`
+			Hooks               *partialHooksView    `json:"hooks"`
 		}
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
@@ -470,6 +473,9 @@ func applyRemoteEnvOverrides(rc *RemoteConfig) {
 
 // Validate checks bounds and invariants on a Config.
 func (c Config) Validate() error {
+	if err := c.Remote.Feishu.Discussion.validate(c.Remote.AllowedRepos); err != nil {
+		return err
+	}
 	if c.MaxRevisions < 0 || c.MaxRevisions > 2 {
 		return fmt.Errorf("invalid max_revisions %d: must be 0, 1, or 2", c.MaxRevisions)
 	}

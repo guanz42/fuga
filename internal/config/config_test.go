@@ -259,6 +259,7 @@ func TestRemoteConfigDefaultsAndGlobalMerge(t *testing.T) {
     "poll_interval_ms": 500,
     "feishu": {
       "enabled": true,
+      "discussion": {"enabled":true,"max_calls":5},
       "app_id": "cli_xxx",
       "app_secret": "secret",
       "notify_chat_id": "oc_chat",
@@ -280,7 +281,7 @@ func TestRemoteConfigDefaultsAndGlobalMerge(t *testing.T) {
 		t.Errorf("unexpected remote: %+v", cfg.Remote)
 	}
 	f := cfg.Remote.Feishu
-	if !f.Enabled || f.AppID != "cli_xxx" || f.AppSecret != "secret" || f.NotifyChatID != "oc_chat" ||
+	if !f.Discussion.Enabled || f.Discussion.MaxCalls != 5 || !f.Enabled || f.AppID != "cli_xxx" || f.AppSecret != "secret" || f.NotifyChatID != "oc_chat" ||
 		len(f.AllowedOpenIDs) != 1 || f.AllowedOpenIDs[0] != "ou_1" || len(f.AllowedChatIDs) != 1 || f.ConsoleBaseURL == "" {
 		t.Errorf("unexpected feishu config: %+v", f)
 	}
@@ -701,5 +702,54 @@ func TestProjectProviderCommandBlockedAndGlobalCommandAllowed(t *testing.T) {
 	bad.DevProvider.Command = []string{"   "}
 	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "dev_provider.command") {
 		t.Fatalf("expected error for blank command[0], got: %v", err)
+	}
+}
+
+func TestDiscussionConfigBounds(t *testing.T) {
+	cfg := Default()
+	cfg.Remote.AllowedRepos = map[string]string{"demo": t.TempDir()}
+	for _, d := range []DiscussionConfig{
+		{MaxCalls: 1}, {TimeoutSec: 601}, {RetentionDays: -1},
+		{Provider: DiscussionProviderConfig{CLI: "unknown"}},
+		{Provider: DiscussionProviderConfig{Effort: "invalid"}},
+		{ContextPaths: map[string][]string{"other": {"docs/**"}}},
+		{ContextPaths: map[string][]string{"demo": {"../private"}}},
+		{ContextPaths: map[string][]string{"demo": {"docs/*"}}},
+	} {
+		cfg.Remote.Feishu.Discussion = d
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("accepted invalid discussion policy: %+v", d)
+		}
+	}
+}
+
+func TestDiscussionConfigDefaultsAndOverrides(t *testing.T) {
+	home, repo, _ := setupSafeEnv(t)
+	path := filepath.Join(home, "fuga-config.json")
+	for _, tc := range []struct {
+		name, settings string
+		enabled        bool
+		provider       DiscussionProviderConfig
+	}{
+		{"defaults", `{"enabled":true}`, true, DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.3-astra", Effort: "high"}},
+		{"explicit off", `{"discussion":{"enabled":false}}`, false, DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.3-astra", Effort: "high"}},
+		{"custom model and effort", `{"discussion":{"provider":{"model":"gpt-6.2-astra","effort":"medium"}}}`, true,
+			DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.2-astra", Effort: "medium"}},
+		{"custom agent", `{"discussion":{"provider":{"cli":"claude"}}}`, true, DiscussionProviderConfig{CLI: "claude"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"remote":{"feishu":` + tc.settings + `}}`
+			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadFromPaths(home, path, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Remote.Feishu.Discussion
+			if got.Enabled != tc.enabled || got.Provider != tc.provider {
+				t.Fatalf("unexpected discussion defaults or overrides: %+v", got)
+			}
+		})
 	}
 }

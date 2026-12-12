@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -135,13 +136,32 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if baseURL := strings.TrimSpace(cfg.Remote.Feishu.ConsoleBaseURL); baseURL != "" {
 		srv.Watcher().SetConsoleBaseURL(baseURL)
 	}
+	var discussion *serve.DiscussionService
 	if longConn != nil {
 		sdkClient := longConn.NewSDKClient()
+		if cfg.Remote.Feishu.Discussion.Enabled {
+			serveStatePath, err := serve.DefaultServeStatePath()
+			if err != nil {
+				return cliError(stderr, "serve", err, exitFailed)
+			}
+			discussion, err = serve.NewDiscussionService(
+				filepath.Join(filepath.Dir(serveStatePath), "discussions"),
+				cfg,
+				actions,
+				srv.Watcher(),
+				feishu.NewDiscussionSender(sdkClient),
+			)
+			if err != nil {
+				return cliError(stderr, "serve", err, exitFailed)
+			}
+			defer discussion.Close()
+		}
 		cmdCfg := feishu.CommandConfig{
 			AllowedOpenIDs: cfg.Remote.Feishu.AllowedOpenIDs,
 			AllowedChatIDs: cfg.Remote.Feishu.AllowedChatIDs,
 		}
 		menuHandler := feishu.NewMenuHandler(cmdCfg, srv.Watcher(), actions)
+		menuHandler.Discussion = discussion
 		sendText := feishu.NewSDKSendTextFunc(sdkClient)
 		menuHandler.SetMenuPush(feishu.NewSDKPushCardFunc(sdkClient), sendText, actions.Jobs())
 		cardHandler := feishu.NewCardActionHandler(
@@ -149,6 +169,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			srv.Watcher(),
 			actions,
 			feishu.CardActionOptions{
+				Discussion:     discussion,
 				ConsoleBaseURL: cfg.Remote.Feishu.ConsoleBaseURL,
 				Tracker:        actions.Jobs(),
 				TaskChats:      srv.Watcher(),
@@ -177,6 +198,13 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	defer cancelRun()
 
 	var bgWG sync.WaitGroup
+	if discussion != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			discussion.Run(runCtx)
+		}()
+	}
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()

@@ -6,6 +6,7 @@ import (
 
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 // BuildEventDispatcher registers menu push events and interactive card callbacks.
@@ -15,6 +16,11 @@ func BuildEventDispatcher(h *MenuHandler, ch *CardActionHandler) *dispatcher.Eve
 		disp.OnCustomizedEvent("application.bot.menu_v6", h.handleSDKBotMenu)
 	}
 	if ch != nil {
+		if ch.discussion != nil {
+			disp.OnP2MessageReceiveV1(func(ctx context.Context, ev *larkim.P2MessageReceiveV1) error {
+				return receiveDiscussionMessage(ctx, ch.discussion, ev)
+			})
+		}
 		disp.OnP2CardActionTrigger(func(ctx context.Context, ev *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
 			return handleSDKCardAction(ctx, ch, ev), nil
 		})
@@ -30,10 +36,19 @@ func handleSDKCardAction(ctx context.Context, ch *CardActionHandler, ev *callbac
 	if ev != nil {
 		if ev.EventV2Base != nil && ev.EventV2Base.Header != nil {
 			in.EventID = ev.EventV2Base.Header.EventID
+			in.AppID = ev.EventV2Base.Header.AppID
+			in.Tenant = ev.EventV2Base.Header.TenantKey
 		}
 		if ev.Event != nil {
 			if ev.Event.Operator != nil {
 				in.OperatorOpenID = ev.Event.Operator.OpenID
+				if tenant := ev.Event.Operator.TenantKey; tenant != nil && *tenant != "" {
+					if in.Tenant == "" {
+						in.Tenant = *tenant
+					} else if *tenant != in.Tenant {
+						in.Tenant = ""
+					}
+				}
 			}
 			if ev.Event.Context != nil {
 				in.OpenMessageID = ev.Event.Context.OpenMessageID

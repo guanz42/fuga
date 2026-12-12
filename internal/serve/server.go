@@ -72,6 +72,7 @@ func New(opts Options) (*Server, error) {
 	if opts.Actions != nil {
 		srv.jobActive = opts.Actions.Jobs().IsActive
 		watcher.SetJobActive(opts.Actions.Jobs().IsActive)
+		watcher.feishu = opts.Actions.baseCfg.Remote.Feishu
 	}
 	return srv, nil
 }

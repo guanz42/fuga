@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io/fs"
@@ -653,5 +654,30 @@ func TestCommitToNewBranchLeavesOrigRepoUntouched(t *testing.T) {
 	// Existing branch cannot be overwritten.
 	if _, err := CommitToNewBranch(origRepo, baseSHA, cpTree, "fuga/task-1", "feat: duplicate"); err == nil {
 		t.Fatalf("expected duplicate branch name to fail closed")
+	}
+}
+
+func TestDiscussionDocumentsUseAuthorizedCommittedBlobs(t *testing.T) {
+	repo, _ := initSampleRepo(t)
+	for _, name := range []string{"docs/guide.md", "docs/.env", "docs/credentials.json", "docs/key.pem", "docs/secret.txt", ".ket/rules/draft.md"} {
+		writeTestFile(t, filepath.Join(repo, name), "committed", 0644)
+	}
+	if err := os.Symlink("../README.md", filepath.Join(repo, "docs/link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGitChecked(repo, "add", "-f", "docs", ".ket"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGitChecked(repo, "-c", "user.name=test", "-c", "user.email=test@local", "-c", "commit.gpgsign=false", "commit", "-m", "docs"); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := DiscussionCommit(context.Background(), repo, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(repo, "docs/guide.md"), "uncommitted", 0644)
+	docs, err := DiscussionDocuments(context.Background(), repo, sha, []string{"docs/**", ".ket/rules/**"}, "guide")
+	if err != nil || len(docs) != 1 || docs[0].Path != "docs/guide.md" || docs[0].Text != "committed" {
+		t.Fatalf("unexpected evidence: %+v %v", docs, err)
 	}
 }

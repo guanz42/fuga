@@ -24,6 +24,8 @@ const defaultExportSyncWait = 1500 * time.Millisecond
 // InboundCardAction is the normalized representation of a Feishu card.action.trigger callback,
 // keeping security, staleness, and execution logic cleanly testable offline.
 type InboundCardAction struct {
+	AppID          string
+	Tenant         string
 	EventID        string
 	OpenMessageID  string
 	OpenChatID     string
@@ -55,6 +57,7 @@ type SendCardFunc func(ctx context.Context, chatID, cardJSON string) error
 
 // CardActionOptions configures optional async/rendering dependencies of CardActionHandler.
 type CardActionOptions struct {
+	Discussion     *serve.DiscussionService
 	ConsoleBaseURL string
 	ExportSyncWait time.Duration
 	Tracker        serve.AsyncTracker
@@ -70,6 +73,7 @@ type CardActionOptions struct {
 // and Q-009: Fail-Closed whitelist, persistent event_id dedupe, transition_seq staleness guard,
 // Resume/Export/Cancel/CommitLocal/Preview/DesignFeedback execution, and 3-second timeout protection.
 type CardActionHandler struct {
+	discussion     *serve.DiscussionService
 	allowedOpenIDs map[string]struct{}
 	allowedChatIDs map[string]struct{}
 	deduper        serve.EventDeduper
@@ -108,6 +112,7 @@ func NewCardActionHandler(cfg CommandConfig, deduper serve.EventDeduper, svc ser
 		nowFn = time.Now
 	}
 	return &CardActionHandler{
+		discussion:     opts.Discussion,
 		allowedOpenIDs: openSet,
 		allowedChatIDs: chatSet,
 		deduper:        deduper,
@@ -162,6 +167,9 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 	}
 
 	action := strings.TrimSpace(act.Value["fuga_action"])
+	if strings.HasPrefix(action, "discussion_") {
+		return h.handleDiscussion(act)
+	}
 	var result CardActionResult
 	switch action {
 	case "task_list", "task_open":
@@ -243,8 +251,11 @@ func (h *CardActionHandler) handleCreateTaskCallback(act InboundCardAction, even
 		HookEnv:          hookEnv,
 	}
 
-	if res, ok := h.claimEvent(eventID); !ok {
-		return res
+	// Discussion submission already consumed its owner-bound entry and event atomically.
+	if act.Value["fuga_action"] != "discussion_quick_submit" {
+		if res, ok := h.claimEvent(eventID); !ok {
+			return res
+		}
 	}
 	return h.handleCreateTaskAction(act, openID, req)
 }

@@ -268,6 +268,9 @@ type codexHeader struct {
 	model     string
 	provider  string
 	sessionID string
+	sandbox   string
+	approval  string
+	effort    string
 }
 
 // parseCodexHeader extracts model/provider/session id strictly from the first Codex runtime header block:
@@ -336,6 +339,12 @@ func parseCodexHeaderFromStream(text string) codexHeader {
 			if h.provider == "" && v != "" {
 				h.provider = v
 			}
+		case "sandbox":
+			h.sandbox = v
+		case "approval":
+			h.approval = v
+		case "reasoning effort":
+			h.effort = v
 		case "session id":
 			if h.sessionID == "" && v != "" {
 				h.sessionID = v
