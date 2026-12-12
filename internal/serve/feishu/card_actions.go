@@ -167,12 +167,15 @@ func (h *CardActionHandler) HandleCardAction(ctx context.Context, act InboundCar
 	}
 
 	action := strings.TrimSpace(act.Value["fuga_action"])
+	if strings.HasPrefix(action, "design_chat_") {
+		return h.handleDesignChat(act)
+	}
 	if strings.HasPrefix(action, "discussion_") {
 		return h.handleDiscussion(act)
 	}
 	var result CardActionResult
 	switch action {
-	case "task_list", "task_open":
+	case "task_list", "task_open", "task_more":
 		return h.handleTaskMenu(act, eventID, action)
 	case "create_task":
 		return h.handleCreateTaskCallback(act, eventID, openID)
@@ -735,8 +738,20 @@ func (h *CardActionHandler) handleCancelAction(taskID, openID string, notif serv
 }
 
 type commitLocalOutcome struct {
-	res engine.CommitResult
-	err error
+	res    engine.CommitResult
+	err    error
+	finish func(int64, string)
+}
+
+func (out commitLocalOutcome) acknowledge(ok bool) {
+	if out.finish == nil {
+		return
+	}
+	if ok && out.err == nil && !out.res.AlreadyCommitted {
+		out.finish(out.res.State.TransitionSeq, out.res.CommitSHA)
+	} else {
+		out.finish(0, "")
+	}
 }
 
 func (h *CardActionHandler) handleCommitLocalAction(act InboundCardAction, taskID, openID string, opts engine.CommitOptions, notif serve.Notification) CardActionResult {
@@ -745,8 +760,11 @@ func (h *CardActionHandler) handleCommitLocalAction(act InboundCardAction, taskI
 	resCh := make(chan commitLocalOutcome, 1)
 
 	run := func(bgCtx context.Context) {
-		res, err := h.svc.CommitLocal(taskID, opts)
-		out := commitLocalOutcome{res: res, err: err}
+		var out commitLocalOutcome
+		if h.taskChats != nil {
+			out.finish = h.taskChats.BeginDelivery(taskID, act.OpenChatID, openID)
+		}
+		out.res, out.err = h.svc.CommitLocal(taskID, opts)
 		mu.Lock()
 		isAsync := timedOut
 		if !isAsync {
@@ -754,7 +772,7 @@ func (h *CardActionHandler) handleCommitLocalAction(act InboundCardAction, taskI
 		}
 		mu.Unlock()
 		if isAsync {
-			h.finishAsyncCommitLocal(bgCtx, act, taskID, openID, notif, out)
+			out.acknowledge(h.finishAsyncCommitLocal(bgCtx, act, taskID, openID, notif, out))
 		}
 	}
 
@@ -790,18 +808,18 @@ func (h *CardActionHandler) handleCommitLocalAction(act InboundCardAction, taskI
 }
 
 func (h *CardActionHandler) formatSyncCommitLocalResult(notif serve.Notification, out commitLocalOutcome) CardActionResult {
+	defer out.acknowledge(true)
 	if out.err != nil {
 		return toastResult("error", fmt.Sprintf("本地提交失败。%s", serve.ActionErrorText(out.err)))
 	}
 	updatedNotif := applyCommitResult(notif, out.res)
-	note := commitText(out.res)
 	return CardActionResult{
 		Toast:       &CardToast{Type: "success", Content: fmt.Sprintf("已本地提交至 %s（未 push）", out.res.Branch)},
-		UpdatedCard: BuildCardObject(updatedNotif, note),
+		UpdatedCard: BuildCardObject(updatedNotif, ""),
 	}
 }
 
-func (h *CardActionHandler) finishAsyncCommitLocal(ctx context.Context, act InboundCardAction, taskID, openID string, notif serve.Notification, out commitLocalOutcome) {
+func (h *CardActionHandler) finishAsyncCommitLocal(ctx context.Context, act InboundCardAction, taskID, openID string, notif serve.Notification, out commitLocalOutcome) bool {
 	var finalCard string
 	var fallbackText string
 	if out.err != nil {
@@ -810,8 +828,7 @@ func (h *CardActionHandler) finishAsyncCommitLocal(ctx context.Context, act Inbo
 		fallbackText = fmt.Sprintf("任务 %s 本地提交失败。%s", taskID, serve.ActionErrorText(out.err))
 	} else {
 		updatedNotif := applyCommitResult(notif, out.res)
-		note := commitText(out.res)
-		finalCard, _ = resolvedTaskActionCard(act, updatedNotif, note)
+		finalCard, _ = resolvedTaskActionCard(act, updatedNotif, "")
 		fallbackText = commitText(out.res)
 	}
 
@@ -820,17 +837,22 @@ func (h *CardActionHandler) finishAsyncCommitLocal(ctx context.Context, act Inbo
 
 	if h.patchCard != nil && strings.TrimSpace(act.OpenMessageID) != "" && finalCard != "" {
 		if err := h.patchCard(patchCtx, act.OpenMessageID, finalCard); err == nil {
-			return
+			return true
 		} else {
 			slog.Warn("feishu: async commit card patch failed, falling back to text message",
 				"task_id", taskID, "message_id", act.OpenMessageID, "open_id", openID, "error", err)
 		}
 	}
 	if h.sendText != nil && strings.TrimSpace(act.OpenChatID) != "" {
-		if err := h.sendText(patchCtx, act.OpenChatID, fallbackText); err != nil {
+		textCtx, stop := context.WithTimeout(ctx, sdkReqTimeout)
+		defer stop()
+		if err := h.sendText(textCtx, act.OpenChatID, fallbackText); err != nil {
 			slog.Warn("feishu: async commit fallback text failed", "task_id", taskID, "chat_id", act.OpenChatID, "error", err)
+			return false
 		}
+		return true
 	}
+	return false
 }
 
 func applyCommitResult(n serve.Notification, res engine.CommitResult) serve.Notification {
@@ -976,6 +998,7 @@ func (h *CardActionHandler) notificationFromDetail(d serve.TaskDetail) serve.Not
 	}
 	serve.PopulateNotificationFromState("", st, &n, func(string) bool { return d.ActiveJob })
 	n.VerificationConclusion = serve.VerificationConclusionForState(st)
+	n.DesignChat = h.discussion != nil
 	return n
 }
 

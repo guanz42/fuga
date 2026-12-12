@@ -31,6 +31,11 @@ func buildTaskListCard(tasks []serve.TaskSummary, page int) map[string]any {
 		if task.Title != "" {
 			label = truncateRunes(task.Title, 70) + "（" + task.TaskID + "）"
 		}
+		if progress := task.Discussion; progress != nil {
+			label += " · 需求讨论 · " + presentation.DiscussionPhaseLabel(progress.Phase)
+			elements = append(elements, taskListRow(label, discussionInspectButton(strings.TrimPrefix(task.TaskID, "disc-"), page)))
+			continue
+		}
 		label = strings.Join([]string{
 			label,
 			presentation.TaskStatusLabel(task.TaskStatus),
@@ -56,6 +61,10 @@ func buildTaskListCard(tasks []serve.TaskSummary, page int) map[string]any {
 	return card
 }
 
+func discussionInspectButton(id string, page int) map[string]any {
+	return cardButton("查看讨论", map[string]string{"fuga_action": "discussion_inspect", "discussion_id": id, "menu_page": strconv.Itoa(page)})
+}
+
 func taskListRow(label string, button map[string]any) map[string]any {
 	row := map[string]any{"tag": "div", "text": cardText(label)}
 	if button != nil {
@@ -72,17 +81,25 @@ func (h *CardActionHandler) handleTaskMenu(act InboundCardAction, eventID, actio
 	var card map[string]any
 	switch action {
 	case "task_list":
+		var pending []serve.TaskSummary
+		if h.discussion != nil && act.OpenChatID != "" {
+			owner := act.discussionOwner()
+			pending = h.discussion.PendingTasks(&owner)
+		}
 		tasks, err := h.svc.ListTasks()
 		if err != nil {
 			return toastResult("error", "读取任务列表失败。"+serve.ActionErrorText(err))
 		}
-		card = buildTaskListCard(tasks, page)
-	case "task_open":
+		card = buildTaskListCard(serve.MergeTaskStages(tasks, pending), page)
+	case "task_open", "task_more":
 		detail, err := h.svc.TaskDetail(strings.TrimSpace(act.Value["task_id"]))
 		if err != nil {
 			return toastResult("error", "读取任务状态失败。"+serve.ActionErrorText(err))
 		}
-		card = buildTaskMenuCard(detail, h.notificationFromDetail(detail), page)
+		card = buildTaskMenuCard(detail, h.notificationFromDetail(detail), page, action == "task_more")
+		if src := detail.State.DiscussionSource; src != nil && h.discussion != nil && h.discussion.HasRecord(act.discussionOwner(), *src) {
+			card["elements"] = append(card["elements"].([]map[string]any), actionRow(discussionInspectButton(src.ID, page)))
+		}
 	}
 	if res, ok := h.claimEvent(eventID); !ok {
 		return res
@@ -90,11 +107,26 @@ func (h *CardActionHandler) handleTaskMenu(act InboundCardAction, eventID, actio
 	return CardActionResult{UpdatedCard: card}
 }
 
-func buildTaskMenuCard(detail serve.TaskDetail, n serve.Notification, page int) map[string]any {
+func buildTaskMenuCard(detail serve.TaskDetail, n serve.Notification, page int, more bool) map[string]any {
 	st := detail.State
 	body := taskCardMarkdown(n) + "\n进程状态：" + escapeMarkdown(presentation.ProcessStateLabel(st.ProcessState))
+	if src := st.DiscussionSource; src != nil {
+		body += fmt.Sprintf("\n第一阶段 · 需求讨论已确认 v%d", src.Version)
+	}
 	card := BuildCreateTaskResultCard(cardHeaderTitle(n), headerColor(n), body, "")
-	addTaskMenuNavigation(card, n.TaskID, page)
+	appendTaskActions(card, n, page, &detail, more)
+	if !more {
+		addTaskMenuNavigation(card, n.TaskID, page)
+	}
+	return card
+}
+
+// Alerts, callback results and task details share the same action hierarchy.
+// Only an explicit task_more reads available stages and exposes advanced forms.
+func appendTaskActions(card map[string]any, n serve.Notification, page int, detail *serve.TaskDetail, more bool) {
+	if n.TaskID == "" || n.Stale {
+		return
+	}
 	elements := card["elements"].([]map[string]any)
 	value := func(action string) map[string]string {
 		return map[string]string{
@@ -104,64 +136,92 @@ func buildTaskMenuCard(detail serve.TaskDetail, n serve.Notification, page int) 
 			"menu_page":      strconv.Itoa(page),
 		}
 	}
-	preview := value("preview")
-	preview["kind"] = "design"
-	elements = append(elements, actionRow(cardButton("设计稿", preview)))
-
-	if n.CanCancel {
-		cancel := buildCancelButton(n)
-		cancel["value"] = value("cancel")
-		elements = append(elements, actionRow(cancel))
+	idle := n.ProcessState == "" || n.ProcessState == state.ProcessIdle
+	resume := n.TaskStatus == state.TaskWaitingUser || n.TaskStatus == state.TaskFailed
+	if detail != nil {
+		idle = idle && !detail.ActiveJob
+		resume = !detail.ActiveJob && (resume || n.TaskStatus == state.TaskRunning && !n.CanCancel)
 	}
-	if !detail.ActiveJob {
-		resumeLabel := "恢复任务"
-		if n.IsDesignConfirm {
-			resumeLabel = "确认设计并恢复"
+	blocked := idle && n.TaskStatus != state.TaskRunning && len(n.Blocking) > 0
+	deliver := idle && !blocked && n.CandidateAvailable && n.TaskStatus == state.TaskCompleted &&
+		(n.QualityStatus == state.QualityPassed || n.QualityStatus == state.QualityAcceptedWithRisks)
+	customCommit := deliver && n.DeliveryBranch == ""
+	forceOnly := idle && n.TaskStatus != state.TaskRunning && !deliver && n.CandidateAvailable
+	if more {
+		if resume {
+			stages := []map[string]any{cardOption("自动选择起始阶段", "auto")}
+			for _, stage := range detail.State.RequiredStages() {
+				stages = append(stages, cardOption(presentation.StageLabel(stage), stage))
+			}
+			elements = append(elements, actionForm("fuga_task_resume", "按设置恢复", "将按所选阶段和模型选项启动任务。", value("resume"),
+				cardSelect("from_stage", "起始阶段", "auto", stages...),
+				cardSelect("rebind_models", "模型设置", "false", cardOption("沿用已绑定模型", "false"), cardOption("重绑模型", "true"))))
 		}
-		stages := []map[string]any{cardOption("自动选择起始阶段", "auto")}
-		for _, stage := range st.RequiredStages() {
-			stages = append(stages, cardOption(presentation.StageLabel(stage), stage))
+		if customCommit {
+			elements = append(elements, actionForm("fuga_task_commit", "本地提交", "将按所选方式在原仓执行本地提交，不会推送远端。", value("commit_local"),
+				cardSelect("mode", "提交方式", "merge", cardOption("合入当前分支", "merge"), cardOption("新建本地分支", "branch")),
+				cardInput("branch", "新分支名（可选）", "只在新建分支时填写，留空使用默认分支名"),
+				cardInput("message", "提交说明（可选）", "留空使用任务标题")))
 		}
-		elements = append(elements, actionForm(
-			"fuga_task_resume", resumeLabel, "将按所选阶段和模型选项启动任务。", value("resume"),
-			cardSelect("from_stage", "起始阶段", "auto", stages...),
-			cardSelect("rebind_models", "模型设置", "false", cardOption("沿用已绑定模型", "false"), cardOption("重绑模型", "true")),
-		))
-	}
-	if st.ProcessState == state.ProcessIdle && !detail.ActiveJob {
-		if len(n.Blocking) > 0 {
+		if forceOnly {
+			force := value("export")
+			force["force"] = "true"
+			btn := cardButton("强制导出", force)
+			btn["type"] = "danger"
+			btn["confirm"] = cardConfirm("确认强制导出候选？", "将重建并校验候选补丁，交付报告会记录实际质量结论。")
+			elements = append(elements, actionRow(btn))
+		}
+		elements = append(elements, actionRow(cardButton("返回任务详情", value("task_open")), taskListButton("返回任务列表", page)))
+	} else {
+		switch {
+		case n.CanCancel:
+			elements = append(elements, actionRow(buildCancelButton(n)))
+		case blocked:
 			elements = append(elements, buildIgnoreBlockingForm(n, value("ignore")))
+		case resume && idle && n.IsDesignConfirm:
+			approve := cardButton("确认设计并进入开发", value("resume"))
+			approve["type"] = "primary"
+			preview := value("preview")
+			preview["kind"] = "design"
+			elements = append(elements, actionRow(approve, cardButton("查看完整设计稿", preview)), designFeedbackControl(n, value("design_feedback")))
+		case resume:
+			label := "恢复任务"
+			if n.TaskStatus == state.TaskRunning || !idle {
+				label = "检查并恢复"
+			}
+			btn := cardButton(label, value("resume"))
+			btn["type"] = "primary"
+			elements = append(elements, actionRow(btn))
+		case deliver:
+			var actions []map[string]any
+			if customCommit {
+				merge, branch := value("commit_local"), value("commit_local")
+				merge["mode"], branch["mode"] = "merge", "branch"
+				commit := cardButton("本地合并提交", merge)
+				commit["type"] = "primary"
+				commit["confirm"] = cardConfirm("确认本地合并提交？", "将已校验补丁合入原仓库当前本地分支并执行 git commit（不执行 push）。")
+				create := cardButton("新建本地分支", branch)
+				create["confirm"] = cardConfirm("确认新建本地分支？", "将在原仓库创建本地分支 fuga/"+n.TaskID+"（不执行 push）。")
+				actions = append(actions, commit, create)
+			}
+			export := value("export")
+			export["force"] = "false"
+			elements = append(elements, actionRow(append(actions, cardButton("导出补丁", export))...))
 		}
-		elements = append(elements, buildDesignFeedbackForm(n, value("design_feedback")))
-	}
-	if st.CheckpointSHA != "" && st.ProcessState == state.ProcessIdle && !detail.ActiveJob {
-		elements = append(elements, taskDeliveryControls(n, value)...)
+		var secondary []map[string]any
+		if n.HasDesign && !n.IsDesignConfirm {
+			preview := value("preview")
+			preview["kind"] = "design"
+			secondary = append(secondary, cardButton("设计稿", preview))
+		}
+		if resume || customCommit || forceOnly {
+			secondary = append(secondary, cardButton("更多操作", value("task_more")))
+		}
+		if len(secondary) > 0 {
+			elements = append(elements, actionRow(secondary...))
+		}
 	}
 	card["elements"] = elements
-	return card
-}
-
-func taskDeliveryControls(n serve.Notification, value func(string) map[string]string) []map[string]any {
-	forcePayload := value("export")
-	forcePayload["force"] = "true"
-	force := cardButton("强制导出", forcePayload)
-	force["type"] = "danger"
-	force["confirm"] = cardConfirm("确认强制导出？", "将重建并校验候选补丁，交付报告会记录实际质量结论。")
-
-	passed := n.TaskStatus == state.TaskCompleted &&
-		(n.QualityStatus == state.QualityPassed || n.QualityStatus == state.QualityAcceptedWithRisks)
-	if !passed {
-		return []map[string]any{actionRow(force)}
-	}
-	export := cardButton("导出补丁", value("export"))
-	export["confirm"] = cardConfirm("确认导出补丁？", "将重建并校验候选补丁与交付报告。")
-	commit := actionForm(
-		"fuga_task_commit", "本地提交", "将按所选方式在原仓执行本地提交，不会推送远端。", value("commit_local"),
-		cardSelect("mode", "提交方式", "merge", cardOption("合入当前分支", "merge"), cardOption("新建本地分支", "branch")),
-		cardInput("branch", "新分支名（可选）", "只在新建分支时填写，留空使用默认分支名"),
-		cardInput("message", "提交说明（可选）", "留空使用任务标题"),
-	)
-	return []map[string]any{actionRow(export, force), commit}
 }
 
 func addTaskMenuNavigation(card map[string]any, taskID string, page int) {

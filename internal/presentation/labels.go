@@ -35,13 +35,23 @@ var processStateLabels = map[string]string{
 
 func ProcessStateLabel(value string) string { return label(processStateLabels, value) }
 
+var discussionPhases = map[string]string{
+	"DISCUSSING": "讨论中", "ANALYZING": "正在整理", "READY": "待确认需求", "PAUSED": "已暂存",
+	"CREATING": "正在启动", "CREATED": "已确认", "UNCERTAIN": "待核对", "BLOCKED": "需处理", "SETTINGS": "待补执行设置",
+}
+
+func DiscussionPhaseLabel(value string) string { return label(discussionPhases, value) }
+
 var stageLabels = map[string]string{
+	state.StageDiscussion:   "需求讨论",
 	state.StageDesign:       "设计",
 	state.StageDesignReview: "设计评审",
 	state.StageDev:          "开发",
 	state.StageReview:       "代码评审",
 	state.StageTest:         "工程验证",
 	"probe":                 "模型探测",
+	"probe-design":          "设计模型探测",
+	"probe-design-review":   "设计评审模型探测",
 	"probe-dev":             "开发模型探测",
 	"probe-review":          "评审模型探测",
 	"patch":                 "补丁",

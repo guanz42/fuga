@@ -711,6 +711,7 @@ func TestDiscussionConfigBounds(t *testing.T) {
 	for _, d := range []DiscussionConfig{
 		{MaxCalls: 1}, {TimeoutSec: 601}, {RetentionDays: -1},
 		{Provider: DiscussionProviderConfig{CLI: "unknown"}},
+		{Provider: DiscussionProviderConfig{CLI: "pi", Model: "missing-upstream"}},
 		{Provider: DiscussionProviderConfig{Effort: "invalid"}},
 		{ContextPaths: map[string][]string{"other": {"docs/**"}}},
 		{ContextPaths: map[string][]string{"demo": {"../private"}}},
@@ -735,6 +736,7 @@ func TestDiscussionConfigDefaultsAndOverrides(t *testing.T) {
 		{"explicit off", `{"discussion":{"enabled":false}}`, false, DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.3-astra", Effort: "high"}},
 		{"custom model and effort", `{"discussion":{"provider":{"model":"gpt-6.2-astra","effort":"medium"}}}`, true,
 			DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.2-astra", Effort: "medium"}},
+		{"pi model route", `{"discussion":{"provider":{"cli":"pi","model":"local/route/model","effort":"low"}}}`, true, DiscussionProviderConfig{CLI: "pi", Model: "local/route/model", Effort: "low"}},
 		{"custom agent", `{"discussion":{"provider":{"cli":"claude"}}}`, true, DiscussionProviderConfig{CLI: "claude"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

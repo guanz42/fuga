@@ -95,6 +95,9 @@ var (
 
 // Config holds merged Fuga settings from defaults, ~/.fuga/config.json, and <repo>/.fuga.json.
 type Config struct {
+	StageAgents      map[string]ProviderConfig `json:"-"`
+	DesignQAProvider *DiscussionProviderConfig `json:"-"`
+
 	RunsRoot            string            `json:"runs_root"`
 	MaxRevisions        int               `json:"max_revisions"`
 	MaxAgentCalls       int               `json:"max_agent_calls"`
@@ -198,6 +201,9 @@ func loadFromPaths(homeDir, globalConfigPath, origRepo string) (Config, error) {
 		}
 	}
 
+	if err := cfg.loadAgents(homeDir); err != nil {
+		return Config{}, err
+	}
 	if origRepo != "" {
 		projectPath := filepath.Join(origRepo, ".fuga.json")
 		if err := mergeJSONFile(&cfg, projectPath, false); err != nil {

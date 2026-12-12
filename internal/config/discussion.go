@@ -17,9 +17,10 @@ type DiscussionConfig struct {
 
 // DiscussionProviderConfig selects a restricted analysis adapter and its model.
 type DiscussionProviderConfig struct {
-	CLI    string `json:"cli"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	CLI      string `json:"cli"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
 }
 
 func (d DiscussionConfig) WithDefaults() DiscussionConfig {
@@ -34,6 +35,7 @@ func (d DiscussionConfig) WithDefaults() DiscussionConfig {
 	}
 	p := &d.Provider
 	p.CLI = strings.ToLower(strings.TrimSpace(p.CLI))
+	p.Provider = strings.TrimSpace(p.Provider)
 	p.Model = strings.TrimSpace(p.Model)
 	p.Effort = strings.ToLower(strings.TrimSpace(p.Effort))
 	if p.CLI == "" {
@@ -52,10 +54,17 @@ func (d DiscussionConfig) WithDefaults() DiscussionConfig {
 
 func (d DiscussionConfig) validate(repos map[string]string) error {
 	d = d.WithDefaults()
+	if d.Provider.Provider != "" && d.Provider.CLI != "pi" {
+		return fmt.Errorf("discussion provider upstream requires pi")
+	}
 	switch d.Provider.CLI {
 	case "codex", "claude":
+	case "pi":
+		if _, _, err := d.Provider.PiTarget(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("remote.feishu.discussion.provider.cli %q must be codex or claude", d.Provider.CLI)
+		return fmt.Errorf("remote.feishu.discussion.provider.cli %q must be codex, claude or pi", d.Provider.CLI)
 	}
 	if d.Provider.Effort != "" && !validEffortLevels[d.Provider.Effort] {
 		return fmt.Errorf("remote.feishu.discussion.provider.effort %q must be low, medium, or high", d.Provider.Effort)
@@ -82,4 +91,17 @@ func ValidDiscussionPath(p string) bool {
 	return p != "" && p != "." && !strings.HasPrefix(p, "/") &&
 		p != ".." && !strings.HasPrefix(p, "../") && path.Clean(p) == p &&
 		!strings.ContainsAny(p, "\\:\x00\r\n")
+}
+
+// PiTarget preserves slashes inside the model ID and pins the upstream as well.
+func (p DiscussionProviderConfig) PiTarget() (string, string, error) {
+	upstream, model := p.Provider, p.Model
+	if upstream == "" {
+		upstream, model, _ = strings.Cut(p.Model, "/")
+	}
+	if upstream == "" || model == "" || strings.HasPrefix(upstream, "-") || strings.HasPrefix(model, "-") ||
+		strings.Contains(upstream, "/") || strings.ContainsAny(upstream+model, " \t\r\n\x00") {
+		return "", "", fmt.Errorf("remote.feishu.discussion.provider.model for pi must be provider/model-id")
+	}
+	return upstream, model, nil
 }

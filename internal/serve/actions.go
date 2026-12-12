@@ -15,7 +15,6 @@ import (
 
 	"fuga/internal/config"
 	"fuga/internal/engine"
-	"fuga/internal/provider"
 	"fuga/internal/state"
 )
 
@@ -33,17 +32,7 @@ type EngineFactory func(cfg config.Config) (*engine.Engine, error)
 
 // DefaultEngineFactory constructs real dev and review providers matching cmd/fuga/main.go.
 func DefaultEngineFactory(cfg config.Config) (*engine.Engine, error) {
-	dev, err := provider.NewFromConfig(provider.RoleDev, cfg.DevProvider)
-	if err != nil {
-		return nil, err
-	}
-	reviewer, err := provider.NewFromConfig(provider.RoleReview, cfg.ReviewProvider)
-	if err != nil {
-		return nil, err
-	}
-	return engine.New(cfg, dev, reviewer, func(opts *engine.Options) {
-		opts.SkipConfigReload = true
-	}), nil
+	return engine.NewConfigured(cfg)
 }
 
 type activeJob struct {

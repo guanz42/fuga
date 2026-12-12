@@ -23,9 +23,11 @@ const discussionStateLimit = 12 << 20
 type DiscussionOwner struct{ App, Tenant, User, Chat string }
 
 type discussionSnapshot struct {
+	DesignQA     *Discussion `json:",omitempty"`
 	Version      int
 	Owner        DiscussionOwner
 	Active       string
+	Design       *DesignChat `json:",omitempty"`
 	Activated    time.Time
 	Seen         map[string]time.Time
 	Drafts       map[string]*Discussion
@@ -44,6 +46,8 @@ type Discussion struct {
 	Versions         []DiscussionVersion
 	Analysis         *engine.RequirementAnalysis
 	Inputs           []string
+	Replies          map[int]string `json:",omitempty"` // Analysis recap keyed by the last input it addressed.
+	InspectID        string         `json:",omitempty"`
 	Processed        int
 	Calls            int
 	Attempt          string
@@ -61,6 +65,10 @@ type Discussion struct {
 	SendAt           time.Time
 	SendAttempts     int
 	CardID           string
+	PatchID          string `json:",omitempty"`
+	ReplyID          string // A text reply can be quoted, but never authorizes a card action.
+	Panel            string // Pending delivery, empty for the default card.
+	AnalysisFailed   bool
 	SourceTask       string
 	ConfirmDigest    string
 	ConfirmCard      string

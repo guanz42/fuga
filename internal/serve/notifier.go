@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"fuga/internal/presentation"
 	"fuga/internal/report"
 	"fuga/internal/state"
 	"fuga/internal/validator"
@@ -53,6 +54,8 @@ type Notification struct {
 	ReasonCode             string
 	StageExecutor          string
 	StageDurationMS        int64
+	DesignModel            string
+	DesignReviewModel      string
 	DevModel               string
 	ReviewModel            string
 	DesignRevision         int
@@ -68,6 +71,9 @@ type Notification struct {
 	DesignReviewSummary    string
 	DesignPreview          string
 	IsDesignConfirm        bool
+	DesignChat             bool
+	ProcessState           string
+	HasDesign              bool
 	DeliveryModeLabel      string
 	DeliveryBranch         string
 	DeliveryCommitSHA      string
@@ -96,6 +102,8 @@ type ProgressNotifier interface {
 // originating chat_id and initial progress card message_id to Watcher persistence.
 type TaskChatRegistrar interface {
 	RegisterTaskChat(taskID, chatID, progressMsgID string)
+	// Finish with (0, "") when no receipt reached the originating chat.
+	BeginDelivery(taskID, chatID, openID string) func(seq int64, sha string)
 }
 
 // alertEvents always trigger a fresh alert card regardless of prior status delta.
@@ -202,6 +210,7 @@ func (w *Watcher) buildNotification(taskDir string, ev state.Event, mode string)
 		ReasonCode:    ev.ReasonCode,
 		ConsoleURL:    w.consoleURL(ev.TaskID),
 	}
+	n.DesignChat = w.feishu.Discussion.Enabled && n.TargetChatID != ""
 	var st state.TaskState
 	if taskDir != "" {
 		if loaded, err := state.Load(taskDir); err == nil && loaded.TaskID == ev.TaskID {
@@ -243,23 +252,17 @@ func formatRoleExecutor(stage, providerName, model string, st state.TaskState) s
 	case p != "":
 		pair = p
 	}
+	stage = strings.TrimPrefix(stage, "probe-")
 	switch stage {
-	case state.StageDesign, state.StageDev, "probe-dev":
+	case state.StageDesign, state.StageDev, state.StageDesignReview, state.StageReview:
 		if pair == "" {
-			pair = FormatModelBinding(st.Models.Dev)
+			pair = FormatModelBinding(st.Models.ForStage(stage))
 		}
+		label := presentation.StageLabel(stage) + " Agent"
 		if pair != "" {
-			return "开发 Agent（" + pair + "）"
+			return label + "（" + pair + "）"
 		}
-		return "开发 Agent"
-	case state.StageDesignReview, state.StageReview, "probe-review":
-		if pair == "" {
-			pair = FormatModelBinding(st.Models.Review)
-		}
-		if pair != "" {
-			return "评审 Agent（" + pair + "）"
-		}
-		return "评审 Agent"
+		return label
 	case state.StageTest:
 		return "本地验证命令"
 	case "delivery", "patch":
@@ -292,7 +295,10 @@ func resolveStageExecutor(st state.TaskState, stage, eventName string, seq int64
 
 func buildStageTimeline(st state.TaskState) []StageTimelineItem {
 	stages := st.RequiredStages()
-	items := make([]StageTimelineItem, 0, len(stages))
+	items := make([]StageTimelineItem, 0, len(stages)+1)
+	if src := st.DiscussionSource; src != nil {
+		items = append(items, StageTimelineItem{Stage: state.StageDiscussion, Status: "done", Executor: fmt.Sprintf("已确认 v%d", src.Version)})
+	}
 	for _, s := range stages {
 		var latest *state.StageRecord
 		for i := len(st.StageHistory) - 1; i >= 0; i-- {
@@ -327,13 +333,9 @@ func shortStageExecutor(stage, providerName, model string, st state.TaskState) s
 	p := strings.TrimSpace(providerName)
 	m := strings.TrimSpace(model)
 	switch stage {
-	case state.StageDesign, state.StageDev:
+	case state.StageDesign, state.StageDev, state.StageDesignReview, state.StageReview:
 		if p == "" && m == "" {
-			return FormatModelBinding(st.Models.Dev)
-		}
-	case state.StageDesignReview, state.StageReview:
-		if p == "" && m == "" {
-			return FormatModelBinding(st.Models.Review)
+			return FormatModelBinding(st.Models.ForStage(stage))
 		}
 	case state.StageTest:
 		return "本地命令"
@@ -351,7 +353,13 @@ func shortStageExecutor(stage, providerName, model string, st state.TaskState) s
 // and Feishu CardActionHandler so cards rendered by callbacks carry the same rich metadata).
 func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notification, active jobActive) {
 	n.TaskTitle = strings.TrimSpace(st.Title)
+	n.ProcessState = st.ProcessState
+	n.HasDesign = st.ActiveDesignPath != ""
 	n.CandidateAvailable = st.CandidateAvailable && st.CheckpointSHA != ""
+	if st.EnableDesignStage {
+		n.DesignModel = FormatModelBinding(st.Models.ForStage(state.StageDesign))
+		n.DesignReviewModel = FormatModelBinding(st.Models.ForStage(state.StageDesignReview))
+	}
 	n.DevModel = FormatModelBinding(st.Models.Dev)
 	n.ReviewModel = FormatModelBinding(st.Models.Review)
 	n.DesignRevision = st.DesignRevisionCount
@@ -535,7 +543,9 @@ func (w *Watcher) dispatchNotifications(ctx context.Context, taskDir string, eve
 			return
 		}
 		n := w.buildNotification(taskDir, it.ev, it.mode)
-		w.sendWithRetry(ctx, n)
+		if !w.deliveryAcknowledged(n) {
+			w.sendWithRetry(ctx, n)
+		}
 	}
 }
 
@@ -585,7 +595,9 @@ func (w *Watcher) dispatchWithProgressCard(ctx context.Context, pn ProgressNotif
 			return
 		}
 		alertNotif := w.buildNotification(taskDir, ev, DeliveryModeAlert)
-		_, _ = w.sendTrackedWithRetry(ctx, pn, alertNotif)
+		if !w.deliveryAcknowledged(alertNotif) {
+			_, _ = w.sendTrackedWithRetry(ctx, pn, alertNotif)
+		}
 	}
 }
 

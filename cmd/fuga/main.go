@@ -40,6 +40,7 @@ func usage(w io.Writer) {
   fuga <command> [options]
 
 命令
+  agents init  从全局配置生成独立的 agents.json（不覆盖已有文件）
   init <repo> --base <sha> --template <bug|feature> (--goal <text> | --goal-file <path>)
       [--title <text>] [--decision-file <path>] [--env KEY=VAL ...] [--design] [--pause-after-design]
       [--test-cmd <cmd>] [--accept <text> ...] [--non-goal <text> ...]
@@ -78,6 +79,17 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runCommand(args, stdout, stderr)
 	case "list", "prune":
 		return runTaskMaintenance(args, stdout, stderr)
+	case "agents":
+		if len(args) != 2 || args[1] != "init" {
+			fmt.Fprintln(stderr, "用法  fuga agents init")
+			return exitUsageOrBl
+		}
+		path, err := config.InitAgents()
+		if err != nil {
+			return cliError(stderr, "agents init", err, exitUsageOrBl)
+		}
+		fmt.Fprintln(stdout, path)
+		return exitOK
 	case "serve":
 		return runServeCommand(args[1:], stdout, stderr)
 	default:
@@ -245,6 +257,17 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			return exitOK
 		}
 	case "status":
+		if strings.HasPrefix(operand, "disc-") {
+			for _, t := range serve.LocalDiscussionTasks(cfg) {
+				if t.TaskID != operand {
+					continue
+				}
+				if _, statErr := os.Lstat(state.StatePath(e.TaskDir(operand))); !os.IsNotExist(statErr) && t.Discussion.Phase != "UNCERTAIN" {
+					break
+				}
+				return discussionStatus(stdout, t, raw)
+			}
+		}
 		st, err = e.Status(operand)
 		if err == nil {
 			formatStatus := report.Status
@@ -326,21 +349,7 @@ func loadTaskConfig() (config.Config, error) {
 }
 
 func workflowEngine(cfg config.Config, extraOpts ...func(*engine.Options)) (*engine.Engine, error) {
-	dev, err := provider.NewFromConfig(provider.RoleDev, cfg.DevProvider)
-	if err != nil {
-		return nil, err
-	}
-	reviewer, err := provider.NewFromConfig(provider.RoleReview, cfg.ReviewProvider)
-	if err != nil {
-		return nil, err
-	}
-	// The CLI has already resolved the original repository's configuration for this invocation.
-	opts := make([]func(*engine.Options), 0, 1+len(extraOpts))
-	opts = append(opts, func(o *engine.Options) {
-		o.SkipConfigReload = true
-	})
-	opts = append(opts, extraOpts...)
-	return engine.New(cfg, dev, reviewer, opts...), nil
+	return engine.NewConfigured(cfg, extraOpts...)
 }
 
 func cliProgressOptions(w io.Writer) func(*engine.Options) {

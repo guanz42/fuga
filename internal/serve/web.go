@@ -51,13 +51,14 @@ type loginView struct {
 
 func newConsoleTemplates() (*consoleTemplates, error) {
 	funcs := template.FuncMap{
-		"taskStatus":    presentation.TaskStatusLabel,
-		"qualityStatus": presentation.QualityStatusLabel,
-		"processState":  presentation.ProcessStateLabel,
-		"stage":         presentation.StageLabel,
-		"severity":      presentation.SeverityLabel,
-		"disposition":   presentation.DispositionLabel,
-		"yesNo":         presentation.YesNo,
+		"discussionPhase": presentation.DiscussionPhaseLabel,
+		"taskStatus":      presentation.TaskStatusLabel,
+		"qualityStatus":   presentation.QualityStatusLabel,
+		"processState":    presentation.ProcessStateLabel,
+		"stage":           presentation.StageLabel,
+		"severity":        presentation.SeverityLabel,
+		"disposition":     presentation.DispositionLabel,
+		"yesNo":           presentation.YesNo,
 		"execCount": func(n *int) string {
 			if n == nil {
 				return "未知"

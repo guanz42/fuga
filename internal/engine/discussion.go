@@ -78,11 +78,19 @@ func requirementText(s string, max int) bool {
 	return true
 }
 
+type DesignInquiry struct {
+	Content string         `json:"content"`
+	Answers map[int]string `json:"answers"`
+	Notes   []string       `json:"notes"`
+}
+
 type DiscussionInput struct {
-	Commit    string                      `json:"commit"`
-	Previous  *RequirementAnalysis        `json:"previous"`
-	Messages  []string                    `json:"messages"`
-	Documents []gitops.DiscussionDocument `json:"documents"`
+	Design         *DesignInquiry              `json:"design,omitempty"`
+	DraftRequested bool                        `json:"draft_requested"`
+	Commit         string                      `json:"commit"`
+	Previous       *RequirementAnalysis        `json:"previous"`
+	Messages       []string                    `json:"messages"`
+	Documents      []gitops.DiscussionDocument `json:"documents"`
 }
 
 func AnalyzeDiscussion(ctx context.Context, cfg config.DiscussionProviderConfig, req provider.RunRequest,
@@ -95,15 +103,37 @@ func AnalyzeDiscussion(ctx context.Context, cfg config.DiscussionProviderConfig,
 		if err != nil {
 			return RequirementAnalysis{}, provider.RunResult{}, true, err
 		}
-		req.Prompt = prompt.DiscussionAnalysis + "\n\nINPUT JSON\n" + string(body)
+		instructions := prompt.DiscussionAnalysis
 		req.OutputSchemaJSON = prompt.DiscussionSchema
+		if in.Design != nil {
+			instructions = prompt.DesignAnswer
+			req.OutputSchemaJSON = prompt.DesignAnswerSchema
+		}
+		req.Prompt = instructions + "\n\nINPUT JSON\n" + string(body)
 	}
 	out, cleared, err := provider.RunDiscussion(ctx, cfg, req)
 	if err != nil || probe {
 		return RequirementAnalysis{}, out, cleared, err
 	}
+	if in.Design != nil {
+		answer, err := parseDesignAnswer(out.OutputText)
+		return answer, out, cleared, err
+	}
 	result, err := parseRequirementAnalysis(out.OutputText, in.Documents)
 	return result, out, cleared, err
+}
+
+func parseDesignAnswer(raw string) (RequirementAnalysis, error) {
+	var answer struct {
+		Reply string `json:"reply"`
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if len(raw) > 16<<10 || !uniqueJSON(json.NewDecoder(strings.NewReader(raw)), 0) ||
+		dec.Decode(&answer) != nil || dec.Decode(new(any)) != io.EOF || !requirementText(answer.Reply, 2000) {
+		return RequirementAnalysis{}, errors.New("invalid design answer")
+	}
+	return RequirementAnalysis{Kind: "answer", Reply: answer.Reply}, nil
 }
 
 func parseRequirementAnalysis(raw string, docs []gitops.DiscussionDocument) (RequirementAnalysis, error) {

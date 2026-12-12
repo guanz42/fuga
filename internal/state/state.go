@@ -49,6 +49,8 @@ const (
 
 // Workflow stage identifiers.
 const (
+	// StageDiscussion precedes engine initialization and cannot be resumed as an execution stage.
+	StageDiscussion   = "discussion"
 	StageDesign       = "design"
 	StageDesignReview = "design-review"
 	StageDev          = "dev"
@@ -76,17 +78,42 @@ type Hashes struct {
 
 // ModelBinding records the probed and frozen model identity for a role.
 type ModelBinding struct {
-	CLI            string `json:"cli"`
-	Version        string `json:"version"`
-	RequestedModel string `json:"requested_model"`
-	ActualModel    string `json:"actual_model"`
-	MetadataSource string `json:"metadata_source"`
+	Upstream       *string `json:"upstream,omitempty"`
+	CLI            string  `json:"cli"`
+	Version        string  `json:"version"`
+	RequestedModel string  `json:"requested_model"`
+	ActualModel    string  `json:"actual_model"`
+	MetadataSource string  `json:"metadata_source"`
 }
 
 // ModelsInfo holds the frozen model identities for both workflow roles.
 type ModelsInfo struct {
-	Dev    *ModelBinding `json:"dev,omitempty"`
-	Review *ModelBinding `json:"review,omitempty"`
+	Design       *ModelBinding `json:"design,omitempty"`
+	DesignReview *ModelBinding `json:"design_review,omitempty"`
+	Dev          *ModelBinding `json:"dev,omitempty"`
+	Review       *ModelBinding `json:"review,omitempty"`
+}
+
+// ForStage also reads tasks created before design had independent bindings.
+func (m ModelsInfo) ForStage(stage string) *ModelBinding {
+	switch stage {
+	case StageDesign:
+		if m.Design != nil {
+			return m.Design
+		}
+		return m.Dev
+	case StageDesignReview:
+		if m.DesignReview != nil {
+			return m.DesignReview
+		}
+		return m.Review
+	case StageDev:
+		return m.Dev
+	case StageReview:
+		return m.Review
+	default:
+		return nil
+	}
 }
 
 // ReviewEvidence binds a validated review report to its exact target hash and attempt ID.

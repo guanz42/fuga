@@ -9,17 +9,28 @@
     <dt>质量结论</dt><dd><span class="badge q-{{.Detail.State.QualityStatus}}">{{qualityStatus .Detail.State.QualityStatus}}</span></dd>
     <dt>当前阶段</dt><dd>{{stage .Detail.State.CurrentStage}}</dd>
     <dt>进程状态</dt><dd>{{processState .Detail.State.ProcessState}}</dd>
+    {{with .Detail.Discussion}}
+    <dt>讨论进度</dt><dd>{{discussionPhase .Phase}} · {{.Inputs}} 条输入{{if .Version}} · 草稿 v{{.Version}}{{end}}</dd>
+    <dt>讨论调用</dt><dd>{{$.Detail.State.AgentCallsUsed}}/{{$.Detail.State.MaxAgentCalls}}</dd>
+    {{else}}
+    {{with .Detail.State.DiscussionSource}}<dt>第一阶段</dt><dd>需求讨论 · 已确认 v{{.Version}}</dd>{{end}}
     <dt>恢复操作</dt><dd>{{if .ActiveJob}}正在恢复{{else}}无{{end}}</dd>
     <dt>修订次数</dt><dd>设计 {{.Detail.State.DesignRevisionCount}}/{{.Detail.State.MaxRevisions}} · 代码 {{.Detail.State.CodeRevisionCount}}/{{.Detail.State.MaxRevisions}}</dd>
     <dt>模型调用</dt><dd>{{.Detail.State.AgentCallsUsed}}/{{.Detail.State.MaxAgentCalls}}</dd>
     <dt>事件序号</dt><dd>{{.Detail.State.TransitionSeq}}</dd>
+    {{with .Detail.State.Models.Design}}<dt>设计 Agent</dt><dd>{{.CLI}} / {{.ActualModel}}</dd>{{end}}
+    {{with .Detail.State.Models.DesignReview}}<dt>设计评审 Agent</dt><dd>{{.CLI}} / {{.ActualModel}}</dd>{{end}}
     {{if .Detail.State.Models.Dev}}<dt>开发 Agent</dt><dd>{{.Detail.State.Models.Dev.CLI}} / {{.Detail.State.Models.Dev.ActualModel}}</dd>{{end}}
     {{if .Detail.State.Models.Review}}<dt>评审 Agent</dt><dd>{{.Detail.State.Models.Review.CLI}} / {{.Detail.State.Models.Review.ActualModel}}</dd>{{end}}
     {{with .Detail.State.Evidence.Delivery}}<dt>本地提交</dt><dd>{{.Branch}}（{{.CommitSHA}} · {{.Mode}}）</dd>{{end}}
+    {{end}}
     <dt>更新时间</dt><dd>{{.Detail.State.UpdatedAt}}</dd>
   </dl>
 </div>
 
+{{if .Detail.Discussion}}
+<p>请回到发起讨论的飞书单聊，从「任务列表」查看记录和处理需求。<a href="/tasks/{{.Detail.TaskID}}">刷新进度</a></p>
+{{else}}
 {{range .Detail.ActiveReviews}}
 <div class="card">
   <h3 style="margin-top:0">{{stage .Stage}} <span class="muted">尝试 {{.AttemptID}}</span></h3>
@@ -124,4 +135,5 @@
 {{end}}
 
 <script src="/static/console.js"></script>
+{{end}}
 {{end}}

@@ -22,6 +22,8 @@ func RunDiscussion(ctx context.Context, cfg config.DiscussionProviderConfig, req
 	switch cfg.CLI {
 	case "codex":
 		return runCodexDiscussion(ctx, cfg, req)
+	case "pi":
+		return runPiDiscussion(ctx, cfg, req)
 	case "claude":
 		return runClaudeDiscussion(ctx, cfg, req)
 	default:

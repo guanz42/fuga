@@ -21,7 +21,7 @@ func (s *DiscussionService) handoff(ctx context.Context, o DiscussionOwner, d *D
 		return
 	}
 	if !s.Allows(o) || o.Chat == "" || !s.repoAllowed(d) || s.expired(d) ||
-		!validDiscussionID(d.ID) || d.TaskID != "disc-"+d.ID || !d.confirmable() ||
+		!validDiscussionID(d.ID) || d.TaskID != d.LifecycleID() || !d.confirmable() ||
 		d.ConfirmDigest != d.Current.Digest() || d.Current.Draft.Mode != d.Baseline.Mode ||
 		(d.Launch != "RESERVED" && d.Launch != "INIT_INTENT") {
 		s.handoffUnknown(d, update)
@@ -36,7 +36,7 @@ func (s *DiscussionService) handoff(ctx context.Context, o DiscussionOwner, d *D
 		}
 		live.Phase = discussionCreated
 		live.Launch = "INITIALIZED"
-		live.Status = "已建单 · " + d.TaskID
+		live.Status = "需求已确认 · " + d.TaskID
 		live.invalidate(s.now())
 		return nil
 	}
@@ -112,7 +112,7 @@ func (s *DiscussionService) handoff(ctx context.Context, o DiscussionOwner, d *D
 			live.Launch, live.TaskID, live.ConfirmDigest, live.ConfirmCard = "", "", "", ""
 			live.BasisDirty = !moved
 			live.BasisChanged = moved
-			live.Status = "建单前校验失败，请检查基线与执行设置后重新确认"
+			live.Status = "启动前校验失败，请检查基线与执行设置后重新确认"
 			if moved {
 				live.Status = "基线已移动，请在调整配置中固定原提交，或保存设置以使用新提交"
 			}
@@ -202,6 +202,10 @@ func (s *DiscussionService) loadDiscussionTask(id string) (state.TaskState, erro
 func configDigest(cfg config.Config) string {
 	cfg.Remote = config.RemoteConfig{}
 	data, _ := json.Marshal(cfg)
+	if len(cfg.StageAgents) > 0 {
+		stages, _ := json.Marshal(cfg.StageAgents)
+		data = append(data, stages...)
+	}
 	return state.SHA256String(string(data))
 }
 

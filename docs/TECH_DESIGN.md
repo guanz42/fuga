@@ -45,6 +45,8 @@ internal/
 
 ### 2.2 配置文件与 `task.md` 契约
 
+阶段路由从全局 `~/.fuga/agents.json` 加载，允许通过 `FUGA_AGENTS_FILE` 指定绝对路径。详见[阶段配置](USER_GUIDE.md#独立配置各阶段的-agent-和模型)。`discussion` 与 `design-qa` 各走受限分析适配器。引擎为 `design`、`design-review`、`dev`、`review` 分别创建符合角色权限的适配器。设计和代码各自执行作者与评审异构检查，整组通过后一次性冻结绑定。同角色且探测参数相同的阶段共用探测。旧状态未记录设计绑定时，回退到原开发和评审绑定。阶段设置参与执行配置摘要，讨论模型变化由会话独立探测。
+
 全局配置 `~/.fuga/config.json`（项目级 `<origRepo>/.fuga.json` 仅可按字段覆盖非远程配置，**严禁包含 `remote` 字段**，且需做大小写不敏感顶层键拦截以防 `encoding/json` 大小写折叠绕过）：
 
 ```json
@@ -343,8 +345,9 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 ### 8.1 出站通知触发规则与交互卡片按钮矩阵
 - **通知分层（方案 A，ADR-006）**：
-  - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、五阶段进度与耗时、修订/调用预算、质量与工程验证结论，以及截断后的 `Summary`；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
-  - **告警/终态发新卡强提醒**：全部阻塞、失败、等待设计确认、取消与完成事件（含 `probe_failed`、`stage_failed`、`validation_failed`、`hook_blocked`、`verification_tamper`、`workspace_dirty`、`model_identity_violation`、`checkpoint_failed`、`rebind_rejected`、`task_waiting`、`task_cancelled`、`task_completed`、`local_committed`、`branch_committed` 等）新发独立告警卡并同步刷新主卡；抑制 `task_initialized`，同批次折叠紧邻终态/确认前的冗余 `stage_completed`。
+  - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、适用阶段的进度与耗时、修订/调用预算、质量与工程验证结论，以及截断后的 `Summary`；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
+  - **告警/终态发新卡强提醒**：全部阻塞、失败、等待设计确认、取消与完成事件（含 `probe_failed`、`stage_failed`、`validation_failed`、`hook_blocked`、`verification_tamper`、`workspace_dirty`、`model_identity_violation`、`checkpoint_failed`、`rebind_rejected`、`task_waiting`、`task_cancelled`、`task_completed`等）新发独立告警卡并同步刷新主卡；抑制 `task_initialized`，同批次折叠紧邻终态/确认前的冗余 `stage_completed`。
+  - **提交回执**。飞书执行本地提交前登记进行中的操作。Watcher 遇到 `local_committed` 或 `branch_committed` 时暂缓该任务从该事件起的游标推进，最多一分钟。同步返回成功结果卡或异步更新原卡、文本兜底成功后，用任务号、接收目标、事件序号、完整提交 SHA 生成回执键，复用 `ProcessedEvents` 持久化。命中回执只省略该交付的新卡，仍刷新主卡。缺少回执、持久化失败、进程中断或其他会话交付时照常提醒。
   - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`）。直接建单的任务通知优先回推发起会话，其次使用全局 `notify_chat_id`。经需求讨论建立的任务只向经复核的原会话投递。
 - **工程验证结论**：`status` 从同一份 `TaskDetail` 读取质量和验证结论。验证证据必须与当前检查点、验证命令哈希及证据规则哈希匹配。验证进程正在启动或运行时显示进行中。当前验证取消记录与状态序号匹配时显示已取消。验证前工作区不一致由事件诊断说明，只有状态快照的 `status` 在无验证证据时显示「暂无当前验证结论」。
   - Watcher 优先采用事件明确记录的验证结果，再读取任务 ID 和非零 `transition_seq` 均匹配的状态。历史事件仅凭自身事实显示结论。无原因码的旧 `test/stage_completed`，以及事件本身为 `delivery/task_completed`、任务已完成且质量通过或接受风险的记录，可显示验证通过。无法判定时显示「暂无该事件的验证结论」。
@@ -355,14 +358,14 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | 任务状态条件 | 渲染按钮 | 样式与二次确认 |
 | :--- | :--- | :--- |
 | `TaskStatus == RUNNING && CanCancel` | **中止任务（Cancel）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
-| `TaskStatus ∈ {WAITING_USER, FAILED}` | **恢复任务（Resume）** | `primary`，无弹窗 |
+| `TaskStatus ∈ {WAITING_USER, FAILED}` 且无阻塞 | **恢复任务（Resume）** | `primary`，无弹窗 |
 | `CandidateAvailable && TaskStatus == COMPLETED && QualityStatus ∈ {PASSED, ACCEPTED_WITH_RISKS}` | **本地合并提交** + **新建本地分支** + **导出补丁** | 本地合并提交（`primary`）与新建本地分支（`default`）均附原生 `confirm` 弹窗（仅本地提交，严禁 `git push`）；已提交后自动隐藏提交按钮 |
-| `CandidateAvailable && (TaskStatus != COMPLETED \|\| QualityStatus ∈ {FAILED, PENDING})` | **强制导出（--force）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
+| `CandidateAvailable && (TaskStatus != COMPLETED \|\| QualityStatus ∈ {FAILED, PENDING})` | 「更多操作」→ **强制导出（--force）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
 
 - 所有按钮与表单提交按钮 `value` 使用扁平字符串 KV：
   - 任务按钮：`{"fuga_action":"resume|export","task_id":"...","transition_seq":"<N>","force":"true|false"}`；
   - 新建任务表单卡片（`BuildCreateTaskCard`，`fuga_create_form`）：包含 `repo_alias`（单仓自动预选）、`mode`（`feature` / `feature_design` / `bug`）、`goal`、`target_files` 与提交按钮（`{"fuga_action":"create_task"}`）；
-  - 阻塞卡片内嵌忽略表单（`fuga_ignore_form`）：当 `actionNote == ""`、`len(Blocking) > 0` 且 `TaskStatus != "RUNNING"` 时，在按钮行下方渲染 `hr` 与 `form`，含 `finding_target`（值 `attempt_id|finding_id`，单条阻塞自动预选）、`reason` 与提交按钮（`{"fuga_action":"ignore","task_id":"...","transition_seq":"<N>"}`）。
+  - 阻塞卡片内嵌忽略表单（`fuga_ignore_form`）：当 `actionNote == ""`、`len(Blocking) > 0` 且 `TaskStatus != "RUNNING"` 时，空闲任务优先渲染 `form`，隐藏主恢复与交付按钮，含 `finding_target`（值 `attempt_id|finding_id`，单条阻塞自动预选）、`reason` 与提交按钮（`{"fuga_action":"ignore","task_id":"...","transition_seq":"<N>"}`）。
 
 ### 8.2 卡片回调与菜单事件安全链
 同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中注册 `OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）及 `OnCustomizedEvent("application.bot.menu_v6", ...)`。飞书通道启用时默认注册 `OnP2MessageReceiveV1`，只处理授权用户的单聊讨论输入。配置 `remote.feishu.discussion.enabled: false` 可取消该订阅处理。讨论的 Agent 和模型由全局 `remote.feishu.discussion.provider` 选择。菜单处理器只解码分发、鉴权与去重所需字段，以兼容平台事件样例中的字符串 `timestamp`。该版本的 `OnP2BotMenuV6` 将此字段解码为整数。 [Lark 菜单事件样例](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/bot-v3/bot-customized-menu)
@@ -374,7 +377,8 @@ func ComputeQualityStatus(ev QualityEvidence) string {
    - （`resume`/`export`/`ignore` 卡片回调）比对 `state.json` 的 `TransitionSeq`：若 `current.TransitionSeq != cardSeq`，**不执行写操作**，返回过期 `Toast` 并同步回刷原卡片移除按钮与表单；
    - （`create_task`/`ignore` 表单回调）必填项校验前置在 `ClaimEvent` 之前，缺失仅返警告 `Toast`、不消费 `event_id` 也不替换卡片，允许用户补填后原地重试；
    - `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` 后再执行业务动作。
-2. **任务列表和任务卡片**：任务列表卡片按更新时间分页，显示任务标题、状态、阶段及质量结论。`task_list` 翻页，`task_open` 读取最新任务并原地替换卡片，显示进程状态、工程验证结论及待处置阻塞项。表单支持选择恢复阶段及是否重绑模型、填写设计意见、忽略原因、提交说明和可选本地分支。写操作复用现有回调、状态序号校验和原生二次确认。
+2. **任务列表和任务卡片**：任务列表卡片按更新时间分页，显示任务标题、状态、阶段及质量结论。`task_list` 翻页，`task_open` 读取最新任务并原地替换卡片，显示进程状态、工程验证结论及待处置阻塞项。通知与任务详情通过 `appendTaskActions` 共用状态判断。阻塞时显示忽略原因表单，完成后突出交付。若有高级操作，`task_more` 重新读取状态，在原卡展开恢复阶段、重绑模型、自定义提交或强制导出。
+   - `design_chat_start` 绑定原单聊、卡片消息、任务号、状态序号、设计版本及内容哈希。与需求讨论互斥，按同一持有人快照去重并保存。以“问：”开头或以问号结尾的消息进入独立问答历史。“意见：”优先指定为意见。问答使用受限讨论适配器、独立调用计数及相同进程登记和恢复逻辑，输入仅含经哈希校验的设计稿前 24000 字、本次问答和意见。输出只允许 reply，不可写入决策。逐条追加或撤回会作废旧核对令牌。发“核对意见”会发送核对卡，回执成功后仅最新卡可提交。`design_chat_review` 返回完整原文与一次性令牌。仅 `design_chat_submit` 经原生确认、校验并消费当前令牌后，才能持任务锁复核待确认状态和设计、决策文件哈希，追加 `decision.md` 并自动恢复。恢复失败时提示从列表恢复。切换讨论、退出、重启或闲置 30 分钟时清空未提交草稿。
    - 设计确认卡概要与设计稿预览共用 `active_design_path`。预览在后台分页发送，正文总计最多 24,000 字符，每段最多 2,800 字符。超限提示查阅控制台或本地产物，分页卡片发送失败时降级为文本。
    - 旧 Diff、验证日志和交付报告预览按钮通过鉴权后仅返回停用 Toast。详细证据仍可在 Web 控制台及本机查阅，Web 任务详情继续返回 `delivery_markdown`。
 3. **卡片回调 3 秒超时兜底与原地刷新（`CardActionHandler`）**：
@@ -388,9 +392,15 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 ### 8.3 需求讨论与建单恢复
 
-讨论会话独立于正式任务。入站校验应用、租户、用户、单聊会话及白名单。无活动讨论时只限频发送入口，正文不落盘。入口卡绑定发送回执的会话和消息 ID，草稿操作还核对版本。快捷建单表单只消费一次，补充、切换和重启使旧卡失效，引用回复只接受当前卡。
+需求讨论是任务的首个用户可见阶段 `discussion`。开启时由讨论 ID 派生稳定的 `disc-<id>`，确认后沿用该 ID 预留执行任务。讨论和引擎执行各自持久化。入站校验应用、租户、用户、单聊会话及白名单。无活动讨论且只有一个授权仓库时，第一条普通单聊需求与开会话、认领消息同次落盘。已知操作短语、斜杠命令或仓库不唯一时只限频发送入口，正文不落盘。旧引用不创建讨论。入口卡绑定发送回执的会话和消息 ID，草稿操作还核对版本。快捷建单表单只消费一次，补充、切换和重启使旧卡失效，引用回复只接受最新讨论消息。纯文本回执与操作卡 ID 分开保存，引用文本不能授权卡片操作。
 
-按所有者保存到 `~/.fuga/discussions/<owner_hash>/state.json`。目录权限为 `0700`，文件权限为 `0600`。事件去重、活动草稿、版本和待发标记在同一个快照原子写入。重启后向获准的活动会话补发卡片，暂存稿通过入口恢复。普通草稿按保留期限清理，未决建单和进程待核对记录保留。
+按所有者保存到 `~/.fuga/discussions/<owner_hash>/state.json`。目录权限为 `0700`，文件权限为 `0600`。事件去重、活动草稿、版本和待发标记在同一个快照原子写入。重启后旧卡失效，需要确认的活动卡片重新投递，已送达的普通追问不重复发送。暂存稿通过入口恢复。普通草稿按保留期限清理，未决建单和进程待核对记录保留。
+
+飞书、Web 和默认 CLI 列表按相同任务 ID 合并讨论与执行记录。交接中已有执行快照时优先展示执行进度，交接不明时保留待核对提示。讨论阶段按处理进度映射到 `RUNNING` 或 `WAITING_USER`，质量为 `PENDING`。讨论调用与研发调用各自计量。确认后从 `discussion_source` 显示首阶段确认版本，不将讨论加入引擎的 `StageOrder`、恢复选项、事件游标或 `prune`。
+
+讨论记录在原单聊通过 `discussion_inspect` 查看。按输入序号保存已采纳的分析摘要，旧会话只显示现存输入和最近一次分析。翻页不改活动会话、确认版本或保留期。恢复操作校验查看消息 ID 与版本，重新绑定操作卡。Web 与 CLI 在讨论期间只展示状态和计数等元数据，不提供讨论正文或研发写操作。
+
+入口回调原地显示聊天提示。设置、固定基线、重试和确认启动将原消息 ID 记入待投递记录，旧版本立即失效，后台完成后优先 PATCH，失败才补发并绑定新消息 ID。放弃草稿只在按钮上保留一次原生确认。后台先解析基线，再处理待分析输入，最后只投递当前版本的结果。日常追问使用飞书原生文本，带下一步提示。“查看草稿”只请求操作卡，不进入模型上下文。“按建议整理”“完成这个任务”等表达会在分析输入中标记 `draft_requested`，建议作为待核对的方案写入草稿。若模型仍有问题，显示手动编辑和处理待决项的入口。未回答的问题和阻塞项均阻止启动。失败重试取决于分析结果与预算，独立于资料覆盖提示。
 
 分析只从固定提交读取白名单内的普通文本，每轮最多 64 KiB，跳过链接、二进制、敏感文件和未生效的 KET 规则。引用须能定位到实际提供的文件和行号。受限适配器使用私有目录和最小环境，关闭宿主工具和 MCP。探测、分析和重试占用独立讨论额度。变更 Agent、模型或推理档位时重新验证身份，沿用原草稿调用计数。迟到结果不得覆盖新输入。
 

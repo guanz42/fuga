@@ -458,6 +458,38 @@ func verifiedPatchPath(taskDir string, st state.TaskState) string {
 // unchanged so a subsequent Resume naturally detects the input hash change and re-runs from the
 // earliest affected stage (design when enabled, else dev).
 func (e *Engine) UpdateDecision(taskID, feedback string) (state.TaskState, error) {
+	return e.updateDecision(taskID, feedback, nil)
+}
+
+// DesignTarget identifies the reviewed design shown to the user. A task may
+// stay paused while another client edits its files without changing the seq.
+type DesignTarget struct {
+	TaskID  string
+	Seq     int64
+	Version int
+	Hash    string
+}
+
+func (t DesignTarget) Matches(st state.TaskState, dir string) bool {
+	if st.TaskID != t.TaskID || st.TransitionSeq != t.Seq || st.Version != t.Version ||
+		!st.PauseAfterDesign || st.TaskStatus != state.TaskWaitingUser || st.ProcessState != state.ProcessIdle ||
+		!st.IsStageValidlyCompleted(state.StageDesignReview) || st.IsStageValidlyCompleted(state.StageDev) ||
+		t.Hash == "" || st.Hashes.DesignMD != t.Hash || !filepath.IsLocal(st.ActiveDesignPath) {
+		return false
+	}
+	hash, err := state.SHA256File(filepath.Join(dir, st.ActiveDesignPath))
+	if err != nil || hash != t.Hash {
+		return false
+	}
+	decision, err := state.HashOptionalFile(filepath.Join(dir, "decision.md"))
+	return err == nil && decision == st.Hashes.DecisionMD
+}
+
+func (e *Engine) UpdateDesignDecision(target DesignTarget, feedback string) (state.TaskState, error) {
+	return e.updateDecision(target.TaskID, feedback, &target)
+}
+
+func (e *Engine) updateDecision(taskID, feedback string, target *DesignTarget) (state.TaskState, error) {
 	feedback = strings.TrimSpace(feedback)
 	if feedback == "" {
 		return state.TaskState{}, newUsageErr(CodeInvalidInput, "decision feedback must not be empty", nil)
@@ -468,6 +500,9 @@ func (e *Engine) UpdateDecision(taskID, feedback string) (state.TaskState, error
 	}
 	defer lock.Release()
 
+	if target != nil && !target.Matches(st, taskDir) {
+		return st, newSafetyErr(CodeInvalidInput, "reviewed design or decision has changed", nil)
+	}
 	decisionPath := filepath.Join(taskDir, "decision.md")
 	var existing string
 	if data, rerr := os.ReadFile(decisionPath); rerr == nil {

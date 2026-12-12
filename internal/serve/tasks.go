@@ -25,20 +25,21 @@ var safeTaskIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // For corrupt tasks, Corrupt is true, Error carries the reason, and the state-derived fields
 // are zero.
 type TaskSummary struct {
-	TaskID         string `json:"task_id"`
-	Title          string `json:"title,omitempty"`
-	Corrupt        bool   `json:"corrupt,omitempty"`
-	Error          string `json:"error,omitempty"`
-	TaskStatus     string `json:"task_status,omitempty"`
-	QualityStatus  string `json:"quality_status,omitempty"`
-	CurrentStage   string `json:"current_stage,omitempty"`
-	ProcessState   string `json:"process_state,omitempty"`
-	Template       string `json:"template,omitempty"`
-	UpdatedAt      string `json:"updated_at,omitempty"`
-	OrigRepo       string `json:"-"`
-	TransitionSeq  int64  `json:"transition_seq"`
-	AgentCallsUsed int    `json:"agent_calls_used"`
-	MaxAgentCalls  int    `json:"max_agent_calls"`
+	Discussion     *DiscussionProgress `json:"discussion,omitempty"`
+	TaskID         string              `json:"task_id"`
+	Title          string              `json:"title,omitempty"`
+	Corrupt        bool                `json:"corrupt,omitempty"`
+	Error          string              `json:"error,omitempty"`
+	TaskStatus     string              `json:"task_status,omitempty"`
+	QualityStatus  string              `json:"quality_status,omitempty"`
+	CurrentStage   string              `json:"current_stage,omitempty"`
+	ProcessState   string              `json:"process_state,omitempty"`
+	Template       string              `json:"template,omitempty"`
+	UpdatedAt      string              `json:"updated_at,omitempty"`
+	OrigRepo       string              `json:"-"`
+	TransitionSeq  int64               `json:"transition_seq"`
+	AgentCallsUsed int                 `json:"agent_calls_used"`
+	MaxAgentCalls  int                 `json:"max_agent_calls"`
 }
 
 // FindingView is a resolved finding with its effective disposition for the detail view.
@@ -67,11 +68,12 @@ type ReviewView struct {
 
 // TaskDetail is the full read-only detail payload for /api/tasks/{id}.
 type TaskDetail struct {
-	TaskID           string          `json:"task_id"`
-	State            state.TaskState `json:"state"`
-	ActiveReviews    []ReviewView    `json:"active_reviews"`
-	DeliveryMarkdown string          `json:"delivery_markdown"`
-	ActiveJob        bool            `json:"active_job"`
+	Discussion       *DiscussionProgress `json:"discussion,omitempty"`
+	TaskID           string              `json:"task_id"`
+	State            state.TaskState     `json:"state"`
+	ActiveReviews    []ReviewView        `json:"active_reviews"`
+	DeliveryMarkdown string              `json:"delivery_markdown"`
+	ActiveJob        bool                `json:"active_job"`
 }
 
 // jobActive is the predicate used to annotate a task as having an in-process resume running.
@@ -140,6 +142,11 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 		})
 	}
 
+	sortTasks(out)
+	return out, nil
+}
+
+func sortTasks(out []TaskSummary) {
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Corrupt != out[j].Corrupt {
 			return !out[i].Corrupt
@@ -158,7 +165,6 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 		}
 		return out[i].TaskID < out[j].TaskID
 	})
-	return out, nil
 }
 
 // parseUpdatedAt parses an RFC3339 timestamp for correct chronological ordering across mixed
@@ -332,12 +338,24 @@ func buildDesignPreview(runsRoot, taskID string) (string, error) {
 }
 
 func loadActiveDesign(taskDir string, st state.TaskState) (string, error) {
+	raw, err := readDesignFile(taskDir, st)
+	if err != nil {
+		return "", err
+	}
+	design := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if design == "" {
+		return noDesignPreview, nil
+	}
+	return design, nil
+}
+
+func readDesignFile(taskDir string, st state.TaskState) (string, error) {
 	if !safeTaskIDRe.MatchString(st.TaskID) || st.TaskID != filepath.Base(taskDir) {
 		return "", errNotFound
 	}
 	rel := st.ActiveDesignPath
 	if rel == "" {
-		return noDesignPreview, nil
+		return "", nil
 	}
 	if !filepath.IsLocal(rel) {
 		return "", errNotFound
@@ -349,7 +367,7 @@ func loadActiveDesign(taskDir string, st state.TaskState) (string, error) {
 	path := filepath.Join(root, rel)
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return noDesignPreview, nil
+		return "", nil
 	}
 	if err != nil {
 		return "", err
@@ -369,11 +387,7 @@ func loadActiveDesign(taskDir string, st state.TaskState) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	design := strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n"))
-	if design == "" {
-		return noDesignPreview, nil
-	}
-	return design, nil
+	return string(data), nil
 }
 
 func truncateDesign(design string, limit int, note string) string {

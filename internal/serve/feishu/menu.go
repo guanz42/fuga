@@ -138,11 +138,15 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 			return nil
 		}
 		send = func(ctx context.Context) error {
+			var pending []serve.TaskSummary
+			if h.Discussion != nil {
+				pending = h.Discussion.PendingTasks(&serve.DiscussionOwner{App: ev.Header.AppID, Tenant: ev.Header.Tenant, User: openID})
+			}
 			tasks, err := h.svc.ListTasks()
 			if err != nil {
 				return err
 			}
-			cardJSON, err := marshalCard(buildTaskListCard(tasks, 0))
+			cardJSON, err := marshalCard(buildTaskListCard(serve.MergeTaskStages(tasks, pending), 0))
 			if err != nil {
 				return err
 			}
@@ -157,7 +161,7 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 				return h.menuPushText(ctx, openID, h.reposMenuText())
 			}
 			if h.Discussion != nil {
-				return h.menuPushText(ctx, openID, "点击「新建任务」开始需求讨论、继续草稿或快速创建。"+menuHelp)
+				return h.menuPushText(ctx, openID, "只有一个授权仓库时，直接发需求即可。多个仓库请点「新建任务」选择仓库。发“按建议整理”生成草稿，发“查看草稿”编辑或暂存。核对后点击「确认需求并启动」。也可选择「快速创建」。\n设计评审后，点「讨论这版设计」后发建议或提问。发“核对意见”检查后提交。\n"+taskMenuHelp)
 			}
 			return h.menuPushText(ctx, openID, menuHelp)
 		}
@@ -185,7 +189,8 @@ func (h *MenuHandler) handleSDKBotMenu(_ context.Context, req *larkevent.EventRe
 	return nil
 }
 
-const menuHelp = "点击「新建任务」打开建单表单。点击「任务列表」并选择任务，可查看任务状态、验证结论和当前设计稿，也可按任务状态恢复、中止、提交设计意见、忽略评审项、导出或本地提交。点击「仓库列表」查看可用于建单的仓库。"
+const menuHelp = "点击「新建任务」打开建单表单。" + taskMenuHelp
+const taskMenuHelp = "「任务列表」可继续讨论、查看进度和处理待办。指定恢复阶段、重绑模型或自定义提交，请点任务详情中的「更多操作」。\n「仓库列表」可查看授权仓库。"
 
 func (h *MenuHandler) reposMenuText() string {
 	aliases := h.svc.AllowedRepoAliases()

@@ -15,6 +15,7 @@ func TestTaskMenuPagesAndLoadsFreshDetail(t *testing.T) {
 	detail.State.TaskStatus = state.TaskCompleted
 	detail.State.QualityStatus = state.QualityPassed
 	detail.State.Title = "当前任务标题"
+	detail.State.ActiveDesignPath = "v1/design.md"
 	svc := &fakeCommandService{detail: detail, tasks: []serve.TaskSummary{
 		{TaskID: "t1"}, {TaskID: "t2"}, {TaskID: "t3"}, {TaskID: "t4"},
 		{TaskID: "t5"}, {TaskID: "t6"}, {
@@ -52,13 +53,31 @@ func TestTaskMenuPagesAndLoadsFreshDetail(t *testing.T) {
 			t.Errorf("task card exposes obsolete preview %s", kind)
 		}
 	}
-	for _, action := range []string{"resume", "design_feedback", "export", "commit_local"} {
+	for _, action := range []string{"task_more", "export", "commit_local"} {
 		if !strings.Contains(cardJSON, `"fuga_action":"`+action+`"`) {
-			t.Errorf("task card missing write action %s", action)
+			t.Errorf("task card missing action %s", action)
 		}
 	}
-	if got := strings.Count(cardJSON, `"confirm":`); got != 5 {
-		t.Errorf("task card confirmation count = %d, want five for its write controls", got)
+	if strings.Contains(cardJSON, `"tag":"form"`) || strings.Contains(cardJSON, `"fuga_action":"resume"`) || strings.Count(cardJSON, `"confirm":`) != 2 {
+		t.Fatalf("completed task should show only primary delivery actions: %s", cardJSON)
+	}
+	act.Value["fuga_action"] = "task_more"
+	more, _ := marshalCard(h.HandleCardAction(ctx, act).UpdatedCard)
+	if !strings.Contains(more, "fuga_task_commit") || !strings.Contains(more, `"menu_page":"1"`) || strings.Contains(more, "design_feedback") {
+		t.Fatalf("unexpected advanced options %s", more)
+	}
+	svc.detail.State.TaskStatus = state.TaskWaitingUser
+	svc.detail.State.PauseAfterDesign = true
+	svc.detail.State.CompletedStages = map[string]bool{state.StageDesignReview: true}
+	h.discussion = &serve.DiscussionService{}
+	more, _ = marshalCard(h.HandleCardAction(ctx, act).UpdatedCard)
+	if !strings.Contains(more, "rebind_models") || strings.Contains(more, "fuga_task_commit") {
+		t.Fatalf("wrong recovery controls %s", more)
+	}
+	act.Value["fuga_action"] = "task_open"
+	paused, _ := marshalCard(h.HandleCardAction(ctx, act).UpdatedCard)
+	if !strings.Contains(paused, "design_chat_start") || strings.Contains(paused, `"tag":"form"`) || strings.Contains(paused, "commit_local") {
+		t.Fatalf("unexpected design review controls %s", paused)
 	}
 }
 
@@ -101,5 +120,21 @@ func TestTaskMenuFormsValidateAndDispatchOptions(t *testing.T) {
 		!svc.lastCommit.opts.NewBranch || svc.lastCommit.opts.Branch != "fuga/custom" ||
 		svc.lastCommit.opts.Message != "feat: deliver" {
 		t.Fatalf("commit form options were not forwarded: %+v / %+v", res, svc.lastCommit)
+	}
+}
+
+func TestBlockingAlertAndDetailExposeSamePrimaryAction(t *testing.T) {
+	detail := sampleDetail("t1", 8)
+	n := serve.Notification{TaskID: "t1", TaskStatus: state.TaskWaitingUser, TransitionSeq: 8, CandidateAvailable: true,
+		Blocking: []serve.BlockingItem{{AttemptID: "a", FindingID: "f"}}}
+	for _, card := range []map[string]any{BuildCardObject(n, ""), buildTaskMenuCard(detail, n, 2, false)} {
+		body, _ := marshalCard(card)
+		if !strings.Contains(body, "fuga_ignore_form") || !strings.Contains(body, "task_more") || strings.Contains(body, `"fuga_action":"resume"`) || strings.Contains(body, `"fuga_action":"export"`) {
+			t.Fatal(body)
+		}
+	}
+	more, _ := marshalCard(buildTaskMenuCard(detail, n, 2, true))
+	if !strings.Contains(more, `"force":"true"`) || !strings.Contains(more, "rebind_models") || strings.Contains(more, "fuga_ignore_form") {
+		t.Fatal(more)
 	}
 }

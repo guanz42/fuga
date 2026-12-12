@@ -155,6 +155,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				return cliError(stderr, "serve", err, exitFailed)
 			}
 			defer discussion.Close()
+			srv.SetDiscussion(discussion)
 		}
 		cmdCfg := feishu.CommandConfig{
 			AllowedOpenIDs: cfg.Remote.Feishu.AllowedOpenIDs,

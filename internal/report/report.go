@@ -83,6 +83,13 @@ func writeStatus(out *strings.Builder, taskDir string, st state.TaskState, raw b
 		return presentation.WithRaw(label(value), value)
 	}
 	fmt.Fprintf(out, "task_id = %s\n", st.TaskID)
+	if src := st.DiscussionSource; src != nil {
+		if raw {
+			fmt.Fprintf(out, "discussion_version = %d\n", src.Version)
+		} else {
+			fmt.Fprintf(out, "第一阶段 = 需求讨论 · 已确认 v%d\n", src.Version)
+		}
+	}
 	if !raw {
 		if title := strings.TrimSpace(st.Title); title != "" {
 			fmt.Fprintf(out, "title = %s\n", title)

@@ -19,7 +19,7 @@
       {{else}}
         <td><span class="badge st-{{.TaskStatus}}">{{taskStatus .TaskStatus}}</span></td>
         <td><span class="badge q-{{.QualityStatus}}">{{qualityStatus .QualityStatus}}</span></td>
-        <td>{{stage .CurrentStage}}</td>
+        <td>{{stage .CurrentStage}}{{with .Discussion}} · {{discussionPhase .Phase}}{{end}}</td>
         <td>{{processState .ProcessState}}</td>
         <td>{{.AgentCallsUsed}}/{{.MaxAgentCalls}}</td>
         <td class="muted">{{.UpdatedAt}}</td>

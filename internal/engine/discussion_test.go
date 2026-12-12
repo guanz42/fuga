@@ -30,3 +30,14 @@ func TestRequirementAnalysisRejectsInvalidOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestDesignAnswerOnlyAcceptsText(t *testing.T) {
+	if a, err := parseDesignAnswer(`{"reply":"保留现有接口可以降低迁移成本。"}`); err != nil || a.Reply == "" || a.Draft != nil {
+		t.Fatalf("unexpected answer %+v, %v", a, err)
+	}
+	for _, raw := range []string{`{"reply":"ok","command":"start"}`, `{"reply":"ok","draft":null}`, `{"reply":"first","reply":"second"}`, `{"reply":" "}`, `{"reply":"ok"}{}`} {
+		if _, err := parseDesignAnswer(raw); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+}

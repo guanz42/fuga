@@ -2,7 +2,9 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +50,10 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	actions := NewActionService(cfg, cfg.RunsRoot, factory, nil)
 	watcher := NewWatcher(cfg.RunsRoot, filepath.Join(base, "watcher.json"), time.Second, nil, nil)
 	messages := 0
-	sender := func(_ context.Context, owner DiscussionOwner, _ DiscussionView, _ string) (DiscussionReceipt, error) {
+	sender := func(_ context.Context, owner DiscussionOwner, view DiscussionView, _ string) (DiscussionReceipt, error) {
+		if view.PatchID != "" {
+			return DiscussionReceipt{Message: view.PatchID, Chat: owner.Chat}, nil
+		}
 		messages++
 		return DiscussionReceipt{Message: fmt.Sprintf("message-%d", messages), Chat: owner.Chat}, nil
 	}
@@ -103,7 +108,10 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if err := apply("start", "start", nil, map[string]string{"alias": "demo"}); err != nil {
 		t.Fatal(err)
 	}
-	advance(3) // Initial card, baseline, refreshed card.
+	advance(1) // Baseline only. The menu entry is updated in place.
+	if messages != 1 {
+		t.Fatalf("unexpected startup sends: %d", messages)
+	}
 	snap := load()
 	id := snap.Active
 	d := snap.Drafts[id]
@@ -112,10 +120,10 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	}
 	now = now.Add(time.Second)
 	for _, input := range []struct{ event, message, parent string }{
-		{"original", "user-text", d.CardID},
+		{"original", "user-text", d.ReplyID},
 		{"retry", "user-text", ""},
 		{"original", "same-event", ""},
-		{"stale-reply", "stale-message", d.CardID},
+		{"stale-reply", "stale-message", d.ReplyID},
 		{"foreign-reply", "different-message", "task-card"},
 	} {
 		if err := svc.ReceiveText(ctx, o, input.event, input.message, input.parent, "补充", now); err != nil {
@@ -137,6 +145,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	}
 	identity := provider.ModelIdentity{CLI: "codex", Version: "0.174.0", ActualModel: "gpt-6.2-astra"}
 	analysisCount := 0
+	svc.bootID = func() (string, error) { return "mock-provider-boot", nil }
 	svc.analyze = func(ctx context.Context, backend config.DiscussionProviderConfig, _ provider.RunRequest, in engine.DiscussionInput,
 		probe bool,
 	) (engine.RequirementAnalysis, provider.RunResult, bool, error) {
@@ -148,10 +157,21 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 		}
 		if !probe {
 			analysisCount++
-			if analysisCount == 1 {
+			switch analysisCount {
+			case 1:
 				now = now.Add(time.Second)
 				if err := svc.ReceiveText(ctx, o, "more", "more", "", "迟到模型结果不能覆盖这条", now); err != nil {
 					t.Fatal(err)
+				}
+			case 2:
+				var ask engine.RequirementAnalysis
+				if err := json.Unmarshal([]byte(`{"kind":"ask","reply":"确认范围","questions":[{"text":"对齐哪个 CLI？","recommendation":"Codex"}]}`), &ask); err != nil {
+					t.Fatal(err)
+				}
+				return ask, provider.RunResult{Identity: identity}, true, nil
+			case 3:
+				if !in.DraftRequested || in.Previous == nil || in.Previous.Kind != "ask" {
+					t.Fatal("lost draft request or prior proposal")
 				}
 			}
 		}
@@ -160,26 +180,62 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 		return engine.RequirementAnalysis{Kind: "draft", Reply: "已整理", Draft: draft},
 			provider.RunResult{Identity: identity}, true, nil
 	}
-	advance(2) // Working card and analysis superseded by a new message.
+	advance(1) // Analysis superseded by a new message.
 	d = load().Drafts[id]
 	if d.Current != nil || len(d.Inputs) != 2 {
 		t.Fatalf("stale analysis won: %+v", d)
 	}
-	advance(3) // Working card, accepted analysis, draft card.
+	advance(2) // One text question for both inputs.
 	d = load().Drafts[id]
+	if messages != 2 || d.CardID != "" || d.ReplyID != "message-2" || d.Phase != discussing {
+		t.Fatalf("unexpected question delivery: %+v", d)
+	}
+	if _, err := svc.Apply(DiscussionAction{Owner: o, Event: "forged", Action: "pause", Message: d.ReplyID, Revision: d.Revision, ID: id}); err == nil {
+		t.Fatal("text message authorized a card action")
+	}
+	if err := svc.ReceiveText(ctx, o, "guide", "guide", d.ReplyID, "确认", now); err != nil {
+		t.Fatal(err)
+	}
+	advance(1)
+	d = load().Drafts[id]
+	if d.Calls != 3 || d.TaskID != "" || d.ReplyID != "message-3" || len(d.Inputs) != 2 {
+		t.Fatal("text confirmation should only guide the user")
+	}
+	if err := svc.ReceiveText(ctx, o, "draft", "draft", d.ReplyID, "完成这个任务", now); err != nil {
+		t.Fatal(err)
+	}
+	advance(2) // Accepted analysis, one draft card.
+	if messages != 4 {
+		t.Fatalf("unexpected number of sends: %d", messages)
+	}
+	d = load().Drafts[id]
+	if len(d.Replies) != 2 || d.Replies[1] != "" || !strings.Contains(d.Replies[2], "Codex") {
+		t.Fatal("discussion history did not track accepted results")
+	}
 	if d.AnalysisProvider != cfg.Remote.Feishu.Discussion.Provider || d.Identity != identity {
 		t.Fatalf("restored draft did not bind configured analysis provider: %+v", d.Identity)
 	}
-	if d.Calls != 3 || d.Processed != 2 || d.Current == nil || d.Phase == discussionReady {
+	if d.Calls != 4 || d.Processed != 3 || d.CardID == "" || d.Current == nil || d.Phase == discussionReady {
 		t.Fatalf("unexpected draft: %+v", d)
 	}
 	if err := apply("settings", "settings", d, map[string]string{"mode": "feature_design_pause", "command": "echo verified"}); err != nil {
 		t.Fatal(err)
 	}
-	advance(3)
+	advance(2)
 	d = load().Drafts[id]
-	if d.Phase != discussionReady || d.Current.Number != 2 {
+	if messages != 4 || d.CardID != "message-4" || d.Phase != discussionReady || d.Current.Number != 2 {
 		t.Fatalf("updated settings did not create a ready version: %+v", d)
+	}
+	if err := svc.ReceiveText(ctx, o, "show", "show", "", "查看草稿", now); err != nil {
+		t.Fatal(err)
+	}
+	advance(1)
+	if err := apply("old-card", "confirm", d, nil); err == nil {
+		t.Fatal("superseded card used to launch")
+	}
+	d = load().Drafts[id]
+	if d.Calls != 4 || d.Phase != discussionReady || d.TaskID != "" {
+		t.Fatal("viewing a draft changed execution state")
 	}
 	if err := apply("pause", "pause", d, nil); err != nil {
 		t.Fatal(err)
@@ -207,8 +263,10 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if _, err := svc.Apply(DiscussionAction{Owner: o, Event: "resume", Message: entry, Action: "open", ID: id, Revision: load().Drafts[id].Revision}); err != nil {
 		t.Fatal(err)
 	}
-	advance(1)
 	d = load().Drafts[id]
+	if d.CardID != entry || d.Deliver {
+		t.Fatal("resume did not reuse the entry")
+	}
 	var wg sync.WaitGroup
 	res := make(chan error, 2)
 	for i := range 2 {
@@ -235,7 +293,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if snap.Active != id || snap.Drafts[id].TaskID != "" || !snap.Drafts[id].BasisDirty || factoryCalls != 0 {
 		t.Fatalf("failed preflight lost active draft or initialized a task: %+v", snap.Drafts[id])
 	}
-	advance(3) // Preflight feedback, basis refresh, new confirmation card.
+	advance(2) // Basis refresh, new confirmation card.
 	if err := apply("stale-confirm", "confirm", d, nil); err == nil {
 		t.Fatal("old confirmation survived preflight failure")
 	}
@@ -262,7 +320,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if err := apply("pin", "pin", d, nil); err != nil {
 		t.Fatal(err)
 	}
-	advance(3)
+	advance(2)
 	d = load().Drafts[id]
 	if err := apply("pinned-confirm", "confirm", d, nil); err != nil {
 		t.Fatal(err)
@@ -270,6 +328,9 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	restart()
 	advance(1) // reserve -> initialize -> run
 	d = load().Drafts[id]
+	if d.TaskID != "disc-"+id || len(svc.PendingTasks(&o)) != 0 {
+		t.Fatal("handoff changed lifecycle ID or left a pending duplicate")
+	}
 	if d.Phase != discussionCreated {
 		t.Fatalf("handoff did not create a task: %+v", d)
 	}
@@ -280,6 +341,9 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if detail.State.DiscussionSource == nil || detail.State.DiscussionSource.Digest != d.Current.Digest() ||
 		detail.State.BaseSHA != sha || !detail.State.PauseAfterDesign || watcher.taskChatID(d.TaskID) != o.Chat {
 		t.Fatalf("incorrect handoff: %+v", detail.State)
+	}
+	if timeline := buildStageTimeline(detail.State); timeline[0].Stage != state.StageDiscussion || timeline[0].Status != "done" || !svc.HasRecord(o, *detail.State.DiscussionSource) {
+		t.Fatal("initialized task lost its first stage")
 	}
 	dirTask := filepath.Join(cfg.RunsRoot, d.TaskID)
 	body, err := os.ReadFile(filepath.Join(dirTask, "task.md"))
@@ -391,6 +455,19 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	}
 }
 
+func TestDiscussionPendingDecisions(t *testing.T) {
+	now := time.Now()
+	draft := &engine.RequirementDraft{Title: "CLI", Goal: "目标", Scope: []string{"范围"}, Acceptance: []string{"验收"}, Mode: "feature"}
+	for _, requested := range []bool{false, true} {
+		d := Discussion{Phase: discussing, Baseline: DiscussionBaseline{Command: "verify", SHA: "fixed"}}
+		d.acceptAnalysis(engine.RequirementAnalysis{Kind: "draft", Draft: draft, Blockers: []string{"待确定范围"}},
+			engine.DiscussionInput{DraftRequested: requested}, now)
+		if d.confirmable() || d.Phase == discussionReady || !d.Deliver || (d.Panel == "chat") == requested {
+			t.Fatalf("unexpected delivery or confirmation with unresolved blockers: %+v", d)
+		}
+	}
+}
+
 func TestDiscussionEntryRequiresOriginalOwnerAndFreshCard(t *testing.T) {
 	cfg := config.Default()
 	cfg.Remote.AllowedRepos = map[string]string{"demo": t.TempDir()}
@@ -457,4 +534,137 @@ func TestDiscussionEntryRequiresOriginalOwnerAndFreshCard(t *testing.T) {
 	}
 	act.ID, act.Event, act.Action, act.Form = "", "four", "start", map[string]string{"alias": "demo"}
 	reject(act)
+}
+
+func TestDiscussionLifecycleViews(t *testing.T) {
+	srv, runs := newTestServer(t)
+	cfg := config.Default()
+	cfg.Remote.AllowedRepos = map[string]string{"demo": t.TempDir()}
+	cfg.Remote.Feishu = config.FeishuConfig{Enabled: true, AppID: "app", AllowedOpenIDs: []string{"alice", "bob"}, Discussion: config.DiscussionConfig{Enabled: true}}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, ".fuga", "discussions")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewDiscussionService(root, cfg, NewActionService(cfg, runs, nil, nil), srv.Watcher(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	srv.SetDiscussion(s)
+	o := DiscussionOwner{App: "app", Tenant: "t", User: "alice", Chat: "oc_1"}
+	d := &Discussion{ID: newDiscussionID(), Alias: "demo", Phase: discussionPaused, Revision: 7, Updated: time.Now(), Inputs: []string{"private idea"}, Replies: map[int]string{1: "private reply"}}
+	if err := s.change(o, func(snap *discussionSnapshot) error { snap.Drafts[d.ID] = d; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	id := d.LifecycleID()
+	menu := o
+	menu.Chat = ""
+	own := s.PendingTasks(&menu)
+	if len(own) != 1 || own[0].TaskID != id || own[0].Title != "private idea" {
+		t.Fatalf("missing discussion: %+v", own)
+	}
+	for _, wrong := range []DiscussionOwner{{App: "app", Tenant: "t", User: "bob", Chat: "oc_1"}, {App: "app", Tenant: "t", User: "alice", Chat: "oc_2"}} {
+		if len(s.PendingTasks(&wrong)) != 0 {
+			t.Fatal("discussion listed outside owner")
+		}
+		if _, err := s.Apply(DiscussionAction{Owner: wrong, Action: "inspect", Event: "inspect", ID: d.ID, Message: "list"}); err == nil {
+			t.Fatal("foreign record visible")
+		}
+	}
+	if local := LocalDiscussionTasks(cfg); len(local) != 1 || local[0].TaskID != id || strings.Contains(local[0].Title, "private") {
+		t.Fatalf("local metadata: %+v", local)
+	}
+	h := srv.Handler()
+	for _, path := range []string{"/", "/tasks/" + id, "/api/tasks", "/api/tasks/" + id} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		body := rec.Body.String()
+		if rec.Code != 200 || !strings.Contains(body, id) || strings.Contains(body, "private") || strings.Contains(body, "/resume") || strings.Contains(body, "/export") {
+			t.Fatalf("%s: %d %s", path, rec.Code, body)
+		}
+	}
+	act := DiscussionAction{Owner: o, Action: "inspect", Event: "inspect", ID: d.ID, Message: "list"}
+	v, err := s.Apply(act)
+	if err != nil || v.Discussion.Replies[1] != "private reply" || v.Discussion.Phase != discussionPaused {
+		t.Fatalf("inspection changed phase or lost history: %v", err)
+	}
+	act.Action, act.Event, act.Revision = "open", "resume", v.Discussion.Revision
+	if _, err := s.Apply(act); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply(act); err == nil {
+		t.Fatal("replayed resume")
+	}
+	if got := s.PendingTasks(&o); len(got) != 1 || got[0].TaskID != id || got[0].Discussion.Phase == discussionPaused {
+		t.Fatal("resume created another task or failed to activate")
+	}
+	if err := s.ReceiveText(context.Background(), o, "pause-chat", "pause-text", "", "暂存", time.Now().Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := readDiscussion(filepath.Join(root, discussionKey(o)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := snap.Drafts[d.ID]
+	if snap.Active != "" || paused.Phase != discussionPaused || len(paused.Inputs) != 1 || paused.Calls != 0 || !s.view(&snap, paused, paused.Panel, "").IsText() {
+		t.Fatal("chat pause must preserve the task and acknowledge without calling the agent")
+	}
+}
+
+func TestFirstMessageChoosesOnlyUnambiguousRepo(t *testing.T) {
+	for _, tc := range []struct {
+		input, parent string
+		repos         int
+		start         bool
+	}{
+		{"完成 agy CLI 接入", "", 1, true}, {"确认", "", 1, false}, {"任务列表", "", 1, false},
+		{"完成 agy CLI 接入", "old-card", 1, false}, {"完成 agy CLI 接入", "", 2, false},
+	} {
+		cfg := config.Default()
+		cfg.Remote.AllowedRepos = map[string]string{"demo": t.TempDir()}
+		if tc.repos == 2 {
+			cfg.Remote.AllowedRepos["other"] = t.TempDir()
+		}
+		cfg.Remote.Feishu = config.FeishuConfig{AppID: "app", AllowedOpenIDs: []string{"u"}, Discussion: config.DiscussionConfig{Enabled: true}}
+		o := DiscussionOwner{App: "app", Tenant: "tenant", User: "u", Chat: "chat"}
+		actions := NewActionService(cfg, t.TempDir(), nil, nil)
+		svc, err := NewDiscussionService(filepath.Join(t.TempDir(), "discussion"), cfg, actions, nil, func(_ context.Context, o DiscussionOwner, v DiscussionView, _ string) (DiscussionReceipt, error) {
+			if tc.start || tc.parent != "" || v.Discussion != nil {
+				t.Error("unexpected entry")
+			}
+			return DiscussionReceipt{Chat: o.Chat, Message: "entry"}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		for range 2 {
+			if err := svc.ReceiveText(context.Background(), o, "event", "msg", tc.parent, tc.input, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := actions.Jobs().CancelAllAndWait(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		svc.Close()
+		snap, err := readDiscussion(filepath.Join(svc.root, discussionKey(o)))
+		if tc.parent != "" && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tc.start {
+			if len(snap.Drafts) != 0 {
+				t.Fatalf("unexpected discussion for %+v", tc)
+			}
+			continue
+		}
+		d := snap.Drafts[snap.Active]
+		if len(snap.Drafts) != 1 || d == nil || d.Alias != "demo" || len(d.Inputs) != 1 || d.Inputs[0] != tc.input || !d.NeedsAnalysis || d.TaskID != "" {
+			t.Fatalf("invalid first turn: %+v", d)
+		}
+	}
 }

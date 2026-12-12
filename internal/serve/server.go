@@ -20,11 +20,12 @@ import (
 type Server struct {
 	RunsRoot string
 
-	tmpl    *consoleTemplates
-	watcher *Watcher
-	hub     *TaskEventHub
-	actions *ActionService
-	auth    *AuthPolicy
+	tmpl       *consoleTemplates
+	watcher    *Watcher
+	hub        *TaskEventHub
+	actions    *ActionService
+	discussion *DiscussionService
+	auth       *AuthPolicy
 
 	// jobActive reports whether an in-process resume is running for a task.
 	jobActive func(taskID string) bool
@@ -76,6 +77,9 @@ func New(opts Options) (*Server, error) {
 	}
 	return srv, nil
 }
+
+// SetDiscussion enables read-only lifecycle views before the server starts.
+func (s *Server) SetDiscussion(d *DiscussionService) { s.discussion = d }
 
 // SetJobActive wires the in-process resume liveness predicate.
 func (s *Server) SetJobActive(fn func(taskID string) bool) {
@@ -192,7 +196,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "请求方式不受支持", http.StatusMethodNotAllowed)
 		return
 	}
-	tasks, err := ListTasks(s.RunsRoot)
+	tasks, err := s.listTasks()
 	if err != nil {
 		http.Error(w, "任务列表无法读取", http.StatusInternalServerError)
 		return
@@ -213,7 +217,7 @@ func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "页面或任务不存在", http.StatusNotFound)
 		return
 	}
-	detail, err := LoadTaskDetail(s.RunsRoot, taskID, s.jobActive)
+	detail, err := s.taskDetail(taskID)
 	if err != nil {
 		if isNotFound(err) {
 			http.Error(w, "页面或任务不存在", http.StatusNotFound)
@@ -237,7 +241,7 @@ func (s *Server) pageAuthView() (csrf string, showLogout bool) {
 func (s *Server) handleAPITasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		tasks, err := ListTasks(s.RunsRoot)
+		tasks, err := s.listTasks()
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -557,7 +561,7 @@ func (s *Server) handleAPITaskDetail(w http.ResponseWriter, r *http.Request, tas
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	detail, err := LoadTaskDetail(s.RunsRoot, taskID, s.jobActive)
+	detail, err := s.taskDetail(taskID)
 	if err != nil {
 		if isNotFound(err) {
 			writeJSONError(w, http.StatusNotFound, "task not found")

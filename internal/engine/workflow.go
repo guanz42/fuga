@@ -98,6 +98,7 @@ func (e *Engine) runDesignStage(
 	cfg config.Config,
 	allocateRevision bool,
 ) (string, error) {
+	agentCfg := cfg.StageProvider(state.StageDesign)
 	repoDir := filepath.Join(taskDir, "repo")
 
 	// Capture previous design and review findings before version bump (when revising).
@@ -179,15 +180,15 @@ func (e *Engine) runDesignStage(
 
 	startedAt := e.opts.Now()
 	onEvent, closeStream := e.makeAttemptEventSink(state.StageDesign, attemptDir, attemptID)
-	res, runErr := e.devProv.Run(sctx, provider.RunRequest{
+	res, runErr := e.designProv.Run(sctx, provider.RunRequest{
 		Role:           provider.RoleDev,
 		WorkDir:        repoDir,
 		AttemptDir:     attemptDir,
 		OutputPath:     attemptOutPath,
 		AttemptID:      attemptID,
 		Prompt:         renderedPrompt,
-		RequestedModel: cfg.DevProvider.Model,
-		Budget:         stageAttemptBudget(cfg, state.StageDesign, cfg.DevProvider),
+		RequestedModel: agentCfg.Model,
+		Budget:         stageAttemptBudget(agentCfg),
 		IdleTimeout:    cfg.StageIdleTimeout(),
 		OnStart:        e.makeOnStart(taskDir, st),
 		OnEvent:        onEvent,
@@ -201,7 +202,7 @@ func (e *Engine) runDesignStage(
 	afterRepoSnap, snapErr := gitops.WorkspaceSnapshot(repoDir, cfg.IgnoreBuildGlobs)
 	repoTouched := snapErr == nil && afterRepoSnap != beforeRepoSnap
 
-	rec := buildStageRecord(st, attemptID, state.StageDesign, startedAt, e.opts.Now(), e.devProv.Name(), res)
+	rec := buildStageRecord(st, attemptID, state.StageDesign, startedAt, e.opts.Now(), e.designProv.Name(), res)
 	if runErr != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			rec.Result = state.StageResultBlocked
@@ -222,7 +223,7 @@ func (e *Engine) runDesignStage(
 	}
 
 	// Verify runtime model identity against frozen binding (AC-02).
-	if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Dev.ActualModel, st.Models.Review.ActualModel); idErr != nil {
+	if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.ForStage(state.StageDesign).ActualModel, st.Models.ForStage(state.StageDesignReview).ActualModel); idErr != nil {
 		if repoTouched {
 			e.isolateAndRestoreRepo(repoDir, st, attemptDir, "drifted.diff")
 		}
@@ -293,6 +294,7 @@ func (e *Engine) runDesignReviewStage(
 	st *state.TaskState,
 	cfg config.Config,
 ) (string, error) {
+	agentCfg := cfg.StageProvider(state.StageDesignReview)
 	if st.ActiveDesignPath == "" {
 		return state.StageDesign, nil
 	}
@@ -332,7 +334,7 @@ func (e *Engine) runDesignReviewStage(
 		return "", err
 	}
 	priorOpen, priorOpenJSON, _ := loadPriorReviewContext(taskDir, st, state.StageDesignReview)
-	schemaJSON := validator.DesignReviewSchemaJSON(st.Models.Review.ActualModel, beforeHash)
+	schemaJSON := validator.DesignReviewSchemaJSON(st.Models.ForStage(state.StageDesignReview).ActualModel, beforeHash)
 
 	var (
 		attemptID          string
@@ -351,7 +353,7 @@ func (e *Engine) runDesignReviewStage(
 			DesignPath:            st.ActiveDesignPath,
 			DesignHash:            beforeHash,
 			DesignContent:         string(designBytes),
-			ExpectedReviewerModel: st.Models.Review.ActualModel,
+			ExpectedReviewerModel: st.Models.ForStage(state.StageDesignReview).ActualModel,
 			PriorOpenFindingIDs:   priorOpen,
 			PriorOpenFindingsJSON: priorOpenJSON,
 			RevisionRound:         st.DesignRevisionCount,
@@ -395,7 +397,7 @@ func (e *Engine) runDesignReviewStage(
 		sctx, cancel := context.WithTimeout(ctx, cfg.StageTimeout(state.StageDesignReview))
 		startedAt := e.opts.Now()
 		onEvent, closeStream := e.makeAttemptEventSink(state.StageDesignReview, attemptDir, attemptID)
-		res, runErr := e.revProv.Run(sctx, provider.RunRequest{
+		res, runErr := e.designRevProv.Run(sctx, provider.RunRequest{
 			Role:             provider.RoleReview,
 			WorkDir:          repoDir,
 			AttemptDir:       attemptDir,
@@ -403,8 +405,8 @@ func (e *Engine) runDesignReviewStage(
 			AttemptID:        attemptID,
 			Prompt:           renderedPrompt,
 			OutputSchemaJSON: schemaJSON,
-			RequestedModel:   cfg.ReviewProvider.Model,
-			Budget:           stageAttemptBudget(cfg, state.StageDesignReview, cfg.ReviewProvider),
+			RequestedModel:   agentCfg.Model,
+			Budget:           stageAttemptBudget(agentCfg),
 			IdleTimeout:      cfg.StageIdleTimeout(),
 			OnStart:          e.makeOnStart(taskDir, st),
 			OnEvent:          onEvent,
@@ -421,7 +423,7 @@ func (e *Engine) runDesignReviewStage(
 		designTampered := hashErr != nil || afterHash != beforeHash
 		repoTampered := snapErr != nil || afterRepoSnap != beforeRepoSnap
 
-		rec = buildStageRecord(st, attemptID, state.StageDesignReview, startedAt, e.opts.Now(), e.revProv.Name(), res)
+		rec = buildStageRecord(st, attemptID, state.StageDesignReview, startedAt, e.opts.Now(), e.designRevProv.Name(), res)
 
 		if designTampered || repoTampered {
 			if designTampered {
@@ -458,7 +460,7 @@ func (e *Engine) runDesignReviewStage(
 			return "", newBlockedErr(CodeStageBlocked, "design-review execution failed", runErr)
 		}
 
-		if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.Review.ActualModel, st.Models.Dev.ActualModel); idErr != nil {
+		if idErr := provider.VerifyRuntimeIdentity(res.Identity, st.Models.ForStage(state.StageDesignReview).ActualModel, st.Models.ForStage(state.StageDesign).ActualModel); idErr != nil {
 			rec.Result = state.StageResultBlocked
 			rec.Summary = idErr.Error()
 			rec.ReasonCode = state.ReasonModelIdentityViolation
@@ -492,7 +494,7 @@ func (e *Engine) runDesignReviewStage(
 			_ = e.commitState(taskDir, st, "validation_failed", rec.ReasonCode, state.StageDesignReview, msg)
 			return "", newBlockedErr(CodeValidationFailed, msg, valErr)
 		}
-		if err := validator.CheckReviewerModel(report, st.Models.Review.ActualModel); err != nil {
+		if err := validator.CheckReviewerModel(report, st.Models.ForStage(state.StageDesignReview).ActualModel); err != nil {
 			rec.Result = state.StageResultFailed
 			rec.ReportPath = reportRelPath
 			rec.Summary = err.Error()
@@ -586,6 +588,7 @@ func (e *Engine) runDevOrFixStage(
 	cfg config.Config,
 	allocateRevision bool,
 ) (string, error) {
+	agentCfg := cfg.StageProvider(state.StageDev)
 	repoDir := filepath.Join(taskDir, "repo")
 	prevSHA := st.CheckpointSHA
 	if prevSHA == "" {
@@ -695,8 +698,8 @@ func (e *Engine) runDevOrFixStage(
 		OutputPath:     attemptHandoffPath,
 		AttemptID:      attemptID,
 		Prompt:         renderedPrompt,
-		RequestedModel: cfg.DevProvider.Model,
-		Budget:         stageAttemptBudget(cfg, state.StageDev, cfg.DevProvider),
+		RequestedModel: agentCfg.Model,
+		Budget:         stageAttemptBudget(agentCfg),
 		IdleTimeout:    cfg.StageIdleTimeout(),
 		OnStart:        e.makeOnStart(taskDir, st),
 		OnEvent:        onEvent,
@@ -795,6 +798,7 @@ func (e *Engine) runCodeReviewStage(
 	st *state.TaskState,
 	cfg config.Config,
 ) (string, error) {
+	agentCfg := cfg.StageProvider(state.StageReview)
 	if st.CheckpointSHA == "" {
 		return state.StageDev, nil
 	}
@@ -914,8 +918,8 @@ func (e *Engine) runCodeReviewStage(
 			AttemptID:        attemptID,
 			Prompt:           renderedPrompt,
 			OutputSchemaJSON: schemaJSON,
-			RequestedModel:   cfg.ReviewProvider.Model,
-			Budget:           stageAttemptBudget(cfg, state.StageReview, cfg.ReviewProvider),
+			RequestedModel:   agentCfg.Model,
+			Budget:           stageAttemptBudget(agentCfg),
 			IdleTimeout:      cfg.StageIdleTimeout(),
 			OnStart:          e.makeOnStart(taskDir, st),
 			OnEvent:          onEvent,
@@ -1497,10 +1501,10 @@ func loadPriorReviewContext(taskDir string, st *state.TaskState, stage string) (
 	return ids, openJSON, mediumJSON
 }
 
-func stageAttemptBudget(cfg config.Config, stage string, provCfg config.ProviderConfig) provider.AttemptBudget {
+func stageAttemptBudget(provCfg config.ProviderConfig) provider.AttemptBudget {
 	return provider.AttemptBudget{
 		MaxBudgetUSD: provCfg.MaxBudgetUSD,
-		Effort:       cfg.StageEffort(stage, provCfg.Effort),
+		Effort:       provCfg.Effort,
 	}
 }
 

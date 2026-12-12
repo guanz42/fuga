@@ -81,12 +81,16 @@ func runTaskMaintenance(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return cliError(stderr, command, err, exitUsageOrBl)
 	}
+	var pending []serve.TaskSummary
+	if command == "list" && runsRoot == "" {
+		pending = serve.LocalDiscussionTasks(cfg)
+	}
 	tasks, err := serve.ListTasks(cfg.RunsRoot)
 	if err != nil {
 		return cliError(stderr, command, err, exitFailed)
 	}
 	if command == "list" {
-		if err := writeTaskList(stdout, tasks, status, raw); err != nil {
+		if err := writeTaskList(stdout, serve.MergeTaskStages(tasks, pending), status, raw); err != nil {
 			return cliError(stderr, command, err, exitFailed)
 		}
 		return exitOK
@@ -120,6 +124,9 @@ func writeTaskList(stdout io.Writer, tasks []serve.TaskSummary, status string, r
 			taskStatus = presentation.WithRaw(presentation.TaskStatusLabel(taskStatus), taskStatus)
 			quality = presentation.WithRaw(presentation.QualityStatusLabel(quality), quality)
 			stage = presentation.WithRaw(presentation.StageLabel(stage), stage)
+			if task.Discussion != nil {
+				stage += " · " + presentation.DiscussionPhaseLabel(task.Discussion.Phase)
+			}
 			title := task.Title
 			if strings.TrimSpace(title) == "" {
 				title = "-"
@@ -177,4 +184,22 @@ func parsePruneAge(value string) (time.Duration, error) {
 		return age, nil
 	}
 	return 0, fmt.Errorf("--older-than %q 无效，请指定正时长，例如 14d 或 48h", value)
+}
+
+func discussionStatus(w io.Writer, t serve.TaskSummary, raw bool) int {
+	enum := func(v string, label func(string) string) string {
+		if raw {
+			return v
+		}
+		return presentation.WithRaw(label(v), v)
+	}
+	_, err := fmt.Fprintf(w, "task_id = %s\ntask_status = %s\nquality_status = %s\ncurrent_stage = %s\nprocess_state = %s\ndiscussion_phase = %s\nrepo_alias = %s\ndiscussion_version = %d\ninputs = %d\ndiscussion_calls = %d/%d\nupdated_at = %s\n",
+		t.TaskID, enum(t.TaskStatus, presentation.TaskStatusLabel), enum(t.QualityStatus, presentation.QualityStatusLabel),
+		enum(t.CurrentStage, presentation.StageLabel), enum(t.ProcessState, presentation.ProcessStateLabel),
+		enum(t.Discussion.Phase, presentation.DiscussionPhaseLabel), t.Discussion.Repo, t.Discussion.Version, t.Discussion.Inputs,
+		t.AgentCallsUsed, t.MaxAgentCalls, t.UpdatedAt)
+	if err != nil {
+		return exitFailed
+	}
+	return exitOK
 }

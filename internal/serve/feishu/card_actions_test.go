@@ -662,6 +662,10 @@ func TestCardActionCommitLocalAndCancel(t *testing.T) {
 		t.Fatalf("unexpected commit call: %d %+v", svc.commitCalls, svc.lastCommit)
 	}
 
+	cardJSON, _ := marshalCard(commitRes.UpdatedCard)
+	if strings.Count(cardJSON, "abcdef123456") != 1 || !strings.Contains(cardJSON, `"fuga_action":"export"`) || strings.Contains(cardJSON, `"fuga_action":"commit_local"`) {
+		t.Fatalf("invalid delivery receipt %s", cardJSON)
+	}
 	commitElements := commitRes.UpdatedCard["elements"].([]map[string]any)
 	if body := commitElements[0]["text"].(map[string]any)["content"].(string); !strings.Contains(body, "验证通过") || !strings.Contains(body, "序号 9") {
 		t.Errorf("commit refresh did not use returned verification state: %q", body)
@@ -797,5 +801,35 @@ func TestCardActionPreviewAndDesignFeedback(t *testing.T) {
 	}
 	if svc.feedbackCalls != 1 || svc.lastFeedback.text != "菜单入口跳过会话白名单校验" {
 		t.Fatalf("unexpected feedback dispatch: calls=%d %+v", svc.feedbackCalls, svc.lastFeedback)
+	}
+}
+
+func TestAsyncCommitReceiptRequiresDelivery(t *testing.T) {
+	act := InboundCardAction{OpenChatID: "oc", OpenMessageID: "om"}
+	out := commitLocalOutcome{res: engine.CommitResult{CommitSHA: "sha", State: state.TaskState{TransitionSeq: 7}}}
+	for _, tc := range []struct{ patch, text bool }{{true, false}, {false, true}, {false, false}} {
+		h := CardActionHandler{
+			patchCard: func(context.Context, string, string) error {
+				if tc.patch {
+					return nil
+				}
+				return errors.New("failed")
+			},
+			sendText: func(context.Context, string, string) error {
+				if tc.patch {
+					t.Fatal("unnecessary text fallback")
+				}
+				if tc.text {
+					return nil
+				}
+				return errors.New("failed")
+			},
+		}
+		var ack bool
+		out.finish = func(seq int64, sha string) { ack = seq == 7 && sha == "sha" }
+		out.acknowledge(h.finishAsyncCommitLocal(context.Background(), act, "task", "user", serve.Notification{}, out))
+		if ack != (tc.patch || tc.text) {
+			t.Fatalf("incorrect receipt for %+v", tc)
+		}
 	}
 }

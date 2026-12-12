@@ -82,8 +82,9 @@ type Watcher struct {
 	// seq 0 so their very first events (e.g. quick admission_rejected) are still delivered.
 	baselineSeeded bool
 
-	mu    sync.Mutex
-	state ServeState
+	mu              sync.Mutex
+	state           ServeState
+	pendingDelivery map[string]int
 }
 
 // NewWatcher constructs a Watcher. A nil hub is replaced with a fresh one. A nil notifier disables
@@ -281,6 +282,20 @@ func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 		return false
 	}
 
+	w.mu.Lock()
+	pending := w.pendingDelivery[taskID] > 0
+	w.mu.Unlock()
+	if pending {
+		for i, ev := range events {
+			if isDeliveryEvent(ev.Event) {
+				events = events[:i]
+				break
+			}
+		}
+		if len(events) == 0 {
+			return false
+		}
+	}
 	for _, ev := range events {
 		w.hub.publish(taskID, ev)
 	}

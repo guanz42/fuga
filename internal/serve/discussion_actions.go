@@ -25,13 +25,24 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 			return errDiscussionStale
 		}
 		d := snap.Drafts[a.ID]
+		if a.Action == "inspect" {
+			if d == nil || d.Phase == discussionDiscarded || !s.repoAllowed(d) ||
+				s.expired(d) && d.Phase != discussionCreating && d.Attempt == "" {
+				return errDiscussionStale
+			}
+			d.InspectID = a.Message
+			v := s.view(snap, d, "inspect", a.Form["page"])
+			result = &v
+			snap.Seen["e:"+a.Event] = now
+			return nil
+		}
 		if a.ID != "" && (d == nil || !s.repoAllowed(d) || s.expired(d)) {
 			return errDiscussionStale
 		}
 		if a.Action == "confirm" && d != nil && !s.expired(d) && d.ConfirmCard == a.Message &&
 			d.ConfirmRev == a.Revision && d.Current != nil && d.Current.Digest() == a.Digest {
 			if d.Phase == discussionCreated {
-				return DiscussionFeedback("已建单 " + d.TaskID + "，请打开任务详情")
+				return DiscussionFeedback("已进入研发流程 " + d.TaskID + "，请打开任务详情")
 			}
 			if d.Phase == discussionCreating {
 				if d.Launch == "UNCERTAIN" {
@@ -41,7 +52,10 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 			}
 		}
 		bound := d != nil && !s.expired(d) && a.Message == d.CardID && a.Revision == d.Revision
-		if !fromEntry && !bound {
+		inspected := d != nil && d.InspectID == a.Message && d.Revision == a.Revision &&
+			(a.Action == "open" && (d.Phase == discussionPaused || d.Phase == discussing || d.Phase == discussionReady) ||
+				a.Action == "copy" && d.Phase == discussionCreated)
+		if !fromEntry && !bound && !inspected {
 			return errDiscussionStale
 		}
 		view := func(d *Discussion, panel, page string) { v := s.view(snap, d, panel, page); result = &v }
@@ -60,13 +74,14 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 			if s.cfg.Remote.AllowedRepos[alias] == "" || strings.TrimSpace(a.Form["goal"]) == "" {
 				return DiscussionFeedback("请选择目标仓库并填写任务目标")
 			}
+			snap.Design = nil
 			snap.EntryMessage = ""
 			snap.Quick = false
 		case "start", "copy":
 			alias := a.Form["alias"]
 			active := snap.Drafts[snap.Active]
 			if active != nil && !s.expired(active) && s.repoAllowed(active) && active.Phase != discussionCreated {
-				return DiscussionFeedback("请先暂存当前讨论")
+				return DiscussionFeedback("当前讨论仍在进行，直接发消息继续，或发“查看草稿”后暂存")
 			}
 			if a.Action == "start" && (!fromEntry || a.ID != "") {
 				return errDiscussionStale
@@ -79,22 +94,10 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 				d.CardID = ""
 				d.Revision++
 			}
-			repo, err := canonicalDiscussionRepo(s.cfg.Remote.AllowedRepos[alias])
-			if err != nil || s.cfg.Remote.AllowedRepos[alias] == "" {
-				return DiscussionFeedback("请选择可用的授权仓库")
+			item, err := s.beginDiscussion(snap, alias, a.Message, now)
+			if err != nil {
+				return err
 			}
-			count := 0
-			for _, item := range snap.Drafts {
-				if item.Phase != discussionCreated && item.Phase != discussionDiscarded && !s.expired(item) {
-					count++
-				}
-			}
-			if count >= 10 {
-				return DiscussionFeedback("未完成草稿已达上限")
-			}
-			item := &Discussion{ID: newDiscussionID(), Alias: alias, Phase: discussing, Revision: 1, Updated: now,
-				Baseline:   DiscussionBaseline{Ref: "HEAD", Mode: "feature_design_pause", RepoHash: state.SHA256String(repo)},
-				BasisDirty: true, Deliver: true, Status: "发送一句话开始讨论"}
 			if a.Action == "copy" {
 				item.SourceTask = d.TaskID
 				item.Current = &DiscussionVersion{Draft: d.Current.Draft}
@@ -104,9 +107,7 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 			if text := strings.TrimSpace(a.Form["idea"]); text != "" && !item.addInput(text, now) {
 				return DiscussionFeedback("想法须在 4000 字以内")
 			}
-			snap.Drafts[item.ID] = item
-			snap.Active = item.ID
-			snap.Activated = now.Truncate(time.Millisecond)
+			view(item, "started", "")
 		case "open":
 			if d == nil || d.Revision != a.Revision || d.Phase == discussionDiscarded {
 				return errDiscussionStale
@@ -114,13 +115,14 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 			if (d.Phase == discussionPaused || d.Phase == discussing || d.Phase == discussionReady) &&
 				snap.Active != "" && snap.Active != d.ID &&
 				snap.Drafts[snap.Active] != nil && !s.expired(snap.Drafts[snap.Active]) && s.repoAllowed(snap.Drafts[snap.Active]) {
-				return DiscussionFeedback("请先暂存当前讨论")
+				return DiscussionFeedback("当前讨论仍在进行，直接发消息继续，或发“查看草稿”后暂存")
 			}
 			if d.Phase == discussionPaused || d.Phase == discussing || d.Phase == discussionReady {
 				d.Phase = discussing
 				if d.confirmable() {
 					d.Phase = discussionReady
 				}
+				snap.Design = nil
 				snap.Active = d.ID
 				snap.Activated = now.Truncate(time.Millisecond)
 			}
@@ -171,7 +173,7 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 				if !draft.Valid() {
 					return DiscussionFeedback("请填写标题、目标、范围和可验收条件")
 				}
-				if (d.Analysis != nil && (d.Analysis.Kind == "ask" || len(d.Analysis.Blockers) > 0) || len(d.Inputs) > d.Processed) &&
+				if (d.HasOpenQuestions() || len(d.Inputs) > d.Processed) &&
 					!validDiscussionText(a.Form["resolution"], 400) {
 					return DiscussionFeedback("请说明如何处理待确认事项和未分析的补充")
 				}
@@ -179,6 +181,7 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 					return DiscussionFeedback("草稿版本已达上限，请复制内容后另开讨论")
 				}
 				d.Analysis = nil
+				d.AnalysisFailed = false
 				if resolution := strings.TrimSpace(a.Form["resolution"]); validDiscussionText(resolution, 400) {
 					if len(d.Inputs) >= 100 {
 						return DiscussionFeedback("草稿输入已达上限")
@@ -253,19 +256,12 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 					return DiscussionFeedback("请先发送需求描述")
 				}
 				d.NeedsAnalysis = true
+				d.AnalysisFailed = false
+				d.Status = ""
 				d.Phase = discussing
 				d.invalidate(now)
 			case "pause", "discard":
-				if a.Action == "discard" {
-					d.Phase = discussionDiscarded
-				} else {
-					d.Phase = discussionPaused
-				}
-				if snap.Active == d.ID {
-					snap.Active = ""
-				}
-				d.invalidate(now)
-				d.Status = ""
+				snap.closeDiscussion(d, now, a.Action == "discard")
 				stop = true
 			case "confirm":
 				if d.Phase != discussionReady || snap.Active != d.ID || !d.confirmable() ||
@@ -277,14 +273,31 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 				d.ConfirmDigest = a.Digest
 				d.ConfirmCard = a.Message
 				d.ConfirmRev = a.Revision
-				d.TaskID = "disc-" + d.ID
+				d.TaskID = d.LifecycleID()
 				d.Launch = "RESERVED"
 				d.invalidate(now)
 			default:
 				return errDiscussionStale
 			}
 		}
-		if fromEntry && (a.Action == "start" || a.Action == "open" || a.Action == "copy") {
+		// Consume controls in place. A synchronous page is bound to the
+		// callback message only after all revision guards above have passed.
+		switch a.Action {
+		case "pause", "save", "open":
+			if d.Phase == discussionPaused || !d.NeedsAnalysis && !d.BasisDirty {
+				d.CardID, d.Deliver = a.Message, false
+				view(d, "", "")
+			} else {
+				d.PatchID = a.Message
+				d.Panel = "page"
+			}
+		case "discard":
+			view(d, "pending", "")
+		case "confirm", "settings", "pin", "retry", "input":
+			d.PatchID = a.Message
+			d.Panel = "page"
+		}
+		if fromEntry && a.Action == "open" {
 			snap.EntryMessage = ""
 			snap.LastHint = time.Time{}
 		}
@@ -293,11 +306,7 @@ func (s *DiscussionService) Apply(a DiscussionAction) (*DiscussionView, error) {
 	})
 	if err == nil {
 		if stop {
-			s.mu.Lock()
-			if job := s.busy[discussionKey(a.Owner)]; job.id == a.ID && job.cancel != nil {
-				job.cancel()
-			}
-			s.mu.Unlock()
+			s.stopDiscussionJob(a.Owner, a.ID)
 		}
 		s.signal()
 	}
@@ -314,10 +323,15 @@ func discussionLines(s string) []string {
 	return out
 }
 
+func (d *Discussion) HasOpenQuestions() bool {
+	a := d.Analysis
+	return a != nil && (a.Kind != "draft" || len(a.Questions) > 0 || len(a.Blockers) > 0)
+}
+
 func (d *Discussion) confirmable() bool {
 	return d.Current != nil && d.Current.Draft.Valid() && d.Current.Number > 0 && d.Current.Baseline == d.Baseline &&
 		d.Baseline.SHA != "" && d.Baseline.Command != "" && !d.BasisDirty && !d.BasisChanged && !d.NeedsAnalysis &&
-		d.Attempt == "" && d.Processed == len(d.Inputs) && (d.Analysis == nil || len(d.Analysis.Blockers) == 0 && d.Analysis.Kind == "draft")
+		d.Attempt == "" && d.Processed == len(d.Inputs) && !d.HasOpenQuestions()
 }
 
 func (d *Discussion) saveVersion(draft engine.RequirementDraft) {
@@ -331,5 +345,55 @@ func (d *Discussion) saveVersion(draft engine.RequirementDraft) {
 	}
 	if d.confirmable() {
 		d.Phase = discussionReady
+	}
+}
+
+// Both entry paths reserve a lifecycle ID and enforce the same repository
+// and draft limits in the transaction that consumes the incoming event.
+func (s *DiscussionService) beginDiscussion(snap *discussionSnapshot, alias, message string, now time.Time) (*Discussion, error) {
+	repo, err := canonicalDiscussionRepo(s.cfg.Remote.AllowedRepos[alias])
+	if err != nil || s.cfg.Remote.AllowedRepos[alias] == "" {
+		return nil, DiscussionFeedback("请选择可用的授权仓库")
+	}
+	count := 0
+	for _, item := range snap.Drafts {
+		if item.Phase != discussionCreated && item.Phase != discussionDiscarded && !s.expired(item) {
+			count++
+		}
+	}
+	if count >= 10 {
+		return nil, DiscussionFeedback("未完成草稿已达上限")
+	}
+	item := &Discussion{ID: newDiscussionID(), Alias: alias, Phase: discussing, Revision: 1, Updated: now,
+		Baseline:   DiscussionBaseline{Ref: "HEAD", Mode: "feature_design_pause", RepoHash: state.SHA256String(repo)},
+		BasisDirty: true, ReplyID: message}
+	snap.Drafts[item.ID] = item
+	snap.Design = nil
+	snap.Active = item.ID
+	snap.Activated = now.Truncate(time.Millisecond)
+
+	snap.EntryMessage = ""
+	snap.Quick = false
+	snap.LastHint = time.Time{}
+	return item, nil
+}
+
+func (snap *discussionSnapshot) closeDiscussion(d *Discussion, now time.Time, discard bool) {
+	d.Phase = discussionPaused
+	if discard {
+		d.Phase = discussionDiscarded
+	}
+	if snap.Active == d.ID {
+		snap.Active = ""
+	}
+	d.invalidate(now)
+	d.Status = ""
+}
+
+func (s *DiscussionService) stopDiscussionJob(owner DiscussionOwner, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if job := s.busy[discussionKey(owner)]; job.id == id && job.cancel != nil {
+		job.cancel()
 	}
 }

@@ -264,7 +264,7 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		return out
 	}
 
-	t.Run("WAITING_USER with candidate shows Resume + force Export with confirm", func(t *testing.T) {
+	t.Run("WAITING_USER keeps force export behind more", func(t *testing.T) {
 		c, err := BuildCardContent(serve.Notification{
 			TaskID: "t-1", TransitionSeq: 7, TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed,
 			CandidateAvailable: true, VerificationConclusion: serve.VerificationFailed,
@@ -272,7 +272,7 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
-		if verification, action := strings.Index(c, "验证未通过"), strings.Index(c, "强制导出"); verification < 0 ||
+		if verification, action := strings.Index(c, "验证未通过"), strings.Index(c, "更多操作"); verification < 0 ||
 			action < verification || !strings.Contains(c, "运行 Fuga 的主机") {
 			t.Fatalf("force export card missing conclusions or local evidence hint before its actions: %s", c)
 		}
@@ -285,12 +285,8 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 			t.Errorf("unexpected resume value: %+v", v0)
 		}
 		v1 := acts[1]["value"].(map[string]any)
-		if v1["fuga_action"] != "export" || v1["force"] != "true" {
-			t.Errorf("unexpected force export value: %+v", v1)
-		}
-		confirm, ok := acts[1]["confirm"].(map[string]any)
-		if !ok || !strings.Contains(confirm["text"].(map[string]any)["content"].(string), "重建并校验 candidate.patch") {
-			t.Errorf("force export button must include a localized native confirmation: %+v", confirm)
+		if v1["fuga_action"] != "task_more" || strings.Contains(c, "强制导出") {
+			t.Fatalf("advanced export exposed on alert: %s", c)
 		}
 	})
 
@@ -304,8 +300,8 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
 		acts := extractActions(t, c)
-		if len(acts) != 3 {
-			t.Fatalf("expected 3 buttons (commit, branch, export), got %d: %+v", len(acts), acts)
+		if len(acts) != 4 {
+			t.Fatalf("expected 4 buttons (commit, branch, export, more), got %d: %+v", len(acts), acts)
 		}
 		v0 := acts[0]["value"].(map[string]any)
 		if v0["fuga_action"] != "commit_local" || v0["mode"] != "merge" || acts[0]["confirm"] == nil {
@@ -336,8 +332,8 @@ func TestBuildCardContentActionButtonsMatrix(t *testing.T) {
 			t.Fatalf("BuildCardContent: %v", err)
 		}
 		acts := extractActions(t, c)
-		if len(acts) != 2 {
-			t.Fatalf("expected 2 buttons (confirm-resume + view-design), got %d: %+v", len(acts), acts)
+		if len(acts) != 3 {
+			t.Fatalf("expected 3 buttons (confirm-resume + view-design + more), got %d: %+v", len(acts), acts)
 		}
 		if acts[0]["text"].(map[string]any)["content"] != "确认设计并进入开发" {
 			t.Errorf("expected confirm design button text, got %+v", acts[0]["text"])

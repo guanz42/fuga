@@ -37,11 +37,13 @@ type Options struct {
 // Engine orchestrates Fuga's sequential multi-agent workflow without any terminal I/O coupling.
 // It never reads os.Stdin and never calls os.Exit.
 type Engine struct {
-	cfg        config.Config
-	devProv    provider.Provider
-	revProv    provider.Provider
-	opts       Options
-	attemptSeq uint64
+	cfg           config.Config
+	designProv    provider.Provider
+	designRevProv provider.Provider
+	devProv       provider.Provider
+	revProv       provider.Provider
+	opts          Options
+	attemptSeq    uint64
 }
 
 // New constructs an Engine with injected Config and role Providers.
@@ -74,7 +76,8 @@ func New(cfg config.Config, devProv, revProv provider.Provider, optFns ...func(*
 		opts.RunProcess = provider.RunProcessGroup
 	}
 	return &Engine{
-		cfg:     cfg,
+		cfg:        cfg,
+		designProv: devProv, designRevProv: revProv,
 		devProv: devProv,
 		revProv: revProv,
 		opts:    opts,
@@ -374,16 +377,6 @@ func (e *Engine) effectiveConfig(st state.TaskState) (config.Config, error) {
 	return cfg, nil
 }
 
-func (e *Engine) validateRoleProviders() error {
-	if err := provider.ValidateRoleAdmission(e.devProv, provider.RoleDev); err != nil {
-		return newSafetyErr(CodeRoleNotAdmitted, "dev provider failed role admission", err)
-	}
-	if err := provider.ValidateRoleAdmission(e.revProv, provider.RoleReview); err != nil {
-		return newSafetyErr(CodeRoleNotAdmitted, "review provider failed role admission", err)
-	}
-	return nil
-}
-
 func (e *Engine) nextAttemptID(stage string) string {
 	seq := atomic.AddUint64(&e.attemptSeq, 1)
 	ts := e.opts.Now().UTC().Format("20060102T150405.000000000Z")
@@ -476,93 +469,6 @@ func (e *Engine) collectCurrentInputs(taskDir string, st state.TaskState, cfg co
 		return state.Hashes{}, false, err
 	}
 	return cur, !clean, nil
-}
-
-func (e *Engine) ensureModelsAdmitted(ctx context.Context, taskDir string, st *state.TaskState, cfg config.Config, rebind bool) error {
-	isRebind := st.Models.Dev != nil && st.Models.Review != nil
-	// If already frozen and explicit rebind was not requested, verify backend CLI names still match.
-	if isRebind && !rebind {
-		if e.devProv.Name() != st.Models.Dev.CLI || e.revProv.Name() != st.Models.Review.CLI {
-			return newSafetyErr(CodeModelDrifted,
-				fmt.Sprintf("configured providers (%s/%s) differ from frozen task providers (%s/%s); use `fuga resume %s --rebind-models` to re-probe and rebind, or start a new task",
-					e.devProv.Name(), e.revProv.Name(), st.Models.Dev.CLI, st.Models.Review.CLI, st.TaskID),
-				provider.ErrModelIdentityDrifted)
-		}
-		return nil
-	}
-
-	repoDir := filepath.Join(taskDir, "repo")
-	oldDev := st.Models.Dev
-	oldRev := st.Models.Review
-
-	devID, err := e.runTrackedProbe(ctx, taskDir, st, cfg, provider.RoleDev, e.devProv, repoDir, cfg.DevProvider.Model)
-	if err != nil {
-		return err
-	}
-	revID, err := e.runTrackedProbe(ctx, taskDir, st, cfg, provider.RoleReview, e.revProv, repoDir, cfg.ReviewProvider.Model)
-	if err != nil {
-		return err
-	}
-
-	rejectEvent := "admission_rejected"
-	if isRebind {
-		rejectEvent = "rebind_rejected"
-	}
-
-	if strings.TrimSpace(devID.MetadataSource) == "" || strings.TrimSpace(devID.ActualModel) == "" ||
-		strings.TrimSpace(revID.MetadataSource) == "" || strings.TrimSpace(revID.ActualModel) == "" {
-		if !isRebind {
-			st.TaskStatus = state.TaskFailed
-		} else {
-			st.TaskStatus = state.TaskWaitingUser
-		}
-		_ = e.commitState(taskDir, st, rejectEvent, state.ReasonModelIdentityUnknown, "probe", "model identity unknown or missing trusted metadata")
-		return newSafetyErr(CodeModelUnknown,
-			fmt.Sprintf("model identity unknown during probe (dev=%q source=%q, review=%q source=%q)",
-				devID.ActualModel, devID.MetadataSource, revID.ActualModel, revID.MetadataSource),
-			provider.ErrUnknownModelIdentity)
-	}
-
-	if err := provider.AssertHeterogeneous(devID.ActualModel, revID.ActualModel); err != nil {
-		if !isRebind {
-			st.TaskStatus = state.TaskFailed
-		} else {
-			st.TaskStatus = state.TaskWaitingUser
-		}
-		identityReason := state.ReasonModelIdentityUnknown
-		if errors.Is(err, provider.ErrSameModelIdentity) {
-			identityReason = state.ReasonModelsNotDistinct
-		}
-		_ = e.commitState(taskDir, st, rejectEvent, identityReason, "probe", err.Error())
-		if errors.Is(err, provider.ErrSameModelIdentity) {
-			return newSafetyErr(CodeModelNotDistinct, "dev and review resolved to the same underlying model", err)
-		}
-		return newSafetyErr(CodeModelUnknown, "failed heterogeneous model check", err)
-	}
-
-	st.Models.Dev = &state.ModelBinding{
-		CLI:            devID.CLI,
-		Version:        devID.Version,
-		RequestedModel: devID.RequestedModel,
-		ActualModel:    devID.ActualModel,
-		MetadataSource: devID.MetadataSource,
-	}
-	st.Models.Review = &state.ModelBinding{
-		CLI:            revID.CLI,
-		Version:        revID.Version,
-		RequestedModel: revID.RequestedModel,
-		ActualModel:    revID.ActualModel,
-		MetadataSource: revID.MetadataSource,
-	}
-	if isRebind {
-		return e.commitState(taskDir, st, "models_rebound", state.ReasonModelsRebound, "probe",
-			fmt.Sprintf("rebound distinct models: dev=%s (%s) -> %s (%s), review=%s (%s) -> %s (%s)",
-				oldDev.ActualModel, oldDev.CLI, st.Models.Dev.ActualModel, st.Models.Dev.CLI,
-				oldRev.ActualModel, oldRev.CLI, st.Models.Review.ActualModel, st.Models.Review.CLI))
-	}
-	return e.commitState(taskDir, st, "models_admitted", state.ReasonModelsAdmitted, "probe",
-		fmt.Sprintf("frozen distinct models: dev=%s (%s), review=%s (%s)",
-			st.Models.Dev.ActualModel, st.Models.Dev.CLI, st.Models.Review.ActualModel, st.Models.Review.CLI))
 }
 
 type attemptPrep struct {
@@ -767,12 +673,12 @@ func (e *Engine) runTrackedProbe(
 	taskDir string,
 	st *state.TaskState,
 	cfg config.Config,
-	role provider.Role,
+	stage string,
 	prov provider.Provider,
 	repoDir string,
 	requestedModel string,
 ) (provider.ModelIdentity, error) {
-	stageLabel := "probe-" + string(role)
+	stageLabel := "probe-" + stage
 	attemptID, err := e.beginTrackedAttempt(taskDir, st, attemptPrep{
 		stage:              stageLabel,
 		consumeAgentBudget: true,

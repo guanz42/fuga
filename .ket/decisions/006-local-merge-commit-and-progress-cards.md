@@ -35,6 +35,7 @@ Fuga 在 ADR-005 采用 detached `git worktree` 隔离任务工作区，交付�
 2. **单任务主进度卡原地刷新 + 关键节点新卡强提醒**：
    - 引擎对 5 个主工作流阶段在持久化 `LAUNCHING` 时同步发射 `stage_started`，`Resume` 提交 `resume_started` 前置 `TaskStatus = RUNNING`，取消运行中任务发射 `task_cancelled`。
    - 常规进度事件（`models_admitted`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored`）通过飞书 `Im.Message.Patch` 原地刷新该任务的主进度卡（`ServeState.TaskProgressCards`）；全部阻塞、失败、等待确认、取消与完成事件新发强提醒告警卡并同步刷新主卡；过滤 `task_initialized` 并折叠同批冗余终态前事件。
+   - `local_committed` 和 `branch_committed` 默认单独提醒。飞书按钮已有同任务、同接收目标、同事件序号与提交 SHA 的成功回执时，只刷新主卡。没有回执、回执失败或进程中断时保留独立提醒。此例外不影响任务完成、阻塞与失败提醒。
    - 飞书建单登记发起会话（`ServeState.TaskNotifyChats`），任务通知优先回推发起会话，回退全局 `notify_chat_id`。
 3. **任务标题与执行 Agent/模型透明化**：
    - `TaskState` 持久化 `title`（留空自动取 `goal` 首行派生），在飞书、CLI、Web 与默认本地提交说明中统一透出。

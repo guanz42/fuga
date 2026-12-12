@@ -434,16 +434,7 @@ func BuildCardObject(n serve.Notification, actionNote string) map[string]any {
 	if strings.TrimSpace(actionNote) != "" || n.Stale {
 		return card
 	}
-	elements := card["elements"].([]map[string]any)
-	if actions := buildCardActions(n); len(actions) > 0 {
-		elements = append(elements, actionRow(actions...))
-	}
-	if n.TaskID != "" && len(n.Blocking) > 0 && n.TaskStatus != "RUNNING" {
-		elements = append(elements, map[string]any{"tag": "hr"}, buildIgnoreBlockingForm(n, nil))
-	} else if n.TaskID != "" && n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" && len(n.Blocking) == 0 {
-		elements = append(elements, map[string]any{"tag": "hr"}, buildDesignFeedbackForm(n, nil))
-	}
-	card["elements"] = elements
+	appendTaskActions(card, n, 0, nil, false)
 	return card
 }
 
@@ -453,6 +444,10 @@ func taskCardMarkdown(n serve.Notification) string {
 	b.WriteString("**" + escapeMarkdown(title) + "**\n")
 	if n.TaskID != "" {
 		fmt.Fprintf(&b, "任务 ID：`%s`\n", escapeMarkdown(n.TaskID))
+	}
+	if n.DeliveryBranch != "" {
+		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
+			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
 	}
 	if n.Stage != "" {
 		stageText := presentation.StageLabel(n.Stage)
@@ -482,10 +477,6 @@ func taskCardMarkdown(n serve.Notification) string {
 		b.WriteString("\n**设计方案概要**\n")
 		b.WriteString(escapeMarkdown(truncateRunesPreserveNewlines(n.DesignPreview, 650)))
 		b.WriteString("\n")
-	}
-	if n.DeliveryBranch != "" {
-		fmt.Fprintf(&b, "\n**本地提交**：分支 `%s`（`%s`，未 push）\n",
-			escapeMarkdown(n.DeliveryBranch), escapeMarkdown(shortCommitSHA(n.DeliveryCommitSHA)))
 	}
 	if len(n.Blocking) > 0 {
 		b.WriteString("\n**阻塞项**\n")
@@ -587,6 +578,9 @@ func blockingClaim(claim string) string {
 
 func formatModelLine(n serve.Notification) string {
 	var parts []string
+	if (n.Stage == state.StageDesign || n.Stage == state.StageDesignReview || n.IsDesignConfirm) && n.DesignModel != "" && n.DesignReviewModel != "" {
+		return "设计 " + n.DesignModel + " · 设计评审 " + n.DesignReviewModel
+	}
 	if n.DevModel != "" {
 		parts = append(parts, "开发 "+n.DevModel)
 	}
@@ -707,6 +701,16 @@ func buildIgnoreBlockingForm(n serve.Notification, extra map[string]string) map[
 	}
 }
 
+func designFeedbackControl(n serve.Notification, extra map[string]string) map[string]any {
+	if !n.DesignChat {
+		return buildDesignFeedbackForm(n, extra)
+	}
+	v := map[string]string{"task_id": n.TaskID, "transition_seq": strconv.FormatInt(n.TransitionSeq, 10)}
+	maps.Copy(v, extra)
+	v["fuga_action"] = "design_chat_start"
+	return actionRow(cardButton("讨论这版设计", v))
+}
+
 func buildDesignFeedbackForm(n serve.Notification, extra map[string]string) map[string]any {
 	feedbackInput := map[string]any{
 		"tag":         "input",
@@ -783,120 +787,6 @@ func truncateRunesPreserveNewlines(s string, maxRunes int) string {
 		return string(runes[:maxRunes])
 	}
 	return string(runes[:maxRunes-1]) + "…"
-}
-
-// buildCardActions builds interactive buttons matching docs/TECH_DESIGN.md §8.1, Q-009, and ADR-006.
-func buildCardActions(n serve.Notification) []map[string]any {
-	if n.TaskID == "" {
-		return nil
-	}
-	if n.TaskStatus == "RUNNING" {
-		if n.CanCancel {
-			return []map[string]any{buildCancelButton(n)}
-		}
-		return nil
-	}
-	seqStr := strconv.FormatInt(n.TransitionSeq, 10)
-	var actions []map[string]any
-
-	if n.TaskStatus == "WAITING_USER" || n.TaskStatus == "FAILED" {
-		resumeLabel := "恢复任务"
-		if n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" {
-			resumeLabel = "确认设计并进入开发"
-		}
-		actions = append(actions, map[string]any{
-			"tag":  "button",
-			"type": "primary",
-			"text": map[string]any{"tag": "plain_text", "content": resumeLabel},
-			"value": map[string]string{
-				"fuga_action":    "resume",
-				"task_id":        n.TaskID,
-				"transition_seq": seqStr,
-				"force":          "false",
-			},
-		})
-		if n.IsDesignConfirm && n.TaskStatus == "WAITING_USER" {
-			actions = append(actions, map[string]any{
-				"tag":  "button",
-				"type": "default",
-				"text": map[string]any{"tag": "plain_text", "content": "查看完整设计稿"},
-				"value": map[string]string{
-					"fuga_action":    "preview",
-					"kind":           "design",
-					"task_id":        n.TaskID,
-					"transition_seq": seqStr,
-				},
-			})
-		}
-	}
-
-	if n.CandidateAvailable {
-		cleanPass := n.TaskStatus == "COMPLETED" &&
-			(n.QualityStatus == "PASSED" || n.QualityStatus == "ACCEPTED_WITH_RISKS")
-		if cleanPass {
-			if n.DeliveryBranch == "" {
-				actions = append(actions, map[string]any{
-					"tag":  "button",
-					"type": "primary",
-					"text": map[string]any{"tag": "plain_text", "content": "本地合并提交"},
-					"value": map[string]string{
-						"fuga_action":    "commit_local",
-						"task_id":        n.TaskID,
-						"transition_seq": seqStr,
-						"mode":           "merge",
-					},
-					"confirm": map[string]any{
-						"title": map[string]any{"tag": "plain_text", "content": "确认本地合并提交？"},
-						"text":  map[string]any{"tag": "plain_text", "content": "将已校验补丁合入原仓库当前本地分支并执行 git commit（仅本地提交，不执行 push）。"},
-					},
-				})
-				actions = append(actions, map[string]any{
-					"tag":  "button",
-					"type": "default",
-					"text": map[string]any{"tag": "plain_text", "content": "新建本地分支"},
-					"value": map[string]string{
-						"fuga_action":    "commit_local",
-						"task_id":        n.TaskID,
-						"transition_seq": seqStr,
-						"mode":           "branch",
-					},
-					"confirm": map[string]any{
-						"title": map[string]any{"tag": "plain_text", "content": "确认新建本地分支？"},
-						"text":  map[string]any{"tag": "plain_text", "content": "将在原仓库零工作区触碰创建本地分支 fuga/" + n.TaskID + "（不执行 push）。"},
-					},
-				})
-			}
-			actions = append(actions, map[string]any{
-				"tag":  "button",
-				"type": "default",
-				"text": map[string]any{"tag": "plain_text", "content": "导出补丁"},
-				"value": map[string]string{
-					"fuga_action":    "export",
-					"task_id":        n.TaskID,
-					"transition_seq": seqStr,
-					"force":          "false",
-				},
-			})
-		} else {
-			actions = append(actions, map[string]any{
-				"tag":  "button",
-				"type": "danger",
-				"text": map[string]any{"tag": "plain_text", "content": "强制导出"},
-				"value": map[string]string{
-					"fuga_action":    "export",
-					"task_id":        n.TaskID,
-					"transition_seq": seqStr,
-					"force":          "true",
-				},
-				"confirm": map[string]any{
-					"title": map[string]any{"tag": "plain_text", "content": "确认强制导出候选？"},
-					"text":  map[string]any{"tag": "plain_text", "content": "强制导出将重建并校验 candidate.patch，交付报告会记录实际的任务状态与质量结论。"},
-				},
-			})
-		}
-	}
-
-	return actions
 }
 
 // headerColor picks a card header color reflecting task status severity.

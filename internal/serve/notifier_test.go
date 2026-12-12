@@ -335,3 +335,59 @@ func TestProgressNotifierSchemeACollapseAndRouting(t *testing.T) {
 			pn.sent[0].VerificationConclusion, pn.patched[1].n.VerificationConclusion)
 	}
 }
+
+func TestDeliveryReceiptAndRecovery(t *testing.T) {
+	root := setupRunsRoot(t)
+	path := filepath.Join(filepath.Dir(root), "serve-state.json")
+	st := mkState("task-n", "2026-12-01T10:00:00Z")
+	st.TaskStatus, st.QualityStatus = state.TaskCompleted, state.QualityPassed
+	st.Evidence.Delivery = &state.DeliveryEvidence{CommitSHA: "commit-1", Branch: "main"}
+	event := func(seq int64, name string) state.Event { return evFor(seq, name, st.TaskStatus, st.QualityStatus) }
+	dir := writeTask(t, root, st, event(1, "task_completed"))
+	pn := &fakeProgressNotifier{}
+	w := NewWatcher(root, path, time.Hour, nil, pn)
+	ctx := context.Background()
+	w.tick(ctx)
+	w.RegisterTaskChat(st.TaskID, "oc_a", "om_origin")
+	finish := w.BeginDelivery(st.TaskID, "oc_a", "ou_a")
+	appendEvent := func(seq int64, name string) {
+		t.Helper()
+		if err := state.AppendEvent(dir, event(seq, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendEvent(2, "local_committed")
+	w.tick(ctx)
+	if c, _ := w.CursorFor(st.TaskID); c.LastTransitionSeq != 1 || len(pn.sent) != 0 {
+		t.Fatal("advanced before the button response")
+	}
+	finish(2, "commit-1")
+	// A crash between returning the card and polling the delivery event must
+	// preserve both the receipt and the pending cursor.
+	w = NewWatcher(root, path, time.Hour, nil, pn)
+	if err := w.LoadCursor(); err != nil {
+		t.Fatal(err)
+	}
+	w.tick(ctx)
+	if len(pn.sent) != 0 || len(pn.patched) != 1 || pn.patched[0].msgID != "om_origin" {
+		t.Fatal("receipt must suppress only the extra alert")
+	}
+	for _, n := range []Notification{
+		{TaskID: st.TaskID, Event: "branch_committed", TransitionSeq: 2, DeliveryCommitSHA: "other", TargetChatID: "oc_a"},
+		{TaskID: st.TaskID, Event: "local_committed", TransitionSeq: 2, DeliveryCommitSHA: "commit-1", TargetChatID: "oc_b"},
+		{TaskID: st.TaskID, Event: "stage_failed", TransitionSeq: 2, DeliveryCommitSHA: "commit-1", TargetChatID: "oc_a"},
+	} {
+		if w.deliveryAcknowledged(n) {
+			t.Fatalf("overbroad receipt: %+v", n)
+		}
+	}
+	appendEvent(3, "branch_committed")
+	w.BeginDelivery(st.TaskID, "oc_b", "ou_b")(3, "commit-1")
+	appendEvent(4, "local_committed")
+	w.BeginDelivery(st.TaskID, "oc_a", "ou_a")(0, "")
+	appendEvent(5, "stage_failed")
+	w.tick(ctx)
+	if len(pn.sent) != 3 || pn.sent[0].Event != "branch_committed" || pn.sent[2].Event != "stage_failed" {
+		t.Fatalf("missing independent or failed delivery: %+v", pn.sent)
+	}
+}
