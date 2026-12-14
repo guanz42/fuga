@@ -42,8 +42,13 @@ type PiAdapter struct {
 }
 
 func init() {
-	Register("pi", func(role Role, cfg config.ProviderConfig) (Provider, error) {
-		return NewPiAdapter(role, cfg)
+	RegisterAdapter(AdapterSpec{
+		Name:         "pi",
+		Capabilities: config.MustLookupAgentSpec("pi").Capabilities,
+		Factory: func(role Role, cfg config.ProviderConfig) (Provider, error) {
+			return NewPiAdapter(role, cfg)
+		},
+		Discussion: runPiDiscussion,
 	})
 }
 
@@ -133,12 +138,7 @@ func splitToolList(raw string) []string {
 func (p *PiAdapter) Name() string { return "pi" }
 
 func (p *PiAdapter) Capabilities() RoleCapabilities {
-	return RoleCapabilities{
-		CanWriteWorkspace:    true,
-		CanReadOnlyReview:    true,
-		SupportsMaxBudgetUSD: false,
-		SupportsEffort:       true,
-	}
+	return config.MustLookupAgentSpec("pi").Capabilities
 }
 
 // Probe validates CLI version and runs a stateless read-only JSON invocation to extract trusted model metadata.

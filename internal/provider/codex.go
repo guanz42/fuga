@@ -30,8 +30,13 @@ type CodexAdapter struct {
 }
 
 func init() {
-	Register("codex", func(role Role, cfg config.ProviderConfig) (Provider, error) {
-		return NewCodexAdapter(role, cfg)
+	RegisterAdapter(AdapterSpec{
+		Name:         "codex",
+		Capabilities: config.MustLookupAgentSpec("codex").Capabilities,
+		Factory: func(role Role, cfg config.ProviderConfig) (Provider, error) {
+			return NewCodexAdapter(role, cfg)
+		},
+		Discussion: runCodexDiscussion,
 	})
 }
 
@@ -77,12 +82,7 @@ func newCodexAdapterWithBinary(binary string, role Role, cfg config.ProviderConf
 func (c *CodexAdapter) Name() string { return "codex" }
 
 func (c *CodexAdapter) Capabilities() RoleCapabilities {
-	return RoleCapabilities{
-		CanWriteWorkspace:    true,
-		CanReadOnlyReview:    true,
-		SupportsMaxBudgetUSD: false,
-		SupportsEffort:       true,
-	}
+	return config.MustLookupAgentSpec("codex").Capabilities
 }
 
 // Probe checks CLI version admission and runs a read-only codex exec invocation to extract trusted model metadata.

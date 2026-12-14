@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,12 +23,9 @@ const (
 )
 
 // RoleCapabilities declares the verified execution boundaries supported by a provider adapter.
-type RoleCapabilities struct {
-	CanWriteWorkspace    bool
-	CanReadOnlyReview    bool
-	SupportsMaxBudgetUSD bool
-	SupportsEffort       bool
-}
+// Aliased to config.AgentCapabilities so configuration validation and runtime admission share
+// a single source of truth.
+type RoleCapabilities = config.AgentCapabilities
 
 // AttemptBudget carries provider-agnostic per-attempt guardrails and reasoning effort.
 // Adapters map supported fields to native CLI flags and leave unsupported fields to engine guards.
@@ -101,31 +99,71 @@ type Provider interface {
 // Factory constructs a Provider for a specific role and provider config.
 type Factory func(role Role, cfg config.ProviderConfig) (Provider, error)
 
+// DiscussionRunner executes a restricted, tool-free discussion or design Q&A call.
+// It returns the result, whether the subprocess group is confirmed cleared, and any error.
+type DiscussionRunner func(ctx context.Context, cfg config.DiscussionProviderConfig, req RunRequest) (RunResult, bool, error)
+
+// AdapterSpec bundles all declared capabilities and runtime constructors for a Coding Agent CLI.
+type AdapterSpec struct {
+	Name         string
+	Capabilities RoleCapabilities
+	Factory      Factory
+	Discussion   DiscussionRunner
+}
+
 // Admission errors returned when backend selection, capability, version, or permission checks fail.
 var (
-	ErrUnknownProvider    = errors.New("unknown provider cli")
-	ErrRoleNotSupported   = errors.New("provider does not support requested role")
-	ErrUnsafePermissions  = errors.New("unsafe or unverified provider permissions")
-	ErrUnsupportedVersion = errors.New("unsupported provider cli version")
+	ErrUnknownProvider        = errors.New("unknown provider cli")
+	ErrRoleNotSupported       = errors.New("provider does not support requested role")
+	ErrDiscussionNotSupported = errors.New("provider does not support restricted discussion")
+	ErrUnsafePermissions      = errors.New("unsafe or unverified provider permissions")
+	ErrUnsupportedVersion     = errors.New("unsupported provider cli version")
 )
 
 var (
 	registryMu sync.RWMutex
-	registry   = map[string]Factory{}
+	registry   = map[string]AdapterSpec{}
 )
 
-// Register registers a provider factory under a normalized lowercase CLI name.
-func Register(name string, f Factory) {
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" || f == nil {
-		panic("provider.Register: name and factory must be non-empty")
+// RegisterAdapter registers a Coding Agent CLI adapter along with its capabilities and optional
+// restricted discussion runner.
+func RegisterAdapter(spec AdapterSpec) {
+	key := strings.ToLower(strings.TrimSpace(spec.Name))
+	if key == "" || spec.Factory == nil {
+		panic("provider.RegisterAdapter: name and factory must be non-empty")
 	}
+	if spec.Capabilities.CanRestrictedDiscussion && spec.Discussion == nil {
+		panic(fmt.Sprintf("provider.RegisterAdapter(%q): CanRestrictedDiscussion requires a Discussion runner", key))
+	}
+	if spec.Discussion != nil && !spec.Capabilities.CanRestrictedDiscussion {
+		panic(fmt.Sprintf("provider.RegisterAdapter(%q): Discussion runner requires CanRestrictedDiscussion=true", key))
+	}
+	spec.Name = key
 	registryMu.Lock()
 	defer registryMu.Unlock()
-	registry[key] = f
+	registry[key] = spec
 }
 
-// RegisteredNames returns all registered provider CLI names.
+// Register registers a workflow-only provider factory under a normalized lowercase CLI name.
+func Register(name string, f Factory) {
+	RegisterAdapter(AdapterSpec{Name: name, Factory: f})
+}
+
+func lookupAdapter(name string) (AdapterSpec, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	spec, ok := registry[key]
+	return spec, ok
+}
+
+// LookupCapabilities returns the registered capability set for a provider CLI.
+func LookupCapabilities(name string) (RoleCapabilities, bool) {
+	spec, ok := lookupAdapter(name)
+	return spec.Capabilities, ok
+}
+
+// RegisteredNames returns all registered provider CLI names in sorted order.
 func RegisteredNames() []string {
 	registryMu.RLock()
 	defer registryMu.RUnlock()
@@ -133,6 +171,21 @@ func RegisteredNames() []string {
 	for k := range registry {
 		names = append(names, k)
 	}
+	sort.Strings(names)
+	return names
+}
+
+// RegisteredDiscussionNames returns all registered provider CLIs supporting restricted discussion.
+func RegisteredDiscussionNames() []string {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	var names []string
+	for k, spec := range registry {
+		if spec.Capabilities.CanRestrictedDiscussion && spec.Discussion != nil {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
 	return names
 }
 
@@ -146,14 +199,12 @@ func NewFromConfig(role Role, cfg config.ProviderConfig) (Provider, error) {
 		return nil, fmt.Errorf("%w: cli name is empty", ErrUnknownProvider)
 	}
 
-	registryMu.RLock()
-	factory, ok := registry[key]
-	registryMu.RUnlock()
+	spec, ok := lookupAdapter(key)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, cfg.CLI)
 	}
 
-	p, err := factory(role, cfg)
+	p, err := spec.Factory(role, cfg)
 	if err != nil {
 		return nil, err
 	}

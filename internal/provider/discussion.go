@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,18 +18,20 @@ import (
 // The restricted invocation is verified against CLI flags and runtime metadata.
 var minDiscussionCodexVersion = semver{major: 0, minor: 174, patch: 0}
 
-// RunDiscussion only uses adapters with a restricted discussion mode.
+// RunDiscussion dispatches to a registered adapter that declares restricted discussion support.
 func RunDiscussion(ctx context.Context, cfg config.DiscussionProviderConfig, req RunRequest) (RunResult, bool, error) {
-	switch cfg.CLI {
-	case "codex":
-		return runCodexDiscussion(ctx, cfg, req)
-	case "pi":
-		return runPiDiscussion(ctx, cfg, req)
-	case "claude":
-		return runClaudeDiscussion(ctx, cfg, req)
-	default:
-		return RunResult{}, true, errors.New("unsupported discussion agent")
+	key := strings.ToLower(strings.TrimSpace(cfg.CLI))
+	if key == "" {
+		return RunResult{}, true, fmt.Errorf("%w: cli name is empty", ErrUnknownProvider)
 	}
+	spec, ok := lookupAdapter(key)
+	if !ok {
+		return RunResult{}, true, fmt.Errorf("%w: %q", ErrUnknownProvider, cfg.CLI)
+	}
+	if !spec.Capabilities.CanRestrictedDiscussion || spec.Discussion == nil {
+		return RunResult{}, true, fmt.Errorf("%w: %q", ErrDiscussionNotSupported, cfg.CLI)
+	}
+	return spec.Discussion(ctx, cfg, req)
 }
 
 func runCodexDiscussion(ctx context.Context, cfg config.DiscussionProviderConfig, req RunRequest) (RunResult, bool, error) {

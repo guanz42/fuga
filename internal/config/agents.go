@@ -118,8 +118,8 @@ func (c *Config) decodeAgents(data []byte) error {
 			if strings.EqualFold(p.CLI, strings.TrimSpace(trusted.CLI)) {
 				p.Command = trusted.Command
 			}
-			if p.Provider != "" && p.CLI != "dsh" && (p.CLI != "pi" || p.Model == "") {
-				return fmt.Errorf("%s.provider requires dsh or pi with an explicit model", stage)
+			if err := ValidateProviderUpstream(stage, p); err != nil {
+				return err
 			}
 			if err := validateProviderBudget(stage, p); err != nil {
 				return err

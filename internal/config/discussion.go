@@ -39,32 +39,33 @@ func (d DiscussionConfig) WithDefaults() DiscussionConfig {
 	p.Model = strings.TrimSpace(p.Model)
 	p.Effort = strings.ToLower(strings.TrimSpace(p.Effort))
 	if p.CLI == "" {
-		p.CLI = "codex"
+		p.CLI = defaultDiscussionCLI
 	}
-	if p.CLI == "codex" {
+	if spec, ok := LookupAgentSpec(p.CLI); ok {
 		if p.Model == "" {
-			p.Model = "gpt-6.3-astra"
+			p.Model = spec.DiscussionDefaults.Model
 		}
 		if p.Effort == "" {
-			p.Effort = "high"
+			p.Effort = spec.DiscussionDefaults.Effort
 		}
 	}
 	return d
 }
 
+const defaultDiscussionCLI = "codex"
+
 func (d DiscussionConfig) validate(repos map[string]string) error {
 	d = d.WithDefaults()
-	if d.Provider.Provider != "" && d.Provider.CLI != "pi" {
-		return fmt.Errorf("discussion provider upstream requires pi")
+	spec, ok := LookupAgentSpec(d.Provider.CLI)
+	if !ok || !spec.Capabilities.CanRestrictedDiscussion {
+		return fmt.Errorf("remote.feishu.discussion.provider.cli %q is not a supported discussion agent (supported: %s)", d.Provider.CLI, strings.Join(SupportedDiscussionAgents(), ", "))
 	}
-	switch d.Provider.CLI {
-	case "codex", "claude":
-	case "pi":
-		if _, _, err := d.Provider.PiTarget(); err != nil {
+	if spec.ValidateDiscussion != nil {
+		if err := spec.ValidateDiscussion(d.Provider); err != nil {
 			return err
 		}
-	default:
-		return fmt.Errorf("remote.feishu.discussion.provider.cli %q must be codex, claude or pi", d.Provider.CLI)
+	} else if d.Provider.Provider != "" {
+		return fmt.Errorf("discussion provider upstream is not supported by %s", spec.Name)
 	}
 	if d.Provider.Effort != "" && !validEffortLevels[d.Provider.Effort] {
 		return fmt.Errorf("remote.feishu.discussion.provider.effort %q must be low, medium, or high", d.Provider.Effort)

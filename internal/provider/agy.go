@@ -32,8 +32,12 @@ type AgyAdapter struct {
 }
 
 func init() {
-	Register("agy", func(role Role, cfg config.ProviderConfig) (Provider, error) {
-		return NewAgyAdapter(role, cfg)
+	RegisterAdapter(AdapterSpec{
+		Name:         "agy",
+		Capabilities: config.MustLookupAgentSpec("agy").Capabilities,
+		Factory: func(role Role, cfg config.ProviderConfig) (Provider, error) {
+			return NewAgyAdapter(role, cfg)
+		},
 	})
 }
 
@@ -87,12 +91,7 @@ func newAgyAdapterWithCommand(binary string, prefixArgs []string, role Role, cfg
 func (a *AgyAdapter) Name() string { return "agy" }
 
 func (a *AgyAdapter) Capabilities() RoleCapabilities {
-	return RoleCapabilities{
-		CanWriteWorkspace:    true,
-		CanReadOnlyReview:    true,
-		SupportsMaxBudgetUSD: false,
-		SupportsEffort:       true,
-	}
+	return config.MustLookupAgentSpec("agy").Capabilities
 }
 
 // Probe validates CLI version and runs a read-only plan invocation to extract trusted model metadata

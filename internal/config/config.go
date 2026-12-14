@@ -356,6 +356,7 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 		return nil
 	}
 
+	prevDevCLI := cfg.DevProvider.CLI
 	prevRevCLI := cfg.ReviewProvider.CLI
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -366,13 +367,39 @@ func mergeJSONFile(cfg *Config, path string, allowRemote bool) error {
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return fmt.Errorf("parse config %s: unexpected trailing content", path)
 	}
-	if strings.EqualFold(strings.TrimSpace(prevRevCLI), "claude") &&
-		!strings.EqualFold(strings.TrimSpace(cfg.ReviewProvider.CLI), "claude") &&
-		cfg.ReviewProvider.DisallowedTools == defaultClaudeDisallowedTools &&
-		!jsonHasNestedKey(data, "review_provider", "disallowed_tools") {
-		cfg.ReviewProvider.DisallowedTools = ""
-	}
+	resetChangedProviderFields(prevDevCLI, &cfg.DevProvider, data, "dev_provider")
+	resetChangedProviderFields(prevRevCLI, &cfg.ReviewProvider, data, "review_provider")
 	return nil
+}
+
+// resetChangedProviderFields clears CLI-specific transport, model, executable, and permission
+// fields inherited from a previous adapter whenever CLI changes and the incoming file did not
+// explicitly set those fields.
+func resetChangedProviderFields(prevCLI string, dst *ProviderConfig, data []byte, section string) {
+	if strings.EqualFold(strings.TrimSpace(prevCLI), strings.TrimSpace(dst.CLI)) {
+		return
+	}
+	if !jsonHasNestedKey(data, section, "command") {
+		dst.Command = nil
+	}
+	if !jsonHasNestedKey(data, section, "provider") {
+		dst.Provider = ""
+	}
+	if !jsonHasNestedKey(data, section, "model") {
+		dst.Model = ""
+	}
+	if !jsonHasNestedKey(data, section, "sandbox") {
+		dst.Sandbox = ""
+	}
+	if !jsonHasNestedKey(data, section, "mode") {
+		dst.Mode = ""
+	}
+	if !jsonHasNestedKey(data, section, "allowed_tools") {
+		dst.AllowedTools = ""
+	}
+	if !jsonHasNestedKey(data, section, "disallowed_tools") {
+		dst.DisallowedTools = ""
+	}
 }
 
 func jsonHasNestedKey(data []byte, section, field string) bool {
@@ -414,10 +441,14 @@ type partialProviderView struct {
 
 func (p partialProviderView) mergeInto(dst *ProviderConfig) {
 	if p.CLI != nil {
-		if strings.EqualFold(strings.TrimSpace(dst.CLI), "claude") &&
-			!strings.EqualFold(strings.TrimSpace(*p.CLI), "claude") &&
-			p.DisallowedTools == nil &&
-			dst.DisallowedTools == defaultClaudeDisallowedTools {
+		if !strings.EqualFold(strings.TrimSpace(dst.CLI), strings.TrimSpace(*p.CLI)) {
+			// Changing CLI must never inherit another adapter's executable, upstream, model, or tool/sandbox flags.
+			dst.Command = nil
+			dst.Provider = ""
+			dst.Model = ""
+			dst.Sandbox = ""
+			dst.Mode = ""
+			dst.AllowedTools = ""
 			dst.DisallowedTools = ""
 		}
 		dst.CLI = *p.CLI
@@ -515,7 +546,13 @@ func (c Config) Validate() error {
 	if err := validateProviderBudget("dev_provider", c.DevProvider); err != nil {
 		return err
 	}
+	if err := ValidateProviderUpstream("dev_provider", c.DevProvider); err != nil {
+		return err
+	}
 	if err := validateProviderBudget("review_provider", c.ReviewProvider); err != nil {
+		return err
+	}
+	if err := ValidateProviderUpstream("review_provider", c.ReviewProvider); err != nil {
 		return err
 	}
 	if c.TestEvidenceRegex != "" {

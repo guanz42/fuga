@@ -430,3 +430,102 @@ func TestParseClaudeStructuredOutputEnvelope(t *testing.T) {
 		t.Fatalf("actualModel = %q, want claude-sonnet-4-6", parsed.actualModel)
 	}
 }
+
+type stubDynamicProvider struct {
+	name string
+	caps RoleCapabilities
+}
+
+func (s stubDynamicProvider) Name() string                                            { return s.name }
+func (s stubDynamicProvider) Capabilities() RoleCapabilities                          { return s.caps }
+func (s stubDynamicProvider) Probe(context.Context, ProbeRequest) (ModelIdentity, error) { return ModelIdentity{}, nil }
+func (s stubDynamicProvider) Run(context.Context, RunRequest) (RunResult, error)      { return RunResult{}, nil }
+
+func TestAgentSpecsMatchRegisteredAdaptersAndDynamicRegistration(t *testing.T) {
+	wantNames := config.RegisteredAgentNames()
+	gotNames := RegisteredNames()
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("RegisteredNames=%v, want config.RegisteredAgentNames=%v", gotNames, wantNames)
+	}
+
+	wantDisc := config.SupportedDiscussionAgents()
+	gotDisc := RegisteredDiscussionNames()
+	if !slices.Equal(gotDisc, wantDisc) {
+		t.Fatalf("RegisteredDiscussionNames=%v, want config.SupportedDiscussionAgents=%v", gotDisc, wantDisc)
+	}
+
+	for _, name := range wantNames {
+		spec := config.MustLookupAgentSpec(name)
+		caps, ok := LookupCapabilities(name)
+		if !ok || caps != spec.Capabilities {
+			t.Fatalf("adapter %q capabilities mismatch: registry=%+v spec=%+v", name, caps, spec.Capabilities)
+		}
+		if caps.CanWriteWorkspace {
+			p, err := NewFromConfig(RoleDev, config.ProviderConfig{CLI: name})
+			if err != nil {
+				t.Fatalf("NewFromConfig(RoleDev, %q): %v", name, err)
+			}
+			if p.Capabilities() != caps {
+				t.Fatalf("adapter %q dev Capabilities()=%+v, want %+v", name, p.Capabilities(), caps)
+			}
+		} else {
+			if _, err := NewFromConfig(RoleDev, config.ProviderConfig{CLI: name}); !errors.Is(err, ErrRoleNotSupported) {
+				t.Fatalf("adapter %q without CanWriteWorkspace should reject RoleDev, got %v", name, err)
+			}
+		}
+		if caps.CanReadOnlyReview {
+			p, err := NewFromConfig(RoleReview, config.ProviderConfig{CLI: name})
+			if err != nil {
+				t.Fatalf("NewFromConfig(RoleReview, %q): %v", name, err)
+			}
+			if p.Capabilities() != caps {
+				t.Fatalf("adapter %q review Capabilities()=%+v, want %+v", name, p.Capabilities(), caps)
+			}
+		}
+		if !caps.CanRestrictedDiscussion {
+			if _, cleared, err := RunDiscussion(context.Background(), config.DiscussionProviderConfig{CLI: name}, RunRequest{}); !cleared || !errors.Is(err, ErrDiscussionNotSupported) {
+				t.Fatalf("RunDiscussion(%q) = cleared=%v err=%v, want ErrDiscussionNotSupported", name, cleared, err)
+			}
+		}
+	}
+
+	if _, cleared, err := RunDiscussion(context.Background(), config.DiscussionProviderConfig{CLI: "nonexistent-cli"}, RunRequest{}); !cleared || !errors.Is(err, ErrUnknownProvider) {
+		t.Fatalf("RunDiscussion(unknown) = cleared=%v err=%v, want ErrUnknownProvider", cleared, err)
+	}
+
+	// Registering a new adapter via RegisterAdapter automatically wires both workflow and discussion dispatch.
+	const dynName = "mock-unified-agent"
+	dynCaps := RoleCapabilities{
+		CanWriteWorkspace:       true,
+		CanReadOnlyReview:       true,
+		CanRestrictedDiscussion: true,
+		SupportsOutputSchema:    true,
+	}
+	RegisterAdapter(AdapterSpec{
+		Name:         dynName,
+		Capabilities: dynCaps,
+		Factory: func(role Role, cfg config.ProviderConfig) (Provider, error) {
+			return stubDynamicProvider{name: dynName, caps: dynCaps}, nil
+		},
+		Discussion: func(ctx context.Context, cfg config.DiscussionProviderConfig, req RunRequest) (RunResult, bool, error) {
+			return RunResult{
+				Identity:   ModelIdentity{CLI: dynName, ActualModel: "mock-m1", MetadataSource: "stub"},
+				OutputText: `{"reply":"ok"}`,
+			}, true, nil
+		},
+	})
+	t.Cleanup(func() {
+		registryMu.Lock()
+		delete(registry, dynName)
+		registryMu.Unlock()
+	})
+
+	p, err := NewFromConfig(RoleDev, config.ProviderConfig{CLI: dynName})
+	if err != nil || !p.Capabilities().SupportsOutputSchema || !p.Capabilities().CanRestrictedDiscussion {
+		t.Fatalf("dynamic NewFromConfig failed: p=%+v err=%v", p, err)
+	}
+	res, cleared, err := RunDiscussion(context.Background(), config.DiscussionProviderConfig{CLI: dynName}, RunRequest{})
+	if err != nil || !cleared || res.Identity.CLI != dynName || res.OutputText != `{"reply":"ok"}` {
+		t.Fatalf("dynamic RunDiscussion failed: res=%+v cleared=%v err=%v", res, cleared, err)
+	}
+}

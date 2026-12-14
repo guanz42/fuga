@@ -33,8 +33,13 @@ type ClaudeReadOnlyAdapter struct {
 }
 
 func init() {
-	Register("claude", func(role Role, cfg config.ProviderConfig) (Provider, error) {
-		return NewClaudeReadOnlyAdapter(role, cfg)
+	RegisterAdapter(AdapterSpec{
+		Name:         "claude",
+		Capabilities: config.MustLookupAgentSpec("claude").Capabilities,
+		Factory: func(role Role, cfg config.ProviderConfig) (Provider, error) {
+			return NewClaudeReadOnlyAdapter(role, cfg)
+		},
+		Discussion: runClaudeDiscussion,
 	})
 }
 
@@ -92,12 +97,7 @@ func validateClaudeDisallowedTools(raw string) error {
 func (c *ClaudeReadOnlyAdapter) Name() string { return "claude" }
 
 func (c *ClaudeReadOnlyAdapter) Capabilities() RoleCapabilities {
-	return RoleCapabilities{
-		CanWriteWorkspace:    false,
-		CanReadOnlyReview:    true,
-		SupportsMaxBudgetUSD: true,
-		SupportsEffort:       true,
-	}
+	return config.MustLookupAgentSpec("claude").Capabilities
 }
 
 // Probe validates CLI version and runs a read-only JSON-output invocation to obtain trusted modelUsage metadata.

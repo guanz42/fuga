@@ -35,8 +35,12 @@ type DshAdapter struct {
 }
 
 func init() {
-	Register("dsh", func(role Role, cfg config.ProviderConfig) (Provider, error) {
-		return NewDshAdapter(role, cfg)
+	RegisterAdapter(AdapterSpec{
+		Name:         "dsh",
+		Capabilities: config.MustLookupAgentSpec("dsh").Capabilities,
+		Factory: func(role Role, cfg config.ProviderConfig) (Provider, error) {
+			return NewDshAdapter(role, cfg)
+		},
 	})
 }
 
@@ -112,12 +116,7 @@ func newDshAdapterWithCommand(binary string, prefixArgs []string, dshHome string
 func (d *DshAdapter) Name() string { return "dsh" }
 
 func (d *DshAdapter) Capabilities() RoleCapabilities {
-	return RoleCapabilities{
-		CanWriteWorkspace:    true,
-		CanReadOnlyReview:    true,
-		SupportsMaxBudgetUSD: false,
-		SupportsEffort:       false,
-	}
+	return config.MustLookupAgentSpec("dsh").Capabilities
 }
 
 // Probe validates CLI version and runs a read-only headless invocation, then resolves the
