@@ -351,7 +351,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
   - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`）。直接建单的任务通知优先回推发起会话，其次使用全局 `notify_chat_id`。经需求讨论建立的任务只向经复核的原会话投递。
 - **工程验证结论**：`status` 从同一份 `TaskDetail` 读取质量和验证结论。验证证据必须与当前检查点、验证命令哈希及证据规则哈希匹配。验证进程正在启动或运行时显示进行中。当前验证取消记录与状态序号匹配时显示已取消。验证前工作区不一致由事件诊断说明，只有状态快照的 `status` 在无验证证据时显示「暂无当前验证结论」。
   - Watcher 优先采用事件明确记录的验证结果，再读取任务 ID 和非零 `transition_seq` 均匹配的状态。历史事件仅凭自身事实显示结论。无原因码的旧 `test/stage_completed`，以及事件本身为 `delivery/task_completed`、任务已完成且质量通过或接受风险的记录，可显示验证通过。无法判定时显示「暂无该事件的验证结论」。
-  - 主进度卡与告警共用诊断。验证事件的未知原因码按事件类型回退到固定文案，原始摘要按 ADR-006 截断后另行显示。仅展示固定诊断的例外见 [ADR-007 草案](../.ket/decisions/007-feishu-verification-conclusion-only.md)及 [Q-010](../.ket/questions/Q-010.md)。
+  - 主进度卡与告警共用诊断。验证事件的未知原因码按事件类型回退到固定文案，且遵循 [ADR-007](../.ket/decisions/007-feishu-verification-conclusion-only.md)（[Q-010](../.ket/questions/Q-010.md)）仅展示固定中文诊断，不读取或追加原始 `Summary`；非验证事件继续按 ADR-006 截断后另行显示 `Summary`。
   - 完成卡和强制导出卡在操作按钮前显示质量与验证结论。控制台链接不可用时提示在任务所在主机查阅证据。导出或本地提交回刷采用操作返回的状态计算验证结论。
 - **按钮渲染矩阵（Card JSON 1.0 `action` 组件）**：
 

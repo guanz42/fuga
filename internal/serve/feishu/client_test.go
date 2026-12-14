@@ -599,15 +599,25 @@ func TestCardDiagnosticAndSummary(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// ADR-006 requires a bounded, escaped excerpt while Q-010 is open.
 			tt.n.Summary = "diff <workspace>" + strings.Repeat("长", 400) + "OUTSIDE_LIMIT"
+			isVerif := tt.n.IsVerificationEvent()
 			for mode, render := range renderers {
 				card := render(tt.n, "")
 				elements := card["elements"].([]map[string]any)
 				body := elements[0]["text"].(map[string]any)["content"].(string)
-				if !strings.Contains(body, tt.want) || !strings.Contains(body, `diff \<workspace\>`) ||
-					strings.Contains(body, "OUTSIDE_LIMIT") || strings.Count(body, "diff ") != 1 {
-					t.Errorf("%s did not render the fixed diagnosis and bounded excerpt: %q", mode, body)
+				if !strings.Contains(body, tt.want) {
+					t.Errorf("%s missing expected diagnosis %q: %q", mode, tt.want, body)
+				}
+				if isVerif {
+					// ADR-007: verification events render only the fixed diagnosis and omit raw Summary.
+					if strings.Contains(body, "diff") || strings.Contains(body, "workspace") || strings.Contains(body, "OUTSIDE_LIMIT") || strings.Contains(body, "详情：") {
+						t.Errorf("%s leaked raw summary on verification event: %q", mode, body)
+					}
+				} else {
+					// ADR-006: non-verification events retain a bounded, escaped Summary excerpt.
+					if !strings.Contains(body, `diff \<workspace\>`) || strings.Contains(body, "OUTSIDE_LIMIT") || strings.Count(body, "diff ") != 1 {
+						t.Errorf("%s did not render bounded excerpt for non-verification event: %q", mode, body)
+					}
 				}
 				if tt.n.VerificationHistorical && !strings.Contains(body, "暂无该事件的验证结论") {
 					t.Errorf("%s missing the historical fallback: %q", mode, body)

@@ -537,7 +537,11 @@ func appendDiagnosticAndSummary(b *strings.Builder, n serve.Notification) {
 		b.WriteString("\n" + escapeMarkdown(diagnosis) + "\n")
 	}
 
-	// ADR-006 requires a bounded excerpt until the Q-010 exception is approved.
+	// ADR-007: verification events display only the fixed Chinese diagnosis without raw Summary details.
+	if n.IsVerificationEvent() {
+		return
+	}
+
 	if raw := strings.TrimSpace(n.Summary); raw != "" && raw != diagnosis {
 		prefix := ""
 		if diagnosis != "" {

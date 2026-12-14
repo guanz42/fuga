@@ -4,9 +4,9 @@
 
 # Fuga（赋格）
 
-面向个人软件工程师的本地轻量多 Agent 研发协作与质量闭环 CLI（Go 单二进制，核心包零第三方依赖）。
+面向个人软件工程师的本地轻量多 Agent 研发协作与质量闭环 CLI（Go 单二进制，核心业务包零第三方依赖，仅适配层按 ADR-004 克制引入飞书官方 SDK）。
 
-在原仓库外部的独立隔离副本中，按固定顺序文件契约完成「设计/设计评审 → 代码实现 → 异构独立代码评审 → 同快照工程验证 → Tree SHA 完整补丁交付」；核心引擎解耦于终端交互，可选通过 `fuga serve` 提供本机/局域网 Web 控制台与飞书长连接双向通知及受控遥控（`resume` / `ignore` / `export` 与状态感知交互卡片按钮）。首版默认接入 Codex（开发/设计）与 Claude Code（只读评审），以运行期实际底层模型核对异构，全程保留人工架构决策权与最终合入权。
+在原仓库外部的独立 detached `git worktree` 中，按固定顺序文件契约完成「需求讨论（可选）→ 设计/异构设计评审与设计问答 → 代码实现 → 异构独立代码评审 → 同快照工程验证 → Tree SHA 补丁校验与受控本地合入（严禁 `git push`）」。核心引擎解耦于终端交互，可选通过 `fuga serve` 提供本机/局域网 Web 控制台与飞书自建应用长连接双向通知、单聊需求讨论/设计问答及受控卡片遥控。内置 `codex`、`claude`、`agy`、`pi`、`dsh` 五大原生 CLI 适配器，支持通过 `~/.fuga/agents.json`（`fuga agents init`）为六个阶段独立配置 Agent 与模型，并以运行期可信元数据核对异构，全程保留人工架构决策权与最终合入权。
 
 ## 快速开始
 
@@ -25,6 +25,7 @@ go build -o ./bin/fuga ./cmd/fuga
 ## 文档导航
 
 - **用户使用手册**（安装、配置、只读钩子、CLI 命令、Web/飞书远程控制与 `launchd` 托管）：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- **飞书交互与任务生命周期**（菜单、单聊需求讨论、设计问答与版本化卡片分工）：[docs/FEISHU_INTERACTION.md](docs/FEISHU_INTERACTION.md)
 - **需求基线**（产品定位、工作流、文件契约、功能与验收标准）：[docs/PRD.md](docs/PRD.md)
 - **技术方案**（Go 架构、包契约、后端与进程组、状态算法、远程服务与安全模型）：[docs/TECH_DESIGN.md](docs/TECH_DESIGN.md)
 - **品牌设计规范**（标志、色彩、状态语义与文案规则）：[docs/brand/BRAND.md](docs/brand/BRAND.md)
@@ -38,18 +39,19 @@ go build -o ./bin/fuga ./cmd/fuga
 
 ```text
 assets/brand/     # Fuga 标志的浅底、深底、单色与徽章版本
-cmd/fuga/         # 薄 CLI 入口（init / run / resume / ignore / status / list / prune / export / serve / version）
+cmd/fuga/         # 薄 CLI 入口（agents init / init / run / resume / ignore / status / list / prune / export / commit / serve / version）
 internal/
-  config/         # 配置合并、hooks 校验、runs_root 安全检查与全局远程配置隔离
-  state/          # TaskState、原子落盘、events.jsonl、安全恢复与质量状态纯函数
-  gitops/         # detached worktree 隔离与清理、checkpoint commit、防篡改、Tree SHA 补丁验证
-  provider/       # Codex / Claude CLI 适配、Setpgid 进程组控制、异构模型核对
-  validator/      # findings.json / design-review.json 强类型与源码行号校验
-  prompt/         # 5 个阶段固定 Prompt 模板
-  engine/         # 无终端耦合核心编排引擎、只读钩子与任务清理（CLI 与 serve 唯一入口）
+  config/         # 全局/项目配置合并、agents.json 六阶段路由、声明式 AgentSpec 注册表、hooks 与安全校验
+  state/          # TaskState、原子落盘、events.jsonl、结构化原因码、安全恢复与质量状态纯函数
+  gitops/         # detached worktree 隔离与清理、checkpoint commit、防篡改、Tree SHA 校验与受控本地合入
+  provider/       # 统一 AdapterSpec 注册表、codex/claude/agy/pi/dsh 原生流式适配、受限讨论适配、Setpgid 进程组与异构核对
+  validator/      # findings.json / design-review.json 强类型 Schema 与源码行号校验
+  prompt/         # 研发 5 阶段与需求讨论/设计问答固定 Prompt 模板
+  engine/         # 无终端耦合核心编排引擎、只读钩子、测试证据解析、受控本地交付与终态清理（CLI 与 serve 唯一入口）
   report/         # delivery.md 渲染与状态输出
-  serve/          # Web 控制台、SSE 时间线、逻辑游标轮询、受控遥控写入口与优雅停机
-  serve/feishu/   # 飞书自建应用 WebSocket 长连接、交互卡片按钮与白名单 Fail-Closed 指令解析
-docs/             # 用户手册（USER_GUIDE.md）、需求基线（PRD.md）、技术方案（TECH_DESIGN.md）与品牌规范（brand/BRAND.md）
+  presentation/   # 统一简体中文状态、阶段与结构化原因码语义标签
+  serve/          # Web 控制台、SSE 时间线、逻辑游标轮询、需求讨论与设计问答服务、受控遥控写入口与优雅停机
+  serve/feishu/   # 边缘适配层：飞书自建应用 WebSocket 长连接、主进度卡原地刷新、交互卡片、菜单、单聊讨论与设计问答
+docs/             # 用户手册（USER_GUIDE.md）、飞书交互（FEISHU_INTERACTION.md）、需求基线（PRD.md）、技术方案（TECH_DESIGN.md）与品牌规范
 .ket/             # KET v3 项目规则、ADR 与已解决 Q-ID
 ```
