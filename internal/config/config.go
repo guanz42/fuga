@@ -29,27 +29,17 @@ type ProviderConfig struct {
 	Effort          string   `json:"effort,omitempty"`
 }
 
-// FeishuConfig configures the Feishu (Lark) self-built app adapter for outbound notifications
-// and inbound long-connection remote commands.
-type FeishuConfig struct {
-	Discussion     DiscussionConfig `json:"discussion,omitempty"`
-	Enabled        bool             `json:"enabled"`
-	AppID          string           `json:"app_id,omitempty"`
-	AppSecret      string           `json:"app_secret,omitempty"`
-	NotifyChatID   string           `json:"notify_chat_id,omitempty"`
-	AllowedOpenIDs []string         `json:"allowed_open_ids,omitempty"`
-	AllowedChatIDs []string         `json:"allowed_chat_ids,omitempty"`
-	ConsoleBaseURL string           `json:"console_base_url,omitempty"`
-}
-
 // RemoteConfig configures the `fuga serve` remote control plane. It is loaded exclusively from
 // the global ~/.fuga/config.json and environment variables; project-level .fuga.json is forbidden
 // from declaring a "remote" section (see Q-008).
 type RemoteConfig struct {
-	ListenAddr   string            `json:"listen_addr,omitempty"`
-	PollInterval int               `json:"poll_interval_ms,omitempty"`
-	AllowedRepos map[string]string `json:"allowed_repos,omitempty"`
-	Feishu       FeishuConfig      `json:"feishu,omitempty"`
+	ListenAddr           string            `json:"listen_addr,omitempty"`
+	PollInterval         int               `json:"poll_interval_ms,omitempty"`
+	ConsoleBaseURL       string            `json:"console_base_url,omitempty"`
+	HandoffTicketEnabled *bool             `json:"handoff_ticket_enabled,omitempty"`
+	AllowedRepos         map[string]string `json:"allowed_repos,omitempty"`
+	Discussion           DiscussionConfig  `json:"discussion,omitempty"`
+	Channels             []ChannelConfig   `json:"channels,omitempty"`
 }
 
 // DefaultPollIntervalMS is the default watcher poll interval in milliseconds.
@@ -176,7 +166,7 @@ func Default() Config {
 		Remote: RemoteConfig{
 			ListenAddr:   "127.0.0.1:7788",
 			PollInterval: DefaultPollIntervalMS,
-			Feishu:       FeishuConfig{Discussion: DiscussionConfig{Enabled: true}},
+			Discussion:   DiscussionConfig{Enabled: true},
 		},
 	}
 }
@@ -211,8 +201,7 @@ func loadFromPaths(homeDir, globalConfigPath, origRepo string) (Config, error) {
 		}
 	}
 
-	applyRemoteEnvOverrides(&cfg.Remote)
-	cfg.Remote.Feishu.Discussion = cfg.Remote.Feishu.Discussion.WithDefaults()
+	cfg.Remote.Discussion = cfg.Remote.Discussion.WithDefaults()
 
 	resolvedRunsRoot, err := expandAndResolveRunsRoot(cfg.RunsRoot, homeDir, origRepo)
 	if err != nil {
@@ -492,25 +481,12 @@ func rejectProjectProviderCommand(path, section string, raw json.RawMessage) err
 	return nil
 }
 
-// applyRemoteEnvOverrides applies FUGA_FEISHU_APP_ID/APP_SECRET/NOTIFY_CHAT_ID environment variables
-// over the merged global config. These overrides only affect the global RemoteConfig; project-level
-// .fuga.json cannot declare remote settings at all. (FUGA_SERVE_TOKEN is consumed by the serve auth
-// layer, not here.)
-func applyRemoteEnvOverrides(rc *RemoteConfig) {
-	if v := strings.TrimSpace(os.Getenv("FUGA_FEISHU_APP_ID")); v != "" {
-		rc.Feishu.AppID = v
-	}
-	if v := strings.TrimSpace(os.Getenv("FUGA_FEISHU_APP_SECRET")); v != "" {
-		rc.Feishu.AppSecret = v
-	}
-	if v := strings.TrimSpace(os.Getenv("FUGA_FEISHU_NOTIFY_CHAT_ID")); v != "" {
-		rc.Feishu.NotifyChatID = v
-	}
-}
-
 // Validate checks bounds and invariants on a Config.
 func (c Config) Validate() error {
-	if err := c.Remote.Feishu.Discussion.validate(c.Remote.AllowedRepos); err != nil {
+	if err := c.Remote.Discussion.validate(c.Remote.AllowedRepos); err != nil {
+		return err
+	}
+	if err := validateChannels(c.Remote.Channels); err != nil {
 		return err
 	}
 	if c.MaxRevisions < 0 || c.MaxRevisions > 2 {

@@ -110,9 +110,9 @@ func (s *DiscussionService) PendingTasks(owner *DiscussionOwner) []TaskSummary {
 }
 
 // LocalDiscussionTasks is the CLI's read-only projection. Never start a
-// second service or invalidate Feishu cards just to list or inspect a task.
+// second service or invalidate active cards just to list or inspect a task.
 func LocalDiscussionTasks(cfg config.Config) []TaskSummary {
-	if !cfg.Remote.Feishu.Enabled || !cfg.Remote.Feishu.Discussion.Enabled {
+	if !cfg.Remote.HasEnabledChannel() || !cfg.Remote.Discussion.Enabled {
 		return nil
 	}
 	path, err := DefaultServeStatePath()
@@ -120,7 +120,7 @@ func LocalDiscussionTasks(cfg config.Config) []TaskSummary {
 		return nil
 	}
 	s := DiscussionService{root: filepath.Join(filepath.Dir(path), "discussions"), cfg: cfg,
-		policy: cfg.Remote.Feishu.Discussion.WithDefaults(), now: time.Now}
+		policy: cfg.Remote.Discussion.WithDefaults(), now: time.Now}
 	return s.PendingTasks(nil)
 }
 

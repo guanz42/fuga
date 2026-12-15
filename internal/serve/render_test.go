@@ -58,15 +58,15 @@ func TestSSRRendersIndexAndDetailAndAuthorize(t *testing.T) {
 		t.Fatalf("GET /tasks status = %d", rec.Code)
 	}
 	body = rec.Body.String()
-	if !strings.Contains(body, "实时事件") || !strings.Contains(body, `id="timeline"`) {
+	if !strings.Contains(body, "实时") || !strings.Contains(body, `id="timeline"`) {
 		t.Errorf("detail missing timeline container; body=%q", body)
 	}
-	if !strings.Contains(body, "退出码 0") {
+	if !strings.Contains(body, "验证命令退出码") || !strings.Contains(body, `<div class="metric-value mono">0</div>`) {
 		t.Errorf("detail missing test evidence; body=%q", body)
 	}
-	// executed count nil must render as unknown.
-	if st.Evidence.Test.ExecutedCount == nil && !strings.Contains(body, "用例数 未知") {
-		t.Errorf("detail should render '用例数 未知' for nil count; body=%q", body)
+	// executed count nil must render honestly as unknown (never 0).
+	if st.Evidence.Test.ExecutedCount == nil && !strings.Contains(body, `<div class="metric-value mono">unknown</div>`) {
+		t.Errorf("detail should render 'unknown' for nil count; body=%q", body)
 	}
 
 	attr := regexp.MustCompile("data-i18n=\"([^\"]+)\"").FindStringSubmatch(body)
@@ -113,8 +113,10 @@ func TestSSRRendersIndexAndDetailAndAuthorize(t *testing.T) {
 	writeTask(t, runsRoot, st)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tasks/task-render", nil))
-	if !strings.Contains(rec.Body.String(), "用例数 0 · 已确认执行 否") {
-		t.Errorf("explicit zero must be distinguished from unknown: %s", rec.Body.String())
+	zeroBody := rec.Body.String()
+	if !strings.Contains(zeroBody, `<div class="metric-label">真实执行用例数</div><div class="metric-value mono">0</div>`) ||
+		!strings.Contains(zeroBody, `<div class="metric-label">已确认执行 / 通过</div><div class="metric-value">否 / 是</div>`) {
+		t.Errorf("explicit zero must be distinguished from unknown: %s", zeroBody)
 	}
 
 	// /static/console.js is served; /static/layout.html is not.
@@ -244,7 +246,7 @@ func TestStartupVsRuntimeTaskEventDelivery(t *testing.T) {
 		state.Event{TS: "t2", TaskID: "task-hist", TransitionSeq: 2},
 	)
 
-	fake := NewFakeNotifier(0)
+	fake := NewFakeRouter(0)
 	w := NewWatcher(runsRoot, statePath, time.Hour, nil, fake)
 	if err := w.LoadCursor(); err != nil {
 		t.Fatalf("LoadCursor: %v", err)
@@ -371,15 +373,15 @@ func TestWebEmptyCorruptAndUnreadableReview(t *testing.T) {
 	if err := os.WriteFile(state.StatePath(corruptPath), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := render("/"); !strings.Contains(got, "任务状态无法读取") || !strings.Contains(got, "/tasks/task-readable") {
+	if got := render("/"); !strings.Contains(got, "任务状态文件无法读取") || !strings.Contains(got, "/tasks/task-readable") {
 		t.Fatal("corrupt task must not hide readable tasks")
 	}
-	if got := render("/tasks/task-readable"); !strings.Contains(got, "评审报告无法读取") || strings.Contains(got, "没有评审问题") ||
-		!strings.Contains(got, "缺少当前快照的验证证据") || !strings.Contains(got, "缺少当前快照的补丁证据") {
+	if got := render("/tasks/task-readable"); !strings.Contains(got, "评审报告无法读取") || strings.Contains(got, "本轮评审无问题记录") ||
+		!strings.Contains(got, "缺少当前快照验证证据") || !strings.Contains(got, "缺少当前快照补丁证据") {
 		t.Fatal("missing review and evidence must have distinct messages")
 	}
 	writeReviewReport(t, taskDir, "review.json", `{"reviewer_model":"rev","checkpoint_sha":"cp","findings":[]}`)
-	if got := render("/tasks/task-readable"); !strings.Contains(got, "没有评审问题") {
+	if got := render("/tasks/task-readable"); !strings.Contains(got, "本轮评审无问题记录") {
 		t.Fatal("a readable report without findings must show the findings empty state")
 	}
 }

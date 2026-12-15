@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"sync"
 	"time"
@@ -17,12 +18,10 @@ type TaskEventHub struct {
 	subs map[string]map[chan state.Event]struct{}
 }
 
-// NewTaskEventHub creates an empty hub.
 func NewTaskEventHub() *TaskEventHub {
 	return &TaskEventHub{subs: make(map[string]map[chan state.Event]struct{})}
 }
 
-// Subscribe registers a buffered channel for taskID and returns an unsubscribe func.
 func (h *TaskEventHub) Subscribe(taskID string) (<-chan state.Event, func()) {
 	ch := make(chan state.Event, 64)
 	h.mu.Lock()
@@ -47,8 +46,6 @@ func (h *TaskEventHub) Subscribe(taskID string) (<-chan state.Event, func()) {
 	}
 }
 
-// publish delivers ev to all subscribers of taskID without blocking; slow subscribers drop events
-// (they will catch up via a fresh ReadEventsSince on reconnect).
 func (h *TaskEventHub) publish(taskID string, ev state.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -60,36 +57,38 @@ func (h *TaskEventHub) publish(taskID string, ev state.Event) {
 	}
 }
 
+type pulseRecord struct {
+	sentAt   time.Time
+	stage    string
+	activity string
+	tools    int
+}
+
 // Watcher periodically scans runsRoot, advances per-task logical cursors persisted in ServeState,
-// and (1) publishes new events to the SSE hub and (2) forwards notifiable transitions to a Notifier.
-// The first time a task is observed it seeds its cursor baseline without replaying history.
+// publishes new events to the SSE hub, forwards notifiable transitions to the multi-channel
+// NotificationRouter, and emits throttled live ActivityPulse progress updates for running tasks.
 type Watcher struct {
 	runsRoot     string
 	statePath    string
 	pollInterval time.Duration
 	now          func() time.Time
 
-	hub       *TaskEventHub
-	notifier  Notifier
-	feishu    config.FeishuConfig
-	jobActive jobActive
-
-	// consoleBaseURL optionally prefixes task deep links in notifications (e.g. a Tailscale URL).
+	hub            *TaskEventHub
+	router         NotificationRouter
+	remote         config.RemoteConfig
+	jobActive      jobActive
+	handoff        HandoffIssuer
 	consoleBaseURL string
 
-	// baselineSeeded is false until the first full scan completes. Only that first scan seeds
-	// cursor baselines for pre-existing tasks; tasks that appear afterward are consumed from
-	// seq 0 so their very first events (e.g. quick admission_rejected) are still delivered.
 	baselineSeeded bool
 
 	mu              sync.Mutex
 	state           ServeState
 	pendingDelivery map[string]int
+	lastPulse       map[string]pulseRecord
 }
 
-// NewWatcher constructs a Watcher. A nil hub is replaced with a fresh one. A nil notifier disables
-// outbound notifications.
-func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *TaskEventHub, notifier Notifier) *Watcher {
+func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *TaskEventHub, router NotificationRouter) *Watcher {
 	if pollInterval <= 0 {
 		pollInterval = 1000 * time.Millisecond
 	}
@@ -102,42 +101,47 @@ func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *Tas
 		pollInterval: pollInterval,
 		now:          time.Now,
 		hub:          hub,
-		notifier:     notifier,
+		router:       router,
 		state:        newServeState(),
+		lastPulse:    make(map[string]pulseRecord),
 	}
 }
 
-// SetNotifier installs (or replaces) the outbound notifier.
-func (w *Watcher) SetNotifier(n Notifier) { w.notifier = n }
-
-// SetConsoleBaseURL sets the optional prefix used for task deep links in notifications.
-func (w *Watcher) SetConsoleBaseURL(u string) { w.consoleBaseURL = u }
-
-// SetJobActive configures the predicate used to determine if a task is actively managed by serve.
+func (w *Watcher) SetRouter(r NotificationRouter)        { w.router = r }
+func (w *Watcher) SetRemoteConfig(rc config.RemoteConfig) { w.remote = rc }
+func (w *Watcher) SetConsoleBaseURL(u string)            { w.consoleBaseURL = u }
+func (w *Watcher) SetHandoffIssuer(h HandoffIssuer)      { w.handoff = h }
 func (w *Watcher) SetJobActive(fn func(taskID string) bool) { w.jobActive = fn }
 
-// RegisterTaskChat records the originating chat_id and optional initial progress card message_id
-// for taskID so subsequent progress updates patch the card in place and route to the right chat.
-func (w *Watcher) RegisterTaskChat(taskID, chatID, progressMsgID string) {
-	_ = w.registerTaskChat(taskID, chatID, progressMsgID, false)
+// RegisterTaskRoute records the originating channel/chat/thread and optional initial progress
+// message ID for taskID so subsequent progress updates patch in place and route accurately.
+func (w *Watcher) RegisterTaskRoute(taskID, channelID, chatID, threadID, progressMsgID string) {
+	_ = w.registerTaskRoute(taskID, channelID, chatID, threadID, progressMsgID, false)
 }
 
-func (w *Watcher) registerTaskChat(taskID, chatID, progressMsgID string, reserved bool) error {
+func (w *Watcher) registerTaskRoute(taskID, channelID, chatID, threadID, progressMsgID string, reserved bool) error {
 	if taskID == "" {
 		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.TaskNotifyChats == nil {
-		w.state.TaskNotifyChats = make(map[string]string)
+	if w.state.TaskRoutes == nil {
+		w.state.TaskRoutes = make(map[string]TaskRoute)
 	}
-	if w.state.TaskProgressCards == nil {
-		w.state.TaskProgressCards = make(map[string]string)
+	old := w.state.TaskRoutes[taskID]
+	oldCopy := old
+	if old.ProgressMessages != nil {
+		oldCopy.ProgressMessages = maps.Clone(old.ProgressMessages)
 	}
-	oldChat := w.state.TaskNotifyChats[taskID]
-	oldCard := w.state.TaskProgressCards[taskID]
-	if reserved && (chatID == "" || oldChat != "" && oldChat != chatID || oldChat == "" && oldCard != "") {
-		return errors.New("conflicting discussion task route")
+	if reserved {
+		if channelID == "" || chatID == "" {
+			return errors.New("conflicting discussion task route")
+		}
+		if (old.ChannelID != "" && old.ChannelID != channelID) ||
+			(old.ChatID != "" && old.ChatID != chatID) ||
+			(old.ChatID == "" && len(old.ProgressMessages) > 0) {
+			return errors.New("conflicting discussion task route")
+		}
 	}
 	changed := false
 	_, hadCursor := w.state.TaskCursors[taskID]
@@ -145,18 +149,30 @@ func (w *Watcher) registerTaskChat(taskID, chatID, progressMsgID string, reserve
 		w.state.TaskCursors[taskID] = TaskCursor{UpdatedAt: w.now().Format(time.RFC3339)}
 		changed = true
 	}
-	if chatID != "" && w.state.TaskNotifyChats[taskID] != chatID {
-		w.state.TaskNotifyChats[taskID] = chatID
+	cur := old
+	if cur.ProgressMessages == nil {
+		cur.ProgressMessages = make(map[string]string)
+	}
+	if channelID != "" && cur.ChannelID != channelID {
+		cur.ChannelID = channelID
 		changed = true
 	}
-	if progressMsgID != "" && w.state.TaskProgressCards[taskID] != progressMsgID {
-		w.state.TaskProgressCards[taskID] = progressMsgID
+	if chatID != "" && cur.ChatID != chatID {
+		cur.ChatID = chatID
+		changed = true
+	}
+	if threadID != "" && cur.ThreadID != threadID {
+		cur.ThreadID = threadID
+		changed = true
+	}
+	if progressMsgID != "" && channelID != "" && cur.ProgressMessages[channelID] != progressMsgID {
+		cur.ProgressMessages[channelID] = progressMsgID
 		changed = true
 	}
 	if changed {
+		w.state.TaskRoutes[taskID] = cur
 		if err := w.persist(); err != nil {
-			w.state.TaskNotifyChats[taskID] = oldChat
-			w.state.TaskProgressCards[taskID] = oldCard
+			w.state.TaskRoutes[taskID] = oldCopy
 			if !hadCursor {
 				delete(w.state.TaskCursors, taskID)
 			}
@@ -166,35 +182,104 @@ func (w *Watcher) registerTaskChat(taskID, chatID, progressMsgID string, reserve
 	return nil
 }
 
-func (w *Watcher) taskChatID(taskID string) string {
+func (w *Watcher) taskRoute(taskID string) TaskRoute {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.state.TaskNotifyChats[taskID]
+	r := w.state.TaskRoutes[taskID]
+	if r.ProgressMessages != nil {
+		r.ProgressMessages = maps.Clone(r.ProgressMessages)
+	}
+	return r
 }
 
-func (w *Watcher) progressCardID(taskID string) string {
+func (w *Watcher) progressMessageIDs(taskID string) map[string]string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.state.TaskProgressCards[taskID]
+	r := w.state.TaskRoutes[taskID]
+	if len(r.ProgressMessages) == 0 {
+		return nil
+	}
+	return maps.Clone(r.ProgressMessages)
 }
 
-func (w *Watcher) setProgressCardID(taskID, messageID string) {
-	if taskID == "" || messageID == "" {
+func (w *Watcher) mergeProgressMessageIDs(taskID string, updates map[string]string) {
+	if taskID == "" || len(updates) == 0 {
 		return
 	}
 	w.mu.Lock()
-	if w.state.TaskProgressCards == nil {
-		w.state.TaskProgressCards = make(map[string]string)
+	if w.state.TaskRoutes == nil {
+		w.state.TaskRoutes = make(map[string]TaskRoute)
 	}
-	w.state.TaskProgressCards[taskID] = messageID
-	_ = w.persist()
+	r := w.state.TaskRoutes[taskID]
+	if r.ProgressMessages == nil {
+		r.ProgressMessages = make(map[string]string)
+	}
+	changed := false
+	for chID, msgID := range updates {
+		if chID != "" && msgID != "" && r.ProgressMessages[chID] != msgID {
+			r.ProgressMessages[chID] = msgID
+			changed = true
+		}
+	}
+	if changed {
+		w.state.TaskRoutes[taskID] = r
+		_ = w.persist()
+	}
 	w.mu.Unlock()
 }
 
-// Hub returns the event hub so the HTTP layer can register SSE subscribers.
+// SaveActionToken atomically persists an opaque callback action token into ServeState.
+func (w *Watcher) SaveActionToken(token string, rec ActionTokenRecord) error {
+	if token == "" {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.ActionTokens == nil {
+		w.state.ActionTokens = make(map[string]ActionTokenRecord)
+	}
+	w.state.pruneProcessedEvents(w.now())
+	w.state.ActionTokens[token] = rec
+	if err := w.persist(); err != nil {
+		delete(w.state.ActionTokens, token)
+		return err
+	}
+	return nil
+}
+
+// LookupActionToken returns a stored action token record if present and unexpired.
+func (w *Watcher) LookupActionToken(token string) (ActionTokenRecord, bool) {
+	if token == "" {
+		return ActionTokenRecord{}, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	rec, ok := w.state.ActionTokens[token]
+	if !ok {
+		return ActionTokenRecord{}, false
+	}
+	if rec.ExpiresAt > 0 && rec.ExpiresAt <= w.now().Unix() {
+		return ActionTokenRecord{}, false
+	}
+	return rec, true
+}
+
+// DeleteActionToken removes a consumed action token.
+func (w *Watcher) DeleteActionToken(token string) error {
+	if token == "" {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.state.ActionTokens[token]; !ok {
+		return nil
+	}
+	delete(w.state.ActionTokens, token)
+	return w.persist()
+}
+
 func (w *Watcher) Hub() *TaskEventHub { return w.hub }
 
-// LoadCursor loads the persisted ServeState (missing file yields an empty state).
 func (w *Watcher) LoadCursor() error {
 	st, err := LoadServeState(w.statePath)
 	if err != nil {
@@ -206,7 +291,6 @@ func (w *Watcher) LoadCursor() error {
 	return nil
 }
 
-// Run polls until ctx is cancelled. Each tick scans tasks and advances cursors.
 func (w *Watcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
@@ -221,7 +305,6 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 }
 
-// tick performs one scan/advance pass over all tasks.
 func (w *Watcher) tick(ctx context.Context) {
 	tasks, err := ListTasks(w.runsRoot)
 	if err != nil {
@@ -234,6 +317,8 @@ func (w *Watcher) tick(ctx context.Context) {
 		}
 		if w.advanceTask(ctx, t.TaskID) {
 			changed = true
+		} else if t.TaskStatus == state.TaskRunning {
+			w.maybeEmitPulse(ctx, t.TaskID)
 		}
 	}
 	w.baselineSeeded = true
@@ -246,8 +331,72 @@ func (w *Watcher) tick(ctx context.Context) {
 	}
 }
 
-// persist saves the current ServeState. An empty state path is a no-op (state not persisted) rather
-// than repeatedly writing a stray .tmp in the working directory.
+// maybeEmitPulse throttles live activity updates (every 20s) to the existing main progress card
+// for tasks actively executing under this serve process.
+func (w *Watcher) maybeEmitPulse(ctx context.Context, taskID string) {
+	if w.router == nil || w.jobActive == nil || !w.jobActive(taskID) {
+		return
+	}
+	existing := w.progressMessageIDs(taskID)
+	if len(existing) == 0 {
+		return
+	}
+	now := w.now()
+	w.mu.Lock()
+	prev := w.lastPulse[taskID]
+	w.mu.Unlock()
+	if !prev.sentAt.IsZero() && now.Sub(prev.sentAt) < pulseMinInterval {
+		return
+	}
+	taskDir := filepath.Join(w.runsRoot, taskID)
+	if !w.discussionRouteAllowed(taskDir) {
+		return
+	}
+	st, err := state.Load(taskDir)
+	if err != nil || st.TaskStatus != state.TaskRunning {
+		return
+	}
+	pulse := ReadActivityPulse(taskDir, st, now)
+	if pulse == nil {
+		return
+	}
+	route := w.taskRoute(taskID)
+	n := Notification{
+		TaskID:             st.TaskID,
+		TransitionSeq:      st.TransitionSeq,
+		Stage:              pulse.Stage,
+		Event:              "stage_pulse",
+		DeliveryMode:       DeliveryModeProgress,
+		TargetChannelID:    route.ChannelID,
+		TargetChatID:       route.ChatID,
+		TargetThreadID:     route.ThreadID,
+		TaskStatus:         st.TaskStatus,
+		QualityStatus:      st.QualityStatus,
+		ActivityPulse:      pulse,
+		ConsoleURL:         w.consoleURL(st.TaskID, "stream", route.ChannelID),
+		ConsoleDiffURL:     w.consoleURL(st.TaskID, "diff", route.ChannelID),
+		ConsoleEvidenceURL: w.consoleURL(st.TaskID, "evidence", route.ChannelID),
+	}
+	PopulateNotificationFromState(taskDir, st, &n, w.jobActive)
+	n.RepoAlias = w.repoAliasForPath(st.OrigRepo)
+	n.VerificationConclusion = VerificationConclusionForState(st)
+
+	attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
+	updated := w.router.DispatchProgress(attemptCtx, n, existing)
+	cancel()
+	if len(updated) > 0 {
+		w.mergeProgressMessageIDs(taskID, updated)
+	}
+	w.mu.Lock()
+	w.lastPulse[taskID] = pulseRecord{
+		sentAt:   now,
+		stage:    pulse.Stage,
+		activity: pulse.Activity,
+		tools:    pulse.ToolCalls,
+	}
+	w.mu.Unlock()
+}
+
 func (w *Watcher) persist() error {
 	if w.statePath == "" {
 		return nil
@@ -255,8 +404,6 @@ func (w *Watcher) persist() error {
 	return SaveServeState(w.statePath, w.state)
 }
 
-// advanceTask reads events after the persisted cursor for taskID, publishes new ones, updates the
-// cursor, and reports whether the persisted state changed.
 func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 	taskDir := filepath.Join(w.runsRoot, taskID)
 
@@ -266,11 +413,9 @@ func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 
 	if !seen {
 		if !w.baselineSeeded {
-			// Only the first launch scan seeds baselines for pre-existing tasks (no history replay).
 			w.seedBaseline(taskDir, taskID)
 			return true
 		}
-		// Task appeared after startup: start from seq 0 so its first events are delivered normally.
 		w.mu.Lock()
 		w.state.TaskCursors[taskID] = TaskCursor{UpdatedAt: w.now().Format(time.RFC3339)}
 		w.mu.Unlock()
@@ -299,13 +444,9 @@ func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 	for _, ev := range events {
 		w.hub.publish(taskID, ev)
 	}
-	// Notify before advancing the cursor (bounded retries; never blocks the engine). A send failure
-	// must not prevent cursor advancement, so this is fire-and-forget within the retry budget.
 	w.dispatchNotifications(ctx, taskDir, events, cursor)
 
 	if ctx.Err() != nil {
-		// Local shutdown/cancel raced the batch: do NOT advance the cursor, so the unprocessed events
-		// are re-delivered on the next run instead of being silently skipped (§6.2 / R-AC-05).
 		return false
 	}
 
@@ -317,12 +458,13 @@ func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 		LastQualityStatus: last.QualityStatus,
 		UpdatedAt:         w.now().Format(time.RFC3339),
 	}
+	if last.TaskStatus != state.TaskRunning {
+		delete(w.lastPulse, taskID)
+	}
 	w.mu.Unlock()
 	return true
 }
 
-// seedBaseline records the current maximum transition_seq/task/quality status as the starting cursor
-// so pre-existing history is not re-notified on first startup (Q-008 baseline seeding).
 func (w *Watcher) seedBaseline(taskDir, taskID string) {
 	st, err := state.Load(taskDir)
 	if err != nil {
@@ -344,13 +486,12 @@ func (w *Watcher) seedBaseline(taskDir, taskID string) {
 	w.mu.Unlock()
 }
 
-// EventDeduper persists processed inbound Feishu event_ids to prevent replay execution.
+// EventDeduper persists processed inbound IM event_ids (namespaced by channel_id) to prevent replay.
 type EventDeduper interface {
 	HasProcessedEvent(eventID string) bool
 	ClaimEvent(eventID string) (alreadyProcessed bool, err error)
 }
 
-// HasProcessedEvent reports whether eventID has already been recorded in ServeState.
 func (w *Watcher) HasProcessedEvent(eventID string) bool {
 	if eventID == "" {
 		return false
@@ -361,8 +502,6 @@ func (w *Watcher) HasProcessedEvent(eventID string) bool {
 	return ok
 }
 
-// ClaimEvent atomically checks and records eventID in ServeState and persists serve-state.json.
-// It returns (true, nil) if eventID was already processed, or (false, nil) when newly claimed.
 func (w *Watcher) ClaimEvent(eventID string) (bool, error) {
 	if eventID == "" {
 		return false, nil
@@ -382,7 +521,6 @@ func (w *Watcher) ClaimEvent(eventID string) (bool, error) {
 	return false, nil
 }
 
-// CursorFor returns a copy of the current cursor for taskID.
 func (w *Watcher) CursorFor(taskID string) (TaskCursor, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

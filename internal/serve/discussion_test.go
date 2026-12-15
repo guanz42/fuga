@@ -32,14 +32,16 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	cfg := config.Default()
 	cfg.RunsRoot = filepath.Join(base, "runs")
 	cfg.Remote.AllowedRepos = map[string]string{"demo": repo}
-	cfg.Remote.Feishu = config.FeishuConfig{
-		AppID: "app", AllowedOpenIDs: []string{"user"}, AllowedChatIDs: []string{"chat"},
-		Discussion: config.DiscussionConfig{
-			Enabled:      true,
-			Provider:     config.DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.2-astra", Effort: "medium"},
-			ContextPaths: map[string][]string{"demo": {"app.txt"}},
-		},
+	cfg.Remote.Discussion = config.DiscussionConfig{
+		Enabled:      true,
+		Provider:     config.DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.2-astra", Effort: "medium"},
+		ContextPaths: map[string][]string{"demo": {"app.txt"}},
 	}
+	cfg.Remote.Channels = []config.ChannelConfig{{
+		ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true,
+		Allowlist: config.ChannelAllowlist{Users: []string{"user"}, Chats: []string{"chat"}},
+		Feishu:    &config.FeishuChannelConfig{AppID: "app"},
+	}}
 	factoryCalls := 0
 	factory := func(cfg config.Config) (*engine.Engine, error) {
 		factoryCalls++
@@ -69,7 +71,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	})
 	now := time.Now().Truncate(time.Millisecond)
 	svc.now = func() time.Time { return now }
-	o := DiscussionOwner{App: "app", Tenant: "tenant", User: "user", Chat: "chat"}
+	o := DiscussionOwner{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "tenant", User: "user", Chat: "chat"}
 	dir := filepath.Join(root, discussionKey(o))
 	load := func() discussionSnapshot {
 		t.Helper()
@@ -149,7 +151,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	svc.analyze = func(ctx context.Context, backend config.DiscussionProviderConfig, _ provider.RunRequest, in engine.DiscussionInput,
 		probe bool,
 	) (engine.RequirementAnalysis, provider.RunResult, bool, error) {
-		if backend != cfg.Remote.Feishu.Discussion.WithDefaults().Provider {
+		if backend != cfg.Remote.Discussion.WithDefaults().Provider {
 			t.Fatalf("discussion received wrong backend: %+v", backend)
 		}
 		if len(in.Documents) != 1 || in.Documents[0].Path != "app.txt" {
@@ -212,7 +214,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if len(d.Replies) != 2 || d.Replies[1] != "" || !strings.Contains(d.Replies[2], "Codex") {
 		t.Fatal("discussion history did not track accepted results")
 	}
-	if d.AnalysisProvider != cfg.Remote.Feishu.Discussion.Provider || d.Identity != identity {
+	if d.AnalysisProvider != cfg.Remote.Discussion.Provider || d.Identity != identity {
 		t.Fatalf("restored draft did not bind configured analysis provider: %+v", d.Identity)
 	}
 	if d.Calls != 4 || d.Processed != 3 || d.CardID == "" || d.Current == nil || d.Phase == discussionReady {
@@ -339,7 +341,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	if detail.State.DiscussionSource == nil || detail.State.DiscussionSource.Digest != d.Current.Digest() ||
-		detail.State.BaseSHA != sha || !detail.State.PauseAfterDesign || watcher.taskChatID(d.TaskID) != o.Chat {
+		detail.State.BaseSHA != sha || !detail.State.PauseAfterDesign || watcher.taskRoute(d.TaskID).ChatID != o.Chat {
 		t.Fatalf("incorrect handoff: %+v", detail.State)
 	}
 	if timeline := buildStageTimeline(detail.State); timeline[0].Stage != state.StageDiscussion || timeline[0].Status != "done" || !svc.HasRecord(o, *detail.State.DiscussionSource) {
@@ -359,20 +361,22 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 	if err != nil || cmd != "echo verified" {
 		t.Fatalf("verification = %q, %v", cmd, err)
 	}
-	watcher.feishu = cfg.Remote.Feishu
+	watcher.SetRemoteConfig(cfg.Remote)
 	if !watcher.discussionRouteAllowed(dirTask) {
 		t.Fatal("authorized route unavailable")
 	}
-	watcher.feishu.AllowedOpenIDs = nil
+	revokedRemote := cfg.Remote
+	revokedRemote.Channels = []config.ChannelConfig{{ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true, Feishu: &config.FeishuChannelConfig{AppID: "app"}}}
+	watcher.SetRemoteConfig(revokedRemote)
 	if watcher.discussionRouteAllowed(dirTask) {
 		t.Fatal("revoked owner can still receive progress")
 	}
-	watcher.feishu = cfg.Remote.Feishu
-	if err := watcher.registerTaskChat(d.TaskID, "other", "", true); err == nil || watcher.taskChatID(d.TaskID) != o.Chat {
+	watcher.SetRemoteConfig(cfg.Remote)
+	if err := watcher.registerTaskRoute(d.TaskID, "feishu", "other", "", "", true); err == nil || watcher.taskRoute(d.TaskID).ChatID != o.Chat {
 		t.Fatal("conflicting recovery overwrote the task route")
 	}
 	recoveredWatcher := NewWatcher(cfg.RunsRoot, filepath.Join(base, "watcher.json"), time.Second, nil, nil)
-	recoveredWatcher.feishu = cfg.Remote.Feishu
+	recoveredWatcher.SetRemoteConfig(cfg.Remote)
 	if recoveredWatcher.discussionRouteAllowed(dirTask) {
 		t.Fatal("missing route would fall back to notify_chat_id")
 	}
@@ -418,7 +422,7 @@ func TestDiscussionTextToSingleTask(t *testing.T) {
 			stageRecovery(t, item)
 			switch failure {
 			case "revoked":
-				svc.cfg.Remote.Feishu.AllowedOpenIDs = nil
+				svc.cfg.Remote.Channels = []config.ChannelConfig{{ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true, Feishu: &config.FeishuChannelConfig{AppID: "app"}}}
 			case "alias-remap":
 				svc.cfg.Remote.AllowedRepos = map[string]string{"demo": base}
 			case "changed-task":
@@ -471,9 +475,12 @@ func TestDiscussionPendingDecisions(t *testing.T) {
 func TestDiscussionEntryRequiresOriginalOwnerAndFreshCard(t *testing.T) {
 	cfg := config.Default()
 	cfg.Remote.AllowedRepos = map[string]string{"demo": t.TempDir()}
-	cfg.Remote.Feishu = config.FeishuConfig{
-		AppID: "app", AllowedOpenIDs: []string{"user", "other"}, Discussion: config.DiscussionConfig{Enabled: true},
-	}
+	cfg.Remote.Discussion = config.DiscussionConfig{Enabled: true}
+	cfg.Remote.Channels = []config.ChannelConfig{{
+		ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true,
+		Allowlist: config.ChannelAllowlist{Users: []string{"user", "other"}},
+		Feishu:    &config.FeishuChannelConfig{AppID: "app"},
+	}}
 	actions := NewActionService(cfg, t.TempDir(), nil, nil)
 	var count int
 	svc, err := NewDiscussionService(filepath.Join(t.TempDir(), "discussions"), cfg, actions, nil,
@@ -486,7 +493,7 @@ func TestDiscussionEntryRequiresOriginalOwnerAndFreshCard(t *testing.T) {
 	}
 	defer svc.Close()
 	ctx := context.Background()
-	menu := DiscussionOwner{App: "app", Tenant: "tenant", User: "user"}
+	menu := DiscussionOwner{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "tenant", User: "user"}
 	if err := svc.Entry(ctx, menu); err != nil {
 		t.Fatal(err)
 	}
@@ -540,7 +547,12 @@ func TestDiscussionLifecycleViews(t *testing.T) {
 	srv, runs := newTestServer(t)
 	cfg := config.Default()
 	cfg.Remote.AllowedRepos = map[string]string{"demo": t.TempDir()}
-	cfg.Remote.Feishu = config.FeishuConfig{Enabled: true, AppID: "app", AllowedOpenIDs: []string{"alice", "bob"}, Discussion: config.DiscussionConfig{Enabled: true}}
+	cfg.Remote.Discussion = config.DiscussionConfig{Enabled: true}
+	cfg.Remote.Channels = []config.ChannelConfig{{
+		ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true,
+		Allowlist: config.ChannelAllowlist{Users: []string{"alice", "bob"}},
+		Feishu:    &config.FeishuChannelConfig{AppID: "app"},
+	}}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	root := filepath.Join(home, ".fuga", "discussions")
@@ -553,7 +565,7 @@ func TestDiscussionLifecycleViews(t *testing.T) {
 	}
 	defer s.Close()
 	srv.SetDiscussion(s)
-	o := DiscussionOwner{App: "app", Tenant: "t", User: "alice", Chat: "oc_1"}
+	o := DiscussionOwner{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "t", User: "alice", Chat: "oc_1"}
 	d := &Discussion{ID: newDiscussionID(), Alias: "demo", Phase: discussionPaused, Revision: 7, Updated: time.Now(), Inputs: []string{"private idea"}, Replies: map[int]string{1: "private reply"}}
 	if err := s.change(o, func(snap *discussionSnapshot) error { snap.Drafts[d.ID] = d; return nil }); err != nil {
 		t.Fatal(err)
@@ -565,7 +577,10 @@ func TestDiscussionLifecycleViews(t *testing.T) {
 	if len(own) != 1 || own[0].TaskID != id || own[0].Title != "private idea" {
 		t.Fatalf("missing discussion: %+v", own)
 	}
-	for _, wrong := range []DiscussionOwner{{App: "app", Tenant: "t", User: "bob", Chat: "oc_1"}, {App: "app", Tenant: "t", User: "alice", Chat: "oc_2"}} {
+	for _, wrong := range []DiscussionOwner{
+		{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "t", User: "bob", Chat: "oc_1"},
+		{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "t", User: "alice", Chat: "oc_2"},
+	} {
 		if len(s.PendingTasks(&wrong)) != 0 {
 			t.Fatal("discussion listed outside owner")
 		}
@@ -627,8 +642,13 @@ func TestFirstMessageChoosesOnlyUnambiguousRepo(t *testing.T) {
 		if tc.repos == 2 {
 			cfg.Remote.AllowedRepos["other"] = t.TempDir()
 		}
-		cfg.Remote.Feishu = config.FeishuConfig{AppID: "app", AllowedOpenIDs: []string{"u"}, Discussion: config.DiscussionConfig{Enabled: true}}
-		o := DiscussionOwner{App: "app", Tenant: "tenant", User: "u", Chat: "chat"}
+		cfg.Remote.Discussion = config.DiscussionConfig{Enabled: true}
+		cfg.Remote.Channels = []config.ChannelConfig{{
+			ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true,
+			Allowlist: config.ChannelAllowlist{Users: []string{"u"}},
+			Feishu:    &config.FeishuChannelConfig{AppID: "app"},
+		}}
+		o := DiscussionOwner{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "tenant", User: "u", Chat: "chat"}
 		actions := NewActionService(cfg, t.TempDir(), nil, nil)
 		svc, err := NewDiscussionService(filepath.Join(t.TempDir(), "discussion"), cfg, actions, nil, func(_ context.Context, o DiscussionOwner, v DiscussionView, _ string) (DiscussionReceipt, error) {
 			if tc.start || tc.parent != "" || v.Discussion != nil {

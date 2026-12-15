@@ -12,14 +12,14 @@ import (
 )
 
 // TestArchitectureAndDependencyBoundaries enforces ADR-004 and R-AC-07 automatically:
-//  1. Core business packages and internal/serve have zero third-party imports (only Go stdlib and fuga/internal/*)
-//     and never import the edge Feishu adapter package.
-//  2. internal/provider may encapsulate restrained third-party dependencies internally per ADR-004,
-//     but must never leak third-party types in its exported API (protecting engine/state/validator).
-//  3. internal/engine never imports internal/serve.
-//  4. internal/engine, internal/serve, and internal/serve/feishu never read os.Stdin or call os.Exit.
+//  1. Core packages, internal/serve, and internal/serve/mobile never import edge channel adapters
+//     (internal/serve/channel/*).
+//  2. Restrained third-party dependencies are allowed on demand per ADR-004, but no internal/*
+//     package may leak third-party types in its exported API.
+//  3. internal/engine never imports internal/serve*.
+//  4. internal/engine and internal/serve* never read os.Stdin or call os.Exit.
 func TestArchitectureAndDependencyBoundaries(t *testing.T) {
-	stdlibOnlyPackages := map[string]bool{
+	noChannelAdapterImport := map[string]bool{
 		"fuga/internal/config":       true,
 		"fuga/internal/state":        true,
 		"fuga/internal/gitops":       true,
@@ -29,6 +29,7 @@ func TestArchitectureAndDependencyBoundaries(t *testing.T) {
 		"fuga/internal/report":       true,
 		"fuga/internal/presentation": true,
 		"fuga/internal/serve":        true,
+		"fuga/internal/serve/mobile": true,
 	}
 
 	cmd := exec.Command("go", "list", "-json", "../../internal/...")
@@ -57,19 +58,14 @@ func TestArchitectureAndDependencyBoundaries(t *testing.T) {
 	}
 
 	for _, p := range pkgs {
-		if stdlibOnlyPackages[p.ImportPath] {
+		if noChannelAdapterImport[p.ImportPath] {
 			for _, imp := range p.Imports {
-				if isThirdPartyImport(imp) {
-					t.Errorf("ADR-004 violation: %s must not import third-party package %q", p.ImportPath, imp)
-				}
-				if imp == "fuga/internal/serve/feishu" {
-					t.Errorf("ADR-004 violation: %s must not import edge adapter %q", p.ImportPath, imp)
+				if strings.HasPrefix(imp, "fuga/internal/serve/channel/") {
+					t.Errorf("ADR-004 violation: %s must not import edge channel adapter %q", p.ImportPath, imp)
 				}
 			}
 		}
-		if p.ImportPath == "fuga/internal/provider" {
-			assertNoThirdPartyExportLeak(t, p.ImportPath, p.Dir, p.GoFiles)
-		}
+		assertNoThirdPartyExportLeak(t, p.ImportPath, p.Dir, p.GoFiles)
 		if p.ImportPath == "fuga/internal/engine" {
 			for _, imp := range p.Imports {
 				if strings.HasPrefix(imp, "fuga/internal/serve") {

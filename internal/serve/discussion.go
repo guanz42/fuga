@@ -99,12 +99,12 @@ func NewDiscussionService(root string, cfg config.Config, actions *ActionService
 	if err := privateDiscussionDir(root); err != nil {
 		return nil, err
 	}
-	lock, err := engine.AcquireTaskLock(root, "feishu discussion", "", time.Now())
+	lock, err := engine.AcquireTaskLock(root, "mobile discussion", "", time.Now())
 	if err != nil {
 		return nil, err
 	}
 	svc := &DiscussionService{
-		root: root, cfg: cfg, policy: cfg.Remote.Feishu.Discussion.WithDefaults(),
+		root: root, cfg: cfg, policy: cfg.Remote.Discussion.WithDefaults(),
 		actions: actions, watcher: watcher, send: send, lock: lock, busy: make(map[string]discussionJob),
 		wake: make(chan struct{}, 1), now: time.Now, analyze: engine.AnalyzeDiscussion, bootID: provider.CurrentBootID,
 	}
@@ -162,15 +162,29 @@ func (s *DiscussionService) invalidateStoredCards() error {
 }
 
 func (s *DiscussionService) Allows(o DiscussionOwner) bool {
-	f := s.cfg.Remote.Feishu
-	allowed := func(ids []string, id string) bool {
-		return slices.ContainsFunc(ids, func(v string) bool { return strings.TrimSpace(v) == id })
+	if !s.cfg.Remote.Discussion.Enabled {
+		return false
 	}
-	return f.Discussion.Enabled && o.App != "" && o.App == strings.TrimSpace(f.AppID) && strings.TrimSpace(o.Tenant) != "" && strings.TrimSpace(o.Tenant) == o.Tenant &&
-		strings.TrimSpace(o.User) != "" && o.Chat == strings.TrimSpace(o.Chat) &&
-		allowed(f.AllowedOpenIDs, o.User) &&
-		(o.Chat != "" && (len(f.AllowedChatIDs) == 0 || allowed(f.AllowedChatIDs, o.Chat)) ||
-			o.Chat == "" && len(f.AllowedChatIDs) == 0)
+	ch, ok := s.cfg.Remote.ChannelByID(o.Channel)
+	if !ok || !ch.Enabled || ch.Type != o.Platform {
+		return false
+	}
+	if o.App == "" || o.App != ch.AppID() {
+		return false
+	}
+	if strings.TrimSpace(o.Tenant) == "" || strings.TrimSpace(o.Tenant) != o.Tenant {
+		return false
+	}
+	if strings.TrimSpace(o.User) == "" || o.Chat != strings.TrimSpace(o.Chat) {
+		return false
+	}
+	if !ch.AllowsUser(o.User) {
+		return false
+	}
+	if o.Chat != "" {
+		return ch.AllowsChat(o.Chat)
+	}
+	return len(ch.Allowlist.Chats) == 0
 }
 
 func (s *DiscussionService) change(o DiscussionOwner, f func(*discussionSnapshot) error) error {

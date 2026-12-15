@@ -14,33 +14,26 @@ import (
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
-// Feishu error codes indicating an expired or invalidated access token (matching
-// oapi-sdk-go/v3/core/constants.go).
 const (
 	feishuErrCodeTenantAccessTokenInvalid = 99991663
 	feishuErrCodeAppAccessTokenInvalid    = 99991664
 	feishuErrCodeAccessTokenInvalid       = 99991671
+	sdkReqTimeout                         = 10 * time.Second
 )
 
-// sharedTokenCache replaces oapi-sdk-go's default localCache, which relies on Go's
-// monotonic clock (time.Now().Add(ttl) / After(time.Now())). On macOS, the monotonic
-// clock pauses during system sleep while Feishu's server-side token TTL keeps elapsing,
-// leaving expired tokens stuck in cache after wake-up.
 var sharedTokenCache = newWallClockTokenCache(time.Now)
 
 func init() {
-	// Install once at package init before any concurrent goroutine or test creates a
-	// lark.Client, avoiding races on larkcore's package-global tokenManager.
 	larkcore.NewCache(&larkcore.Config{TokenCache: sharedTokenCache})
 }
 
 type cachedTokenEntry struct {
 	value    string
-	expireAt time.Time // wall-clock only (monotonic reading stripped via Round(0))
+	expireAt time.Time
 }
 
-// wallClockTokenCache implements larkcore.Cache using wall-clock expiration so laptop
-// sleep/wake cycles do not extend cached token lifetimes past Feishu's real expiry.
+// wallClockTokenCache uses wall-clock expiration so laptop sleep/wake cycles do not extend cached
+// Feishu token lifetimes past their true server-side expiry.
 type wallClockTokenCache struct {
 	mu      sync.Mutex
 	now     func() time.Time
@@ -58,7 +51,6 @@ func newWallClockTokenCache(now func() time.Time) *wallClockTokenCache {
 }
 
 func (c *wallClockTokenCache) wallNow() time.Time {
-	// Round(0) is the canonical Go idiom to strip the monotonic clock reading.
 	return c.now().Round(0)
 }
 
@@ -90,8 +82,6 @@ func (c *wallClockTokenCache) Set(_ context.Context, key, value string, ttl time
 	return nil
 }
 
-// InvalidateToken evicts any cached entry matching token (compare-and-evict so a late
-// failure from a stale token cannot wipe a newer token refreshed concurrently).
 func (c *wallClockTokenCache) InvalidateToken(token string) {
 	if token == "" {
 		return
@@ -105,10 +95,6 @@ func (c *wallClockTokenCache) InvalidateToken(token string) {
 	}
 }
 
-// tokenInvalidatingHTTPClient wraps a larkcore.HttpClient and evicts the rejected Bearer
-// token from cache whenever Feishu responds with an invalid-token business code. This
-// works in tandem with oapi-sdk-go/v3/core/httptransport.go, which retries once on those
-// codes without clearing its own cache.
 type tokenInvalidatingHTTPClient struct {
 	base  larkcore.HttpClient
 	cache *wallClockTokenCache
@@ -156,8 +142,6 @@ func isInvalidTokenCode(code int) bool {
 		code == feishuErrCodeAccessTokenInvalid
 }
 
-// newLarkClient creates a Feishu REST client with bounded timeout and automatic
-// stale-token eviction so the SDK's built-in retry fetches a fresh token on 99991663.
 func newLarkClient(appID, appSecret string, opts ...lark.ClientOptionFunc) *lark.Client {
 	return newLarkClientWithHTTPClient(appID, appSecret, &http.Client{Timeout: sdkReqTimeout}, opts...)
 }

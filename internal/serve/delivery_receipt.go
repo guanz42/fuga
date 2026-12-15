@@ -3,7 +3,6 @@ package serve
 import (
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -14,23 +13,42 @@ func isDeliveryEvent(name string) bool {
 	return name == "local_committed" || name == "branch_committed"
 }
 
-func deliveryKey(task, recipient string, seq int64, sha string) string {
-	return "delivery:" + state.SHA256String(fmt.Sprintf("%s\x00%s\x00%d\x00%s", task, recipient, seq, sha))
+func deliveryKey(task, channelID, recipient string, seq int64, sha string) string {
+	return "delivery:" + state.SHA256String(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", task, channelID, recipient, seq, sha))
 }
 
-func (w *Watcher) recipient(chat string) string {
-	if chat != "" {
-		return chat
+func (w *Watcher) deliveryRecipient(channelID, chatID string) (string, string) {
+	if channelID != "" && chatID != "" {
+		return channelID, chatID
 	}
-	return strings.TrimSpace(w.feishu.NotifyChatID)
+	if channelID != "" {
+		if ch, ok := w.remote.ChannelByID(channelID); ok {
+			if target := ch.DefaultNotifyChat(); target != "" {
+				return ch.ID, target
+			}
+		}
+		return channelID, ""
+	}
+	for _, ch := range w.remote.EnabledChannels() {
+		if ch.DefaultNotify {
+			if target := ch.DefaultNotifyChat(); target != "" {
+				return ch.ID, target
+			}
+		}
+	}
+	return "", ""
 }
 
-// BeginDelivery gives a button callback a chance to update its own card
+// BeginDelivery gives an IM button callback a chance to update its own card
 // before the watcher emits a separate delivery alert. No cursor is advanced
 // for a pending receipt. On crash or timeout the event remains deliverable.
-func (w *Watcher) BeginDelivery(task, chat, user string) func(int64, string) {
-	recipient := w.recipient(w.taskChatID(task))
-	if recipient == "" || (recipient != chat && recipient != user) {
+func (w *Watcher) BeginDelivery(task, channelID, chat, user string) func(int64, string) {
+	route := w.taskRoute(task)
+	chID, recipient := w.deliveryRecipient(route.ChannelID, route.ChatID)
+	if chID == "" && channelID != "" {
+		chID, recipient = w.deliveryRecipient(channelID, "")
+	}
+	if chID == "" || recipient == "" || chID != channelID || (recipient != chat && recipient != user) {
 		return func(int64, string) {}
 	}
 	w.mu.Lock()
@@ -52,7 +70,7 @@ func (w *Watcher) BeginDelivery(task, chat, user string) func(int64, string) {
 		defer release()
 		timer.Stop()
 		if seq > 0 && sha != "" {
-			if _, err := w.ClaimEvent(deliveryKey(task, recipient, seq, sha)); err != nil {
+			if _, err := w.ClaimEvent(deliveryKey(task, chID, recipient, seq, sha)); err != nil {
 				slog.Warn("delivery receipt not persisted; keeping alert", "task_id", task)
 			}
 		}
@@ -60,6 +78,12 @@ func (w *Watcher) BeginDelivery(task, chat, user string) func(int64, string) {
 }
 
 func (w *Watcher) deliveryAcknowledged(n Notification) bool {
-	return isDeliveryEvent(n.Event) && n.DeliveryCommitSHA != "" &&
-		w.HasProcessedEvent(deliveryKey(n.TaskID, w.recipient(n.TargetChatID), n.TransitionSeq, n.DeliveryCommitSHA))
+	if !isDeliveryEvent(n.Event) || n.DeliveryCommitSHA == "" {
+		return false
+	}
+	chID, recipient := w.deliveryRecipient(n.TargetChannelID, n.TargetChatID)
+	if chID == "" || recipient == "" {
+		return false
+	}
+	return w.HasProcessedEvent(deliveryKey(n.TaskID, chID, recipient, n.TransitionSeq, n.DeliveryCommitSHA))
 }

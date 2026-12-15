@@ -6,14 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
 // ServeStateVersion is the schema version persisted in serve-state.json.
-const ServeStateVersion = 1
+const ServeStateVersion = 2
 
-// processedEventTTL bounds how long Feishu event_id dedupe entries are retained.
+// processedEventTTL bounds how long inbound event dedupe entries and action tokens are retained.
 const processedEventTTL = 7 * 24 * time.Hour
+
+const maxActionTokens = 4096
 
 // TaskCursor is the logical cursor for a single task's event stream, keyed by transition_seq.
 type TaskCursor struct {
@@ -23,24 +26,45 @@ type TaskCursor struct {
 	UpdatedAt         string `json:"updated_at"`
 }
 
-// ServeState is the durable serve-side cursor and dedupe state, persisted separately from
-// task directories in ~/.fuga/serve-state.json (Q-008).
-type ServeState struct {
-	Version           int                   `json:"version"`
-	TaskCursors       map[string]TaskCursor `json:"task_cursors"`
-	ProcessedEvents   map[string]int64      `json:"processed_events"`
-	TaskNotifyChats   map[string]string     `json:"task_notify_chats,omitempty"`
-	TaskProgressCards map[string]string     `json:"task_progress_cards,omitempty"`
+// TaskRoute binds a task to its originating IM channel/chat and tracks per-channel live progress
+// card message IDs for in-place patching.
+type TaskRoute struct {
+	ChannelID        string            `json:"channel_id,omitempty"`
+	ChatID           string            `json:"chat_id,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	ProgressMessages map[string]string `json:"progress_messages,omitempty"`
 }
 
-// newServeState returns an initialized empty ServeState.
+// ActionTokenRecord stores a compact server-side callback payload bound to an opaque short token
+// so platforms with strict callback byte limits (e.g. Telegram 64B, WeCom 128B) remain tamper-proof.
+type ActionTokenRecord struct {
+	ChannelID     string            `json:"channel_id"`
+	UserID        string            `json:"user_id,omitempty"`
+	ChatID        string            `json:"chat_id,omitempty"`
+	TaskID        string            `json:"task_id,omitempty"`
+	TransitionSeq int64             `json:"transition_seq,omitempty"`
+	Action        string            `json:"action"`
+	Params        map[string]string `json:"params,omitempty"`
+	ExpiresAt     int64             `json:"expires_at"`
+}
+
+// ServeState is the durable serve-side cursor, route, action token, and dedupe state,
+// persisted separately from task directories in ~/.fuga/serve-state.json.
+type ServeState struct {
+	Version         int                          `json:"version"`
+	TaskCursors     map[string]TaskCursor        `json:"task_cursors"`
+	ProcessedEvents map[string]int64             `json:"processed_events"`
+	TaskRoutes      map[string]TaskRoute         `json:"task_routes,omitempty"`
+	ActionTokens    map[string]ActionTokenRecord `json:"action_tokens,omitempty"`
+}
+
 func newServeState() ServeState {
 	return ServeState{
-		Version:           ServeStateVersion,
-		TaskCursors:       make(map[string]TaskCursor),
-		ProcessedEvents:   make(map[string]int64),
-		TaskNotifyChats:   make(map[string]string),
-		TaskProgressCards: make(map[string]string),
+		Version:         ServeStateVersion,
+		TaskCursors:     make(map[string]TaskCursor),
+		ProcessedEvents: make(map[string]int64),
+		TaskRoutes:      make(map[string]TaskRoute),
+		ActionTokens:    make(map[string]ActionTokenRecord),
 	}
 }
 
@@ -59,34 +83,39 @@ func LoadServeState(path string) (ServeState, error) {
 			return ServeState{}, fmt.Errorf("parse serve-state %s: %w", path, err)
 		}
 	}
-	if st.Version == 0 {
-		st.Version = ServeStateVersion
+	if st.Version != 0 && st.Version != ServeStateVersion {
+		return ServeState{}, fmt.Errorf("unsupported serve-state version %d (expected %d)", st.Version, ServeStateVersion)
 	}
+	st.Version = ServeStateVersion
 	if st.TaskCursors == nil {
 		st.TaskCursors = make(map[string]TaskCursor)
 	}
 	if st.ProcessedEvents == nil {
 		st.ProcessedEvents = make(map[string]int64)
 	}
-	if st.TaskNotifyChats == nil {
-		st.TaskNotifyChats = make(map[string]string)
+	if st.TaskRoutes == nil {
+		st.TaskRoutes = make(map[string]TaskRoute)
 	}
-	if st.TaskProgressCards == nil {
-		st.TaskProgressCards = make(map[string]string)
+	if st.ActionTokens == nil {
+		st.ActionTokens = make(map[string]ActionTokenRecord)
 	}
 	return st, nil
 }
 
 // SaveServeState atomically writes serve-state.json via .tmp -> Sync -> Close -> Rename with mode 0600.
 func SaveServeState(path string, st ServeState) error {
-	if st.Version == 0 {
-		st.Version = ServeStateVersion
-	}
+	st.Version = ServeStateVersion
 	if st.TaskCursors == nil {
 		st.TaskCursors = make(map[string]TaskCursor)
 	}
 	if st.ProcessedEvents == nil {
 		st.ProcessedEvents = make(map[string]int64)
+	}
+	if st.TaskRoutes == nil {
+		st.TaskRoutes = make(map[string]TaskRoute)
+	}
+	if st.ActionTokens == nil {
+		st.ActionTokens = make(map[string]ActionTokenRecord)
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -124,15 +153,31 @@ func SaveServeState(path string, st ServeState) error {
 	return nil
 }
 
-// pruneProcessedEvents drops dedupe entries older than processedEventTTL (by stored unix ts).
 func (s *ServeState) pruneProcessedEvents(now time.Time) {
-	if len(s.ProcessedEvents) == 0 {
-		return
-	}
 	cutoff := now.Add(-processedEventTTL).Unix()
 	for id, ts := range s.ProcessedEvents {
 		if ts < cutoff {
 			delete(s.ProcessedEvents, id)
+		}
+	}
+	nowUnix := now.Unix()
+	for tok, rec := range s.ActionTokens {
+		if rec.ExpiresAt > 0 && rec.ExpiresAt <= nowUnix {
+			delete(s.ActionTokens, tok)
+		}
+	}
+	if len(s.ActionTokens) > maxActionTokens {
+		type pair struct {
+			tok string
+			exp int64
+		}
+		all := make([]pair, 0, len(s.ActionTokens))
+		for tok, rec := range s.ActionTokens {
+			all = append(all, pair{tok: tok, exp: rec.ExpiresAt})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].exp < all[j].exp })
+		for _, p := range all[:len(all)-maxActionTokens] {
+			delete(s.ActionTokens, p.tok)
 		}
 	}
 }

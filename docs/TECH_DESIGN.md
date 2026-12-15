@@ -10,7 +10,7 @@
 
 | 维度 | 选型 | 理由与红线 |
 | :--- | :--- | :--- |
-| **语言与依赖（ADR-002）** | **Go 1.22+ 单二进制** | 核心 8 包（`config/state/gitops/provider/validator/prompt/engine/report`）与 `internal/serve` 严守 Go 标准库零第三方依赖；仅边缘适配层 `internal/serve/feishu` 克制引入官方飞书 SDK（`github.com/larksuite/oapi-sdk-go/v3@v3.14.0`），由 `internal/serve/boundary_test.go` 自动化守卫。 |
+| **语言与依赖（ADR-004）** | **Go 1.22+ 单二进制** | 不强制“仅限纯 Go 标准库”，但禁止随意引入第三方依赖；仅在确有必要时克制引入权威、轻量的 Go 库并封装在包内部或边缘适配层（如 `internal/serve/channel/feishu` 的 `github.com/larksuite/oapi-sdk-go/v3@v3.14.0`），严禁向任意 `internal/*` 导出接口泄漏第三方类型，由 `internal/serve/boundary_test.go` 自动化守卫。 |
 | **状态与事件流** | **本地文件（JSON + Markdown + `events.jsonl`）** | 单任务目录 `~/.fuga/runs/<task-id>/`，`state.json` 走 `.tmp → Sync → Close → os.Rename` 原子落盘；`events.jsonl` 追加单调 `transition_seq` 事件供 CLI、Web SSE 与飞书通知共享。 |
 | **引擎与交互解耦** | **`internal/engine` 纯 Go 控制接口** | 单向依赖：`cmd/fuga` → `{internal/serve, internal/engine}`，`internal/serve` → `internal/engine` → `{config, state, gitops, provider, validator, prompt, report}`。`internal/engine` 严禁反向依赖 `internal/serve`，二者均严禁读 `os.Stdin` 或调 `os.Exit`。 |
 | **工作区隔离** | **`git worktree add --detach` + 子进程 `GIT_CONFIG` 禁 `push` + 后端原生沙箱（ADR-005）** | 严格存放在 `~/.fuga/runs/`，强制拒绝 `/tmp`、`/private/tmp`、`$TMPDIR` 与原仓库内部（实测 Codex `workspace-write` 默认放行 `/tmp` 和 `$TMPDIR`）；共享原仓对象库秒级建单，清理时同步注销 worktree。 |

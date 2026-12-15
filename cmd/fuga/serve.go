@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,7 +20,8 @@ import (
 	"fuga/internal/config"
 	"fuga/internal/presentation"
 	"fuga/internal/serve"
-	"fuga/internal/serve/feishu"
+	"fuga/internal/serve/channel/feishu"
+	"fuga/internal/serve/mobile"
 )
 
 func runServeCommand(args []string, stdout, stderr io.Writer) int {
@@ -33,12 +35,13 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	flags.SetOutput(io.Discard)
 	flags.Usage = func() {}
 
-	var listenFlag, runsRootFlag, tokenFileFlag string
-	var noFeishu bool
+	var listenFlag, runsRootFlag, tokenFileFlag, channelFlag string
+	var noIM bool
 	flags.StringVar(&listenFlag, "listen", "", "监听地址（默认读取 remote.listen_addr 或使用 127.0.0.1:7788）")
 	flags.StringVar(&runsRootFlag, "runs-root", "", "覆盖 runs_root 目录")
 	flags.StringVar(&tokenFileFlag, "token-file", "", "服务令牌文件路径（权限 0600，监听非回环地址且未设置 FUGA_SERVE_TOKEN 时必填）")
-	flags.BoolVar(&noFeishu, "no-feishu", false, "禁用飞书通知和长连接")
+	flags.BoolVar(&noIM, "no-im", false, "禁用所有 IM 渠道通知与入站接入")
+	flags.StringVar(&channelFlag, "channel", "", "仅启用指定的 IM 渠道 ID（逗号分隔）")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -93,28 +96,32 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return cliError(stderr, "serve", err, exitUsageOrBl)
 	}
 
-	// Fail-Closed Feishu validation: when enabled and not --no-feishu, credentials must be complete.
-	var notifier serve.Notifier
-	var longConn *feishu.LongConn
-	if cfg.Remote.Feishu.Enabled && !noFeishu {
-		appID := strings.TrimSpace(cfg.Remote.Feishu.AppID)
-		appSecret := strings.TrimSpace(cfg.Remote.Feishu.AppSecret)
-		if appID == "" || appSecret == "" {
-			return cliError(stderr, "serve",
-				errors.New("已启用 remote.feishu.enabled，但缺少 app_id 或 app_secret。请检查 ~/.fuga/config.json 或 FUGA_FEISHU_*，也可使用 --no-feishu"),
-				exitUsageOrBl)
+	var channelFilter []string
+	if raw := strings.TrimSpace(channelFlag); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				channelFilter = append(channelFilter, part)
+			}
 		}
-		notifyChat := strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID)
-		cn, cerr := feishu.NewCardNotifier(appID, appSecret, notifyChat)
-		if cerr != nil {
-			return cliError(stderr, "serve", cerr, exitUsageOrBl)
+	}
+
+	// Build active IM adapters via Fail-Closed validation.
+	router := mobile.NewChannelRouter()
+	var adapters []mobile.ChannelAdapter
+	var activeChannelLabels []string
+	if !noIM {
+		for _, ch := range cfg.Remote.EnabledChannels() {
+			if len(channelFilter) > 0 && !slices.Contains(channelFilter, ch.ID) {
+				continue
+			}
+			adapter, aerr := buildChannelAdapter(ch)
+			if aerr != nil {
+				return cliError(stderr, "serve", aerr, exitUsageOrBl)
+			}
+			router.Register(ch, adapter)
+			adapters = append(adapters, adapter)
+			activeChannelLabels = append(activeChannelLabels, ch.ID+"("+ch.Type+")")
 		}
-		notifier = cn
-		lc, lerr := feishu.NewLongConn(appID, appSecret)
-		if lerr != nil {
-			return cliError(stderr, "serve", lerr, exitUsageOrBl)
-		}
-		longConn = lc
 	}
 
 	pollInterval := time.Duration(cfg.Remote.PollInterval) * time.Millisecond
@@ -122,24 +129,26 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		pollInterval = time.Duration(config.DefaultPollIntervalMS) * time.Millisecond
 	}
 
+	var notifRouter serve.NotificationRouter
+	if len(adapters) > 0 {
+		notifRouter = router
+	}
 	actions := serve.NewActionService(cfg, runsRoot, nil, nil)
 	srv, err := serve.New(serve.Options{
 		RunsRoot:     runsRoot,
 		PollInterval: pollInterval,
-		Notifier:     notifier,
+		Router:       notifRouter,
 		Auth:         authPolicy,
 		Actions:      actions,
 	})
 	if err != nil {
 		return cliError(stderr, "serve", err, exitFailed)
 	}
-	if baseURL := strings.TrimSpace(cfg.Remote.Feishu.ConsoleBaseURL); baseURL != "" {
-		srv.Watcher().SetConsoleBaseURL(baseURL)
-	}
+
 	var discussion *serve.DiscussionService
-	if longConn != nil {
-		sdkClient := longConn.NewSDKClient()
-		if cfg.Remote.Feishu.Discussion.Enabled {
+	var controller *mobile.InteractionController
+	if len(adapters) > 0 {
+		if cfg.Remote.Discussion.Enabled {
 			serveStatePath, err := serve.DefaultServeStatePath()
 			if err != nil {
 				return cliError(stderr, "serve", err, exitFailed)
@@ -149,7 +158,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				cfg,
 				actions,
 				srv.Watcher(),
-				feishu.NewDiscussionSender(sdkClient),
+				router.DiscussionSender(),
 			)
 			if err != nil {
 				return cliError(stderr, "serve", err, exitFailed)
@@ -157,32 +166,17 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			defer discussion.Close()
 			srv.SetDiscussion(discussion)
 		}
-		cmdCfg := feishu.CommandConfig{
-			AllowedOpenIDs: cfg.Remote.Feishu.AllowedOpenIDs,
-			AllowedChatIDs: cfg.Remote.Feishu.AllowedChatIDs,
-		}
-		menuHandler := feishu.NewMenuHandler(cmdCfg, srv.Watcher(), actions)
-		menuHandler.Discussion = discussion
-		sendText := feishu.NewSDKSendTextFunc(sdkClient)
-		menuHandler.SetMenuPush(feishu.NewSDKPushCardFunc(sdkClient), sendText, actions.Jobs())
-		cardHandler := feishu.NewCardActionHandler(
-			cmdCfg,
-			srv.Watcher(),
-			actions,
-			feishu.CardActionOptions{
-				Discussion:     discussion,
-				ConsoleBaseURL: cfg.Remote.Feishu.ConsoleBaseURL,
-				Tracker:        actions.Jobs(),
-				TaskChats:      srv.Watcher(),
-				HasNotifyChat:  strings.TrimSpace(cfg.Remote.Feishu.NotifyChatID) != "",
-				PatchCard:      feishu.NewSDKPatchCardFunc(sdkClient),
-				SendText:       sendText,
-				SendCard:       feishu.NewSDKSendCardFunc(sdkClient),
-			},
-		)
-		if err := longConn.InstallHandler(feishu.BuildEventDispatcher(menuHandler, cardHandler)); err != nil {
-			return cliError(stderr, "serve", err, exitFailed)
-		}
+		controller = mobile.NewInteractionController(mobile.ControllerOptions{
+			Router:         router,
+			Deduper:        srv.Watcher(),
+			Actions:        actions,
+			Routes:         srv.Watcher(),
+			Tokens:         srv.Watcher(),
+			Discussion:     discussion,
+			Tracker:        actions.Jobs(),
+			Handoff:        srv.Handoff(),
+			ConsoleBaseURL: cfg.Remote.ConsoleBaseURL,
+		})
 	}
 
 	ln, err := net.Listen("tcp", listenAddr)
@@ -211,12 +205,13 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		defer bgWG.Done()
 		srv.Watcher().Run(runCtx)
 	}()
-	if longConn != nil {
+	for _, adapter := range adapters {
+		ad := adapter
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			if lerr := longConn.Start(runCtx); lerr != nil && !errors.Is(lerr, context.Canceled) {
-				fmt.Fprintf(stderr, "fuga serve: 飞书长连接已停止： %v\n", lerr)
+			if lerr := ad.Start(runCtx, controller); lerr != nil && !errors.Is(lerr, context.Canceled) {
+				fmt.Fprintf(stderr, "fuga serve: IM 渠道 %s(%s) 已停止： %v\n", ad.ID(), ad.Platform(), lerr)
 			}
 		}()
 	}
@@ -231,8 +226,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		serveErrCh <- nil
 	}()
 
-	fmt.Fprintf(stdout, "Fuga 控制台已启动 http://%s（runs_root=%s，仅回环访问：%s，飞书：%s）\n",
-		ln.Addr().String(), runsRoot, presentation.YesNo(loopback), presentation.YesNo(longConn != nil))
+	channelsSummary := "无"
+	if len(activeChannelLabels) > 0 {
+		channelsSummary = strings.Join(activeChannelLabels, ", ")
+	}
+	fmt.Fprintf(stdout, "Fuga 控制台已启动 http://%s（runs_root=%s，仅回环访问：%s，IM 渠道：%s）\n",
+		ln.Addr().String(), runsRoot, presentation.YesNo(loopback), channelsSummary)
 
 	var exitCode = exitOK
 	select {
@@ -244,8 +243,6 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 
-	// Graceful shutdown: stop accepting new HTTP requests & Feishu messages, then cancel and wait for
-	// any in-process async resume goroutines to terminate child process groups cleanly (R-AC-05).
 	cancelRun()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
@@ -257,4 +254,15 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	fmt.Fprintln(stdout, "Fuga 控制台已停止")
 	return exitCode
+}
+
+func buildChannelAdapter(ch config.ChannelConfig) (mobile.ChannelAdapter, error) {
+	switch ch.Type {
+	case config.ChannelTypeFeishu:
+		return feishu.NewAdapter(ch)
+	case config.ChannelTypeTelegram, config.ChannelTypeDingTalk, config.ChannelTypeWeCom:
+		return nil, fmt.Errorf("IM 渠道 %q（类型 %s）已列入架构演进计划，当前版本尚未内置该适配器，请将其 enabled 设为 false 或使用 --no-im", ch.ID, ch.Type)
+	default:
+		return nil, fmt.Errorf("未知的 IM 渠道类型 %q（渠道 %q）", ch.Type, ch.ID)
+	}
 }

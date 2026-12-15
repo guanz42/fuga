@@ -28,7 +28,7 @@ func (s *DiscussionService) handoff(ctx context.Context, o DiscussionOwner, d *D
 		return
 	}
 	expected := state.DiscussionSource{ID: d.ID, Version: d.Current.Number, Digest: d.ConfirmDigest,
-		RouteHash: discussionRouteHash(o.App, o.User, o.Chat)}
+		RouteHash: discussionRouteHash(o.Channel, o.App, o.User, o.Chat)}
 	completed := func(_ *discussionSnapshot, live *Discussion) error {
 		if live.Phase != discussionCreating || live.TaskID != d.TaskID || live.ConfirmDigest != expected.Digest ||
 			(live.Launch != "INIT_INTENT" && live.Launch != "RESERVED") {
@@ -91,7 +91,7 @@ func (s *DiscussionService) handoff(ctx context.Context, o DiscussionOwner, d *D
 	_, statErr := os.Lstat(dir)
 	if d.Launch != "RESERVED" || !errors.Is(statErr, os.ErrNotExist) {
 		st, err := s.loadDiscussionTask(d.TaskID)
-		if err == nil && matches(st) && s.watcher.registerTaskChat(d.TaskID, o.Chat, "", true) == nil {
+		if err == nil && matches(st) && s.watcher.registerTaskRoute(d.TaskID, o.Channel, o.Chat, "", "", true) == nil {
 			_ = update(completed)
 			return
 		}
@@ -146,7 +146,7 @@ func (s *DiscussionService) handoff(ctx context.Context, o DiscussionOwner, d *D
 			if state.SHA256String(repo) != b.RepoHash || configDigest(cfg) != b.ConfigHash {
 				return errors.New("confirmed repository configuration changed")
 			}
-			if err := s.watcher.registerTaskChat(d.TaskID, o.Chat, "", true); err != nil {
+			if err := s.watcher.registerTaskRoute(d.TaskID, o.Channel, o.Chat, "", "", true); err != nil {
 				return err
 			}
 			err = update(func(_ *discussionSnapshot, live *Discussion) error {
@@ -209,8 +209,8 @@ func configDigest(cfg config.Config) string {
 	return state.SHA256String(string(data))
 }
 
-func discussionRouteHash(app, user, chat string) string {
-	route, _ := json.Marshal([]string{app, user, chat})
+func discussionRouteHash(channel, app, user, chat string) string {
+	route, _ := json.Marshal([]string{channel, app, user, chat})
 	return state.SHA256String(string(route))
 }
 

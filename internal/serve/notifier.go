@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +27,7 @@ type BlockingItem struct {
 	AttemptID string `json:"attempt_id"` // report attempt_id used to disambiguate ignore --report
 	Severity  string `json:"severity"`
 	Claim     string `json:"claim"`
+	Location  string `json:"location,omitempty"`
 }
 
 // StageTimelineItem summarizes one required workflow stage for progress card rendering.
@@ -38,16 +38,21 @@ type StageTimelineItem struct {
 	DurationMS int64
 }
 
-// Notification is the structured payload handed to a Notifier when a task undergoes a real
-// state transition worth telling a human about (docs/TECH_DESIGN.md §8.1).
+// Notification is the structured payload handed to a NotificationRouter when a task undergoes a
+// state transition or live activity heartbeat worth showing to a human.
 type Notification struct {
 	TaskID                 string
 	TaskTitle              string
+	RepoAlias              string
+	BaseSHA                string
+	CheckpointSHA          string
 	TransitionSeq          int64
 	Stage                  string
 	Event                  string
 	DeliveryMode           string // DeliveryModeProgress | DeliveryModeAlert
-	TargetChatID           string // optional per-task override chat_id (empty -> notifier default)
+	TargetChannelID        string // originating channel_id (empty -> fan out to default_notify channels)
+	TargetChatID           string // originating chat_id (empty -> channel default notify chat)
+	TargetThreadID         string // optional originating thread/topic ID
 	TaskStatus             string
 	QualityStatus          string
 	Summary                string
@@ -66,6 +71,8 @@ type Notification struct {
 	TokensUsed             *int64
 	CostUSD                *float64
 	StageTimeline          []StageTimelineItem
+	ActivityPulse          *ActivityPulse
+	DiffStat               *DiffStat
 	VerificationConclusion VerificationConclusion
 	VerificationHistorical bool
 	DesignReviewSummary    string
@@ -78,32 +85,35 @@ type Notification struct {
 	DeliveryBranch         string
 	DeliveryCommitSHA      string
 	Blocking               []BlockingItem
+	IgnoredFindings        []state.IgnoredFinding
 	ConsoleURL             string
+	ConsoleDiffURL         string
+	ConsoleEvidenceURL     string
 	CandidateAvailable     bool
 	CanCancel              bool
 	Stale                  bool
 }
 
-// Notifier is a pluggable outbound notification sink (Feishu in production, FakeNotifier in tests).
-type Notifier interface {
+// NotificationRouter is the multi-channel outbound sink wired into Watcher (implemented by
+// mobile.ChannelRouter in production and FakeRouter in tests).
+type NotificationRouter interface {
 	Name() string
-	Notify(ctx context.Context, n Notification) error
+	DispatchProgress(ctx context.Context, n Notification, existingMsgIDs map[string]string) map[string]string
+	DispatchAlert(ctx context.Context, n Notification) error
 }
 
-// ProgressNotifier is an optional Notifier extension supporting message-ID tracking and in-place
-// progress card patching (Scheme A: live-updated main progress card + fresh alert cards).
-type ProgressNotifier interface {
-	Notifier
-	SendAndTrack(ctx context.Context, n Notification) (messageID string, err error)
-	PatchProgress(ctx context.Context, messageID string, n Notification) error
+// TaskRouteRegistrar allows inbound IM controllers to bind a task's originating route and initial
+// progress message ID, and to coordinate delivery receipt deduplication.
+type TaskRouteRegistrar interface {
+	RegisterTaskRoute(taskID, channelID, chatID, threadID, progressMsgID string)
+	BeginDelivery(taskID, channelID, chatID, userID string) func(seq int64, sha string)
 }
 
-// TaskChatRegistrar allows inbound adapters (e.g. Feishu create-task card) to bind a task's
-// originating chat_id and initial progress card message_id to Watcher persistence.
-type TaskChatRegistrar interface {
-	RegisterTaskChat(taskID, chatID, progressMsgID string)
-	// Finish with (0, "") when no receipt reached the originating chat.
-	BeginDelivery(taskID, chatID, openID string) func(seq int64, sha string)
+// ActionTokenStore persists short opaque callback tokens in ServeState.
+type ActionTokenStore interface {
+	SaveActionToken(token string, rec ActionTokenRecord) error
+	LookupActionToken(token string) (ActionTokenRecord, bool)
+	DeleteActionToken(token string) error
 }
 
 // alertEvents always trigger a fresh alert card regardless of prior status delta.
@@ -144,23 +154,18 @@ var progressEvents = map[string]struct{}{
 	"finding_ignored": {},
 }
 
-// terminalTaskStatuses trigger an alert notification when a task transitions into them.
 var terminalTaskStatuses = map[string]struct{}{
 	state.TaskWaitingUser: {},
 	state.TaskCompleted:   {},
 	state.TaskFailed:      {},
 }
 
-// notableQualityStatuses trigger an alert notification when the quality status changes into them.
 var notableQualityStatuses = map[string]struct{}{
 	state.QualityPassed:            {},
 	state.QualityAcceptedWithRisks: {},
 	state.QualityFailed:            {},
 }
 
-// classifyNotification classifies ev relative to prev into DeliveryModeAlert, DeliveryModeProgress,
-// or "" (skip). task_initialized is explicitly skipped so creating and immediately running a task
-// never emits a misleading WAITING_USER alert card.
 func classifyNotification(ev state.Event, prev TaskCursor) string {
 	if ev.Event == "task_initialized" {
 		return ""
@@ -180,14 +185,10 @@ func classifyNotification(ev state.Event, prev TaskCursor) string {
 	return ""
 }
 
-// isNotifiableTransition reports whether ev (relative to prev) produces either a progress update
-// or an alert notification.
 func isNotifiableTransition(ev state.Event, prev TaskCursor) bool {
 	return classifyNotification(ev, prev) != ""
 }
 
-// NotificationForEvent decides whether ev (relative to the prior cursor) is a real transition worth
-// notifying, and if so builds its Notification. It returns (zero, false) when ev should be skipped.
 func (w *Watcher) notificationForEvent(taskDir string, ev state.Event, prev TaskCursor) (Notification, bool) {
 	mode := classifyNotification(ev, prev)
 	if mode == "" {
@@ -197,30 +198,54 @@ func (w *Watcher) notificationForEvent(taskDir string, ev state.Event, prev Task
 }
 
 func (w *Watcher) buildNotification(taskDir string, ev state.Event, mode string) Notification {
+	route := w.taskRoute(ev.TaskID)
 	n := Notification{
-		TaskID:        ev.TaskID,
-		TransitionSeq: ev.TransitionSeq,
-		Stage:         ev.Stage,
-		Event:         ev.Event,
-		DeliveryMode:  mode,
-		TargetChatID:  w.taskChatID(ev.TaskID),
-		TaskStatus:    ev.TaskStatus,
-		QualityStatus: ev.QualityStatus,
-		Summary:       ev.Summary,
-		ReasonCode:    ev.ReasonCode,
-		ConsoleURL:    w.consoleURL(ev.TaskID),
+		TaskID:          ev.TaskID,
+		TransitionSeq:   ev.TransitionSeq,
+		Stage:           ev.Stage,
+		Event:           ev.Event,
+		DeliveryMode:    mode,
+		TargetChannelID: route.ChannelID,
+		TargetChatID:    route.ChatID,
+		TargetThreadID:  route.ThreadID,
+		TaskStatus:      ev.TaskStatus,
+		QualityStatus:   ev.QualityStatus,
+		Summary:         ev.Summary,
+		ReasonCode:      ev.ReasonCode,
+		ConsoleURL:      w.consoleURL(ev.TaskID, "overview", route.ChannelID),
+		ConsoleDiffURL:  w.consoleURL(ev.TaskID, "diff", route.ChannelID),
+		ConsoleEvidenceURL: w.consoleURL(ev.TaskID, "evidence", route.ChannelID),
 	}
-	n.DesignChat = w.feishu.Discussion.Enabled && n.TargetChatID != ""
+	n.DesignChat = w.remote.Discussion.Enabled && n.TargetChatID != ""
 	var st state.TaskState
 	if taskDir != "" {
 		if loaded, err := state.Load(taskDir); err == nil && loaded.TaskID == ev.TaskID {
 			st = loaded
 			PopulateNotificationFromState(taskDir, st, &n, w.jobActive)
+			if n.RepoAlias == "" {
+				n.RepoAlias = w.repoAliasForPath(st.OrigRepo)
+			}
+			if mode == DeliveryModeProgress && st.TaskStatus == state.TaskRunning {
+				n.ActivityPulse = ReadActivityPulse(taskDir, st, w.now())
+			}
 		}
 	}
 	n.VerificationHistorical = st.TaskID == "" || ev.TransitionSeq == 0 || st.TransitionSeq != ev.TransitionSeq
 	n.VerificationConclusion = n.verificationForEvent(st)
 	return n
+}
+
+func (w *Watcher) repoAliasForPath(origRepo string) string {
+	origRepo = filepath.Clean(strings.TrimSpace(origRepo))
+	if origRepo == "" {
+		return ""
+	}
+	for alias, p := range w.remote.AllowedRepos {
+		if filepath.Clean(strings.TrimSpace(p)) == origRepo {
+			return alias
+		}
+	}
+	return filepath.Base(origRepo)
 }
 
 // FormatModelBinding formats a frozen model binding as "cli / actual_model".
@@ -349,10 +374,14 @@ func shortStageExecutor(stage, providerName, model string, st state.TaskState) s
 	return p
 }
 
-// PopulateNotificationFromState fills Notification fields from a live TaskState (shared by Watcher
-// and Feishu CardActionHandler so cards rendered by callbacks carry the same rich metadata).
+// PopulateNotificationFromState fills Notification fields from a live TaskState.
 func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notification, active jobActive) {
 	n.TaskTitle = strings.TrimSpace(st.Title)
+	if n.RepoAlias == "" && st.OrigRepo != "" {
+		n.RepoAlias = filepath.Base(st.OrigRepo)
+	}
+	n.BaseSHA = strings.TrimSpace(st.BaseSHA)
+	n.CheckpointSHA = strings.TrimSpace(st.CheckpointSHA)
 	n.ProcessState = st.ProcessState
 	n.HasDesign = st.ActiveDesignPath != ""
 	n.CandidateAvailable = st.CandidateAvailable && st.CheckpointSHA != ""
@@ -381,6 +410,9 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 		n.DeliveryBranch = del.Branch
 		n.DeliveryCommitSHA = del.CommitSHA
 	}
+	if len(st.IgnoredFindings) > 0 {
+		n.IgnoredFindings = append([]state.IgnoredFinding(nil), st.IgnoredFindings...)
+	}
 
 	var totalTokens int64
 	var hasTokens bool
@@ -405,6 +437,9 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 
 	if taskDir != "" {
 		n.Blocking = openBlockingItems(buildReviewViews(taskDir, st))
+		if n.CandidateAvailable || n.TaskStatus == state.TaskCompleted {
+			n.DiffStat = ComputeDiffStat(taskDir, st)
+		}
 
 		if n.IsDesignConfirm {
 			if rev := st.Evidence.DesignReview; rev != nil && rev.ReportPath != "" {
@@ -425,27 +460,27 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 				}
 			}
 			if design, err := loadActiveDesign(taskDir, st); err == nil {
-				n.DesignPreview = truncateDesign(design, 550, "\n…（点击下方「查看完整设计稿」阅读全文）")
+				n.DesignPreview = truncateDesign(design, 550, "\n…（点击下方「审阅完整设计」阅读全文）")
 			}
 		}
 	}
 }
 
-// consoleURL returns the deep link for a task. It requires a configured console base URL: external
-// notifications (e.g. Feishu) have no request context, so a bare relative path would be invalid.
-// Returns "" when no base URL is configured.
-func (w *Watcher) consoleURL(taskID string) string {
+func (w *Watcher) consoleURL(taskID, tab, channelID string) string {
 	base := strings.TrimRight(strings.TrimSpace(w.consoleBaseURL), "/")
 	if base == "" {
 		return ""
 	}
-	return base + "/tasks/" + taskID
+	if w.handoff != nil {
+		return w.handoff.BuildTaskURL(base, taskID, tab, channelID, "")
+	}
+	target := base + "/tasks/" + taskID
+	if tab != "" && tab != "overview" {
+		target += "#" + tab
+	}
+	return target
 }
 
-// notificationRetries and notificationBackoff bound the non-blocking retry policy (§6.2). A failing
-// Notify is retried at most twice with a short backoff; it never blocks the engine or crashes serve.
-// notificationTimeout caps each individual Notify attempt so a half-open connection can never stall
-// the watcher (旁路降级 / R-AC-06).
 var (
 	notificationRetries = 2
 	notificationBackoff = 200 * time.Millisecond
@@ -457,8 +492,6 @@ type classifiedEvent struct {
 	mode string
 }
 
-// collapseBatchEvents removes redundant stage_completed notifications that immediately precede a
-// terminal or design-confirmation event in the same poll batch.
 func collapseBatchEvents(items []classifiedEvent) []classifiedEvent {
 	hasTaskCompleted := false
 	hasDesignConfirm := false
@@ -483,7 +516,8 @@ func collapseBatchEvents(items []classifiedEvent) []classifiedEvent {
 	return out
 }
 
-// A missing or revoked private route must never fall back to the global chat.
+// discussionRouteAllowed ensures a missing or revoked private discussion route never falls back
+// to any other chat or channel.
 func (w *Watcher) discussionRouteAllowed(taskDir string) bool {
 	id := filepath.Base(taskDir)
 	if !strings.HasPrefix(id, "disc-") || !validDiscussionID(strings.TrimPrefix(id, "disc-")) {
@@ -496,24 +530,25 @@ func (w *Watcher) discussionRouteAllowed(taskDir string) bool {
 	if st.DiscussionSource == nil {
 		return true
 	}
-	chat := w.taskChatID(id)
-	f := w.feishu
-	if chat == "" || len(f.AllowedChatIDs) > 0 && !slices.ContainsFunc(f.AllowedChatIDs, func(v string) bool { return strings.TrimSpace(v) == chat }) {
+	route := w.taskRoute(id)
+	if route.ChannelID == "" || route.ChatID == "" {
 		return false
 	}
-	for _, user := range f.AllowedOpenIDs {
-		if discussionRouteHash(strings.TrimSpace(f.AppID), strings.TrimSpace(user), chat) == st.DiscussionSource.RouteHash {
+	ch, ok := w.remote.ChannelByID(route.ChannelID)
+	if !ok || !ch.Enabled || !ch.AllowsChat(route.ChatID) {
+		return false
+	}
+	appID := ch.AppID()
+	for _, user := range ch.Allowlist.Users {
+		if discussionRouteHash(ch.ID, appID, strings.TrimSpace(user), route.ChatID) == st.DiscussionSource.RouteHash {
 			return true
 		}
 	}
 	return false
 }
 
-// dispatchNotifications sends notifications for the given notifiable events via the notifier with
-// bounded retries. When the notifier implements ProgressNotifier (Feishu), routine progress events
-// patch the task's live progress card in place while alert/terminal events send fresh cards.
 func (w *Watcher) dispatchNotifications(ctx context.Context, taskDir string, events []state.Event, cursor TaskCursor) {
-	if w.notifier == nil {
+	if w.router == nil {
 		return
 	}
 	prev := cursor
@@ -533,41 +568,22 @@ func (w *Watcher) dispatchNotifications(ctx context.Context, taskDir string, eve
 		return
 	}
 
-	if pn, ok := w.notifier.(ProgressNotifier); ok {
-		w.dispatchWithProgressCard(ctx, pn, taskDir, classified)
-		return
-	}
-
-	for _, it := range classified {
-		if ctx.Err() != nil {
-			return
-		}
-		n := w.buildNotification(taskDir, it.ev, it.mode)
-		if !w.deliveryAcknowledged(n) {
-			w.sendWithRetry(ctx, n)
-		}
-	}
-}
-
-func (w *Watcher) dispatchWithProgressCard(ctx context.Context, pn ProgressNotifier, taskDir string, items []classifiedEvent) {
 	var taskID string
 	var latestProgress *state.Event
 	var alerts []state.Event
-	for i := range items {
-		taskID = items[i].ev.TaskID
-		if items[i].mode == DeliveryModeAlert {
-			alerts = append(alerts, items[i].ev)
+	for i := range classified {
+		taskID = classified[i].ev.TaskID
+		if classified[i].mode == DeliveryModeAlert {
+			alerts = append(alerts, classified[i].ev)
 		} else {
-			evCopy := items[i].ev
+			evCopy := classified[i].ev
 			latestProgress = &evCopy
 		}
 	}
 
-	// 1. Update or create the live main progress card for routine progress (or sync existing main
-	// card on alerts so it never stays stale).
-	progressMsgID := w.progressCardID(taskID)
+	existingProgress := w.progressMessageIDs(taskID)
 	var progressEv *state.Event
-	if len(alerts) > 0 && progressMsgID != "" {
+	if len(alerts) > 0 && len(existingProgress) > 0 {
 		evCopy := alerts[len(alerts)-1]
 		progressEv = &evCopy
 	} else if latestProgress != nil {
@@ -576,35 +592,26 @@ func (w *Watcher) dispatchWithProgressCard(ctx context.Context, pn ProgressNotif
 
 	if progressEv != nil && ctx.Err() == nil {
 		pnNotif := w.buildNotification(taskDir, *progressEv, DeliveryModeProgress)
-		if progressMsgID != "" {
-			if err := w.patchWithRetry(ctx, pn, progressMsgID, pnNotif); err != nil && len(alerts) == 0 {
-				if newID, serr := w.sendTrackedWithRetry(ctx, pn, pnNotif); serr == nil && newID != "" {
-					w.setProgressCardID(taskID, newID)
-				}
-			}
-		} else if len(alerts) == 0 {
-			if newID, serr := w.sendTrackedWithRetry(ctx, pn, pnNotif); serr == nil && newID != "" {
-				w.setProgressCardID(taskID, newID)
-			}
+		attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
+		updated := w.router.DispatchProgress(attemptCtx, pnNotif, existingProgress)
+		cancel()
+		if len(updated) > 0 {
+			w.mergeProgressMessageIDs(taskID, updated)
 		}
 	}
 
-	// 2. Always send fresh alert cards for blocking, failure, confirmation, and terminal events.
 	for _, ev := range alerts {
 		if ctx.Err() != nil {
 			return
 		}
 		alertNotif := w.buildNotification(taskDir, ev, DeliveryModeAlert)
 		if !w.deliveryAcknowledged(alertNotif) {
-			_, _ = w.sendTrackedWithRetry(ctx, pn, alertNotif)
+			w.dispatchAlertWithRetry(ctx, alertNotif)
 		}
 	}
 }
 
-// sendWithRetry attempts Notify up to 1+notificationRetries times, logging structured warnings on
-// failure. Each attempt is bounded by notificationTimeout so a network black hole cannot stall the
-// watcher. Send errors are swallowed (旁路降级): the engine and serve keep running.
-func (w *Watcher) sendWithRetry(ctx context.Context, n Notification) {
+func (w *Watcher) dispatchAlertWithRetry(ctx context.Context, n Notification) {
 	for attempt := 0; attempt <= notificationRetries; attempt++ {
 		if attempt > 0 {
 			select {
@@ -614,104 +621,87 @@ func (w *Watcher) sendWithRetry(ctx context.Context, n Notification) {
 			}
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
-		err := w.notifier.Notify(attemptCtx, n)
+		err := w.router.DispatchAlert(attemptCtx, n)
 		cancel()
 		if err == nil {
 			return
 		}
-		slog.Warn("serve: notification delivery failed",
-			"notifier", w.notifier.Name(), "task_id", n.TaskID, "transition_seq", n.TransitionSeq,
+		slog.Warn("serve: alert notification delivery failed",
+			"router", w.router.Name(), "task_id", n.TaskID, "transition_seq", n.TransitionSeq,
 			"event", n.Event, "attempt", attempt, "error", err)
 	}
 }
 
-func (w *Watcher) sendTrackedWithRetry(ctx context.Context, pn ProgressNotifier, n Notification) (string, error) {
-	var lastErr error
-	for attempt := 0; attempt <= notificationRetries; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(notificationBackoff):
-			}
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
-		msgID, err := pn.SendAndTrack(attemptCtx, n)
-		cancel()
-		if err == nil {
-			return msgID, nil
-		}
-		lastErr = err
-		slog.Warn("serve: notification delivery failed",
-			"notifier", pn.Name(), "task_id", n.TaskID, "transition_seq", n.TransitionSeq,
-			"event", n.Event, "mode", n.DeliveryMode, "attempt", attempt, "error", err)
-	}
-	return "", lastErr
-}
-
-func (w *Watcher) patchWithRetry(ctx context.Context, pn ProgressNotifier, messageID string, n Notification) error {
-	var lastErr error
-	for attempt := 0; attempt <= notificationRetries; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(notificationBackoff):
-			}
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
-		err := pn.PatchProgress(attemptCtx, messageID, n)
-		cancel()
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		slog.Warn("serve: progress card patch failed",
-			"notifier", pn.Name(), "task_id", n.TaskID, "message_id", messageID,
-			"event", n.Event, "attempt", attempt, "error", err)
-	}
-	return lastErr
-}
-
-// FakeNotifier is an in-memory Notifier for unit tests. It records every delivered Notification and
-// can be configured to fail its first N calls to exercise the retry/旁路降级 path.
-type FakeNotifier struct {
+// FakeRouter is an in-memory NotificationRouter for unit tests.
+type FakeRouter struct {
 	mu       sync.Mutex
-	received []Notification
+	alerts   []Notification
+	progress []Notification
 	failNext int
 	name     string
 }
 
-// NewFakeNotifier returns a FakeNotifier that fails the first failNext deliveries.
-func NewFakeNotifier(failNext int) *FakeNotifier {
-	return &FakeNotifier{failNext: failNext, name: "fake"}
+// NewFakeRouter creates a FakeRouter that fails its first failNext alert deliveries.
+func NewFakeRouter(failNext int) *FakeRouter {
+	return &FakeRouter{failNext: failNext, name: "fake"}
 }
 
-// Name implements Notifier.
-func (f *FakeNotifier) Name() string {
+func (f *FakeRouter) Name() string {
 	if f.name == "" {
 		return "fake"
 	}
 	return f.name
 }
 
-// Notify records the notification (or simulates a failure) per the configured failNext budget.
-func (f *FakeNotifier) Notify(_ context.Context, n Notification) error {
+func (f *FakeRouter) DispatchProgress(_ context.Context, n Notification, existing map[string]string) map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.progress = append(f.progress, n)
+	if len(existing) > 0 {
+		return nil
+	}
+	ch := n.TargetChannelID
+	if ch == "" {
+		ch = "default"
+	}
+	return map[string]string{ch: fmt.Sprintf("msg-%d", len(f.progress))}
+}
+
+func (f *FakeRouter) DispatchAlert(_ context.Context, n Notification) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failNext > 0 {
 		f.failNext--
-		return fmt.Errorf("fake notifier: simulated failure")
+		return fmt.Errorf("fake router: simulated failure")
 	}
-	f.received = append(f.received, n)
+	f.alerts = append(f.alerts, n)
 	return nil
 }
 
-// Received returns a copy of the notifications delivered so far.
-func (f *FakeNotifier) Received() []Notification {
+// Received returns all recorded notifications (progress followed by alerts in order of call).
+func (f *FakeRouter) Received() []Notification {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]Notification, len(f.received))
-	copy(out, f.received)
+	out := make([]Notification, 0, len(f.progress)+len(f.alerts))
+	out = append(out, f.progress...)
+	out = append(out, f.alerts...)
+	return out
+}
+
+// Alerts returns recorded alert notifications.
+func (f *FakeRouter) Alerts() []Notification {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]Notification, len(f.alerts))
+	copy(out, f.alerts)
+	return out
+}
+
+// Progress returns recorded progress notifications.
+func (f *FakeRouter) Progress() []Notification {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]Notification, len(f.progress))
+	copy(out, f.progress)
 	return out
 }

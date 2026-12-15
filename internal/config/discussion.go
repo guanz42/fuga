@@ -58,7 +58,7 @@ func (d DiscussionConfig) validate(repos map[string]string) error {
 	d = d.WithDefaults()
 	spec, ok := LookupAgentSpec(d.Provider.CLI)
 	if !ok || !spec.Capabilities.CanRestrictedDiscussion {
-		return fmt.Errorf("remote.feishu.discussion.provider.cli %q is not a supported discussion agent (supported: %s)", d.Provider.CLI, strings.Join(SupportedDiscussionAgents(), ", "))
+		return fmt.Errorf("remote.discussion.provider.cli %q is not a supported discussion agent (supported: %s)", d.Provider.CLI, strings.Join(SupportedDiscussionAgents(), ", "))
 	}
 	if spec.ValidateDiscussion != nil {
 		if err := spec.ValidateDiscussion(d.Provider); err != nil {
@@ -68,11 +68,11 @@ func (d DiscussionConfig) validate(repos map[string]string) error {
 		return fmt.Errorf("discussion provider upstream is not supported by %s", spec.Name)
 	}
 	if d.Provider.Effort != "" && !validEffortLevels[d.Provider.Effort] {
-		return fmt.Errorf("remote.feishu.discussion.provider.effort %q must be low, medium, or high", d.Provider.Effort)
+		return fmt.Errorf("remote.discussion.provider.effort %q must be low, medium, or high", d.Provider.Effort)
 	}
 	if d.MaxCalls < 2 || d.MaxCalls > 64 || d.TimeoutSec < 5 || d.TimeoutSec > 600 ||
 		d.RetentionDays < 1 || d.RetentionDays > 90 {
-		return fmt.Errorf("remote.feishu.discussion limits: calls 2–64, timeout 5–600s, retention 1–90 days")
+		return fmt.Errorf("remote.discussion limits: calls 2–64, timeout 5–600s, retention 1–90 days")
 	}
 	for alias, paths := range d.ContextPaths {
 		if strings.TrimSpace(repos[alias]) == "" || len(paths) > 40 {
@@ -102,7 +102,7 @@ func (p DiscussionProviderConfig) PiTarget() (string, string, error) {
 	}
 	if upstream == "" || model == "" || strings.HasPrefix(upstream, "-") || strings.HasPrefix(model, "-") ||
 		strings.Contains(upstream, "/") || strings.ContainsAny(upstream+model, " \t\r\n\x00") {
-		return "", "", fmt.Errorf("remote.feishu.discussion.provider.model for pi must be provider/model-id")
+		return "", "", fmt.Errorf("remote.discussion.provider.model for pi must be provider/model-id")
 	}
 	return upstream, model, nil
 }

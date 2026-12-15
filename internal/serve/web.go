@@ -11,15 +11,14 @@ import (
 	"fuga/internal/state"
 )
 
-//go:embed web/*.html web/*.js
+//go:embed web/*.html web/*.js web/*.css
 var webFS embed.FS
 
-// consoleTemplates holds the parsed SSR templates (layout + index/detail partials).
+// consoleTemplates holds the parsed SSR templates (layout + index/detail/login partials).
 type consoleTemplates struct {
 	tpl *template.Template
 }
 
-// indexView is the data model rendered by the index page.
 type indexView struct {
 	Page       string
 	Tasks      []TaskSummary
@@ -27,7 +26,6 @@ type indexView struct {
 	CSRFToken  string
 }
 
-// detailView is the data model rendered by the task detail page.
 type detailView struct {
 	Page           string
 	Detail         TaskDetail
@@ -38,9 +36,10 @@ type detailView struct {
 	I18n           string
 	Test           *state.TestEvidence
 	Patch          *state.PatchEvidence
+	CanDeliver     bool
+	IsDesignPause  bool
 }
 
-// loginView is the data model rendered by the non-loopback token login page.
 type loginView struct {
 	Page       string
 	Next       string
@@ -59,9 +58,15 @@ func newConsoleTemplates() (*consoleTemplates, error) {
 		"severity":        presentation.SeverityLabel,
 		"disposition":     presentation.DispositionLabel,
 		"yesNo":           presentation.YesNo,
+		"shortSHA": func(s string) string {
+			if len(s) > 10 {
+				return s[:10]
+			}
+			return s
+		},
 		"execCount": func(n *int) string {
 			if n == nil {
-				return "未知"
+				return "unknown"
 			}
 			return itoa(int64(*n))
 		},
@@ -100,6 +105,7 @@ func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail
 			"taskStatus": "任务状态", "qualityStatus": "质量结论",
 			"resume": "已受理恢复任务", "ignore": "已忽略评审问题",
 			"export": "候选已导出", "patch": "补丁", "delivery": "交付报告",
+			"commit": "已完成本地提交（未 push）", "cancel": "已发送中止请求", "decision": "已提交设计意见并启动重写",
 			"failed": "操作失败，请稍后重试。", "network": "请求失败，请检查网络连接后重试。",
 			"invalidResponse": "收到无效的操作响应，请刷新任务状态确认结果。",
 		},
@@ -108,6 +114,15 @@ func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail
 		http.Error(w, "页面加载失败", http.StatusInternalServerError)
 		return
 	}
+	st := detail.State
+	canDeliver := !detail.ActiveJob &&
+		(st.ProcessState == "" || st.ProcessState == state.ProcessIdle) &&
+		st.CandidateAvailable && st.CheckpointSHA != "" &&
+		st.TaskStatus == state.TaskCompleted &&
+		(st.QualityStatus == state.QualityPassed || st.QualityStatus == state.QualityAcceptedWithRisks)
+	isDesignPause := st.PauseAfterDesign && st.TaskStatus == state.TaskWaitingUser &&
+		st.IsStageValidlyCompleted(state.StageDesignReview) && !st.IsStageValidlyCompleted(state.StageDev)
+
 	view := detailView{
 		Page:           "detail",
 		Detail:         detail,
@@ -116,8 +131,9 @@ func (c *consoleTemplates) renderDetail(w http.ResponseWriter, detail TaskDetail
 		ActionsEnabled: actionsEnabled,
 		ShowLogout:     showLogout,
 		I18n:           string(labels),
+		CanDeliver:     canDeliver,
+		IsDesignPause:  isDesignPause,
 	}
-	st := detail.State
 	evidence := st.QualityEvidence()
 	if evidence.TestsRan {
 		view.Test = st.Evidence.Test
@@ -151,24 +167,28 @@ func (c *consoleTemplates) renderLogin(w http.ResponseWriter, status int, nextPa
 	_, _ = w.Write(buf.Bytes())
 }
 
-// staticHandler serves only the embedded JS asset under /static/, never the raw .html templates
-// (which would leak unrendered Go template source) nor a directory listing.
+// staticHandler serves only the embedded CSS and JS assets under /static/.
 func staticHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/static/console.js" {
+		var file, ct string
+		switch r.URL.Path {
+		case "/static/console.js":
+			file, ct = "web/console.js", "application/javascript; charset=utf-8"
+		case "/static/app.css":
+			file, ct = "web/app.css", "text/css; charset=utf-8"
+		default:
 			http.NotFound(w, r)
 			return
 		}
-		data, err := webFS.ReadFile("web/console.js")
+		data, err := webFS.ReadFile(file)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(data)
 	})
 }
 
-// eventID returns a stable SSE id for an event.
 func eventID(ev state.Event) string { return itoa(ev.TransitionSeq) }

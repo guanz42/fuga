@@ -1,33 +1,48 @@
 {{define "index"}}
-<table>
-  <thead>
-    <tr><th>任务</th><th>任务状态</th><th>质量结论</th><th>当前阶段</th><th>进程状态</th><th>模型调用</th><th>更新时间</th></tr>
-  </thead>
-  <tbody>
+<div class="toolbar">
+  <div class="pills" id="task-filters" role="tablist" aria-label="按状态筛选">
+    <button type="button" class="pill active" data-filter="all">全部</button>
+    <button type="button" class="pill" data-filter="WAITING_USER">待决策</button>
+    <button type="button" class="pill" data-filter="RUNNING">运行中</button>
+    <button type="button" class="pill" data-filter="COMPLETED">已完成</button>
+    <button type="button" class="pill" data-filter="FAILED">失败</button>
+  </div>
+  <input id="task-search" class="search-input" type="search" placeholder="搜索任务标题或 ID…" aria-label="搜索任务">
+</div>
+
+<div class="task-list" id="task-list">
   {{range .Tasks}}
-    <tr>
-      <td>
-        {{if .Corrupt}}
-          <span class="corrupt">{{.TaskID}}</span>
-        {{else}}
-          <a href="/tasks/{{.TaskID}}">{{if .Title}}{{.Title}}{{else}}{{.TaskID}}{{end}}</a>
-          {{if .Title}}<div class="muted" style="font-size:.82em">{{.TaskID}}</div>{{end}}
-        {{end}}
-      </td>
-      {{if .Corrupt}}
-        <td colspan="6" class="muted">任务状态无法读取</td>
-      {{else}}
-        <td><span class="badge st-{{.TaskStatus}}">{{taskStatus .TaskStatus}}</span></td>
-        <td><span class="badge q-{{.QualityStatus}}">{{qualityStatus .QualityStatus}}</span></td>
-        <td>{{stage .CurrentStage}}{{with .Discussion}} · {{discussionPhase .Phase}}{{end}}</td>
-        <td>{{processState .ProcessState}}</td>
-        <td>{{.AgentCallsUsed}}/{{.MaxAgentCalls}}</td>
-        <td class="muted">{{.UpdatedAt}}</td>
-      {{end}}
-    </tr>
+    {{if .Corrupt}}
+      <div class="task-card" data-status="CORRUPT" data-search="{{.TaskID}}">
+        <div class="task-card-head">
+          <span class="task-title corrupt">{{.TaskID}}</span>
+          <span class="badge st-FAILED">状态异常</span>
+        </div>
+        <div class="muted" style="font-size:.85rem">任务状态文件无法读取，请在主机检查。</div>
+      </div>
+    {{else}}
+      <a class="task-card" href="/tasks/{{.TaskID}}" data-status="{{.TaskStatus}}" data-search="{{.Title}} {{.TaskID}} {{.CurrentStage}}">
+        <div class="task-card-head">
+          <div>
+            <div class="task-title">{{if .Title}}{{.Title}}{{else}}{{.TaskID}}{{end}}</div>
+            {{if .Title}}<div class="muted mono" style="font-size:.78rem">{{.TaskID}}</div>{{end}}
+          </div>
+          <div class="badges">
+            <span class="badge st-{{.TaskStatus}}">{{taskStatus .TaskStatus}}</span>
+            <span class="badge q-{{.QualityStatus}}">{{qualityStatus .QualityStatus}}</span>
+          </div>
+        </div>
+        <div class="task-meta">
+          <span>阶段：{{stage .CurrentStage}}{{with .Discussion}} · {{discussionPhase .Phase}}{{end}}</span>
+          <span>进程：{{processState .ProcessState}}</span>
+          <span class="mono">调用：{{.AgentCallsUsed}}/{{.MaxAgentCalls}}</span>
+          <span class="mono">{{.UpdatedAt}}</span>
+        </div>
+      </a>
+    {{end}}
   {{else}}
-    <tr><td colspan="7" class="muted">暂无任务</td></tr>
+    <div class="card muted">暂无任务。</div>
   {{end}}
-  </tbody>
-</table>
+</div>
+<script src="/static/console.js"></script>
 {{end}}

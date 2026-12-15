@@ -13,7 +13,7 @@
 
 ## 2. 架构与安全红线
 
-- **依赖克制（ADR-004）**：按需克制引入权威、轻量的第三方 Go 依赖并严格封装在适配层/子包内（如 `internal/serve/feishu`、`internal/provider`），严禁将第三方类型泄漏至 `internal/engine`/`internal/state`/`internal/validator` 公开接口；仍严禁引入数据库、常驻守护进程、桌面 GUI、自研沙箱、通用动态 DAG 或前端构建链。项目级 `.fuga.json` 严禁声明 `remote` 或 `dev_provider.command` / `review_provider.command`（仅全局 `~/.fuga/config.json` 可配）。
+- **依赖克制（ADR-004）**：不强制仅用纯 Go 标准库，但禁止随意 import 第三方库；仅按需克制引入权威、轻量的第三方 Go 依赖并封装在包内部或适配层内（如 `internal/serve/channel/*`、`internal/provider`），严禁将第三方类型泄漏至任意 `internal/*` 导出公开接口；仍严禁引入数据库、常驻守护进程、桌面 GUI、自研沙箱、通用动态 DAG 或前端构建链。项目级 `.fuga.json` 严禁声明 `remote` 或 `dev_provider.command` / `review_provider.command`（仅全局 `~/.fuga/config.json` 可配）。
 - **单向依赖与无终端耦合**：`cmd/fuga` → `{internal/serve, internal/engine}`，`internal/serve` → `internal/engine` → `{config, state, gitops, provider, validator, prompt, report}`；`internal/engine` 严禁反向依赖 `internal/serve`，二者均严禁读取 `os.Stdin` 或调用 `os.Exit`。
 - **隔离与路径底线**：`runs_root` 默认 `~/.fuga/runs`，强制拒绝 `/tmp`、`/private/tmp`、`$TMPDIR` 或原仓库内部；任务工作区与补丁验证区使用 `git worktree add --detach`（ADR-005），所有子进程注入 `GIT_CONFIG_*` 环境变量禁止 `git push`，`prune` 与失败回滚同步清理 worktree 记录。
 - **状态、锁与进程组**：`state.json` 走 `.tmp → Sync → os.Rename` 原子落盘并同步追加 `events.jsonl`；写入命令持有 `<task-dir>/task.lock` 非阻塞 `flock`；子进程必须 `Setpgid: true` 并在启动前登记 `LAUNCHING`，恢复前确认整组已退出。

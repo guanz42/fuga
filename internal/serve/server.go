@@ -26,6 +26,7 @@ type Server struct {
 	actions    *ActionService
 	discussion *DiscussionService
 	auth       *AuthPolicy
+	handoff    *HandoffManager
 
 	// jobActive reports whether an in-process resume is running for a task.
 	jobActive func(taskID string) bool
@@ -39,9 +40,10 @@ type Options struct {
 	RunsRoot       string
 	ServeStatePath string
 	PollInterval   time.Duration
-	Notifier       Notifier
+	Router         NotificationRouter
 	Auth           *AuthPolicy
 	Actions        *ActionService
+	Handoff        *HandoffManager
 }
 
 // New constructs a Server and its watcher.
@@ -58,10 +60,23 @@ func New(opts Options) (*Server, error) {
 		}
 	}
 	hub := NewTaskEventHub()
-	watcher := NewWatcher(opts.RunsRoot, statePath, opts.PollInterval, hub, opts.Notifier)
+	watcher := NewWatcher(opts.RunsRoot, statePath, opts.PollInterval, hub, opts.Router)
 	if err := watcher.LoadCursor(); err != nil {
 		return nil, err
 	}
+	handoff := opts.Handoff
+	if handoff == nil {
+		secret := ""
+		if opts.Auth != nil {
+			secret = opts.Auth.Token
+		}
+		enabled := true
+		if opts.Actions != nil {
+			enabled = opts.Actions.baseCfg.Remote.HandoffTicketsEnabled()
+		}
+		handoff = NewHandoffManager(secret, enabled)
+	}
+	watcher.SetHandoffIssuer(handoff)
 	srv := &Server{
 		RunsRoot: opts.RunsRoot,
 		tmpl:     tmpl,
@@ -69,14 +84,21 @@ func New(opts Options) (*Server, error) {
 		hub:      hub,
 		actions:  opts.Actions,
 		auth:     opts.Auth,
+		handoff:  handoff,
 	}
 	if opts.Actions != nil {
 		srv.jobActive = opts.Actions.Jobs().IsActive
 		watcher.SetJobActive(opts.Actions.Jobs().IsActive)
-		watcher.feishu = opts.Actions.baseCfg.Remote.Feishu
+		watcher.SetRemoteConfig(opts.Actions.baseCfg.Remote)
+		if baseURL := strings.TrimSpace(opts.Actions.baseCfg.Remote.ConsoleBaseURL); baseURL != "" {
+			watcher.SetConsoleBaseURL(baseURL)
+		}
 	}
 	return srv, nil
 }
+
+// Handoff returns the server's IM -> Mobile Web handoff ticket manager.
+func (s *Server) Handoff() *HandoffManager { return s.handoff }
 
 // SetDiscussion enables read-only lifecycle views before the server starts.
 func (s *Server) SetDiscussion(d *DiscussionService) { s.discussion = d }
@@ -115,6 +137,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", s.handleRoot)
 	mux.HandleFunc("/login", s.handleLogin)
 	mux.HandleFunc("/logout", s.handleLogout)
+	mux.HandleFunc("/auth/handoff", s.handleAuthHandoff)
 	mux.HandleFunc("/tasks/", s.handleTaskPage)
 	mux.HandleFunc("/api/tasks", s.handleAPITasks)
 	mux.HandleFunc("/api/tasks/", s.handleAPITaskSubtree)
@@ -307,6 +330,12 @@ func (s *Server) handleAPITaskSubtree(w http.ResponseWriter, r *http.Request) {
 	switch parts[1] {
 	case "events":
 		s.handleEvents(w, r, taskID)
+	case "diff":
+		s.handleAPITaskDiff(w, r, taskID)
+	case "design":
+		s.handleAPITaskDesign(w, r, taskID)
+	case "test-log":
+		s.handleAPITaskTestLog(w, r, taskID)
 	case "ignore":
 		s.handleIgnore(w, r, taskID)
 	case "export":

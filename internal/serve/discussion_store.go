@@ -20,7 +20,7 @@ import (
 
 const discussionStateLimit = 12 << 20
 
-type DiscussionOwner struct{ App, Tenant, User, Chat string }
+type DiscussionOwner struct{ Channel, Platform, App, Tenant, User, Chat string }
 
 type discussionSnapshot struct {
 	DesignQA     *Discussion `json:",omitempty"`

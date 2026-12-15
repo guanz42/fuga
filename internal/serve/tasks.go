@@ -294,9 +294,15 @@ func openBlockingItems(reviews []ReviewView) []BlockingItem {
 			if f.Disposition != validator.StatusOpen || !slices.Contains(rev.BlockingIDs, f.ID) {
 				continue
 			}
+			loc := strings.TrimSpace(f.Location.File)
+			if loc != "" && f.Location.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, f.Location.Line)
+			} else if loc != "" && strings.TrimSpace(f.Location.Section) != "" {
+				loc = loc + " §" + strings.TrimSpace(f.Location.Section)
+			}
 			items = append(items, BlockingItem{
 				Stage: rev.Stage, FindingID: f.ID, AttemptID: rev.AttemptID,
-				Severity: f.Severity, Claim: f.Claim,
+				Severity: f.Severity, Claim: f.Claim, Location: loc,
 			})
 		}
 	}

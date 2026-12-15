@@ -234,7 +234,7 @@ func TestWatcherSeedsBaselineThenAdvances(t *testing.T) {
 	)
 
 	hub := NewTaskEventHub()
-	fake := NewFakeNotifier(0)
+	fake := NewFakeRouter(0)
 	w := NewWatcher(runsRoot, statePath, 50*time.Millisecond, hub, fake)
 	if err := w.LoadCursor(); err != nil {
 		t.Fatalf("LoadCursor: %v", err)
@@ -287,7 +287,7 @@ func TestWatcherRestartContinuesFromPersistedCursor(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 
-	fake := NewFakeNotifier(0)
+	fake := NewFakeRouter(0)
 	w := NewWatcher(runsRoot, statePath, time.Second, nil, fake)
 	if err := w.LoadCursor(); err != nil {
 		t.Fatalf("LoadCursor: %v", err)

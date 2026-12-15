@@ -30,7 +30,7 @@ func (s *DiscussionService) designCurrent(o DiscussionOwner, target engine.Desig
 		return false
 	}
 	if s.watcher != nil {
-		if chat := s.watcher.taskChatID(target.TaskID); chat != "" && chat != o.Chat {
+		if route := s.watcher.taskRoute(target.TaskID); route.ChatID != "" && (route.ChatID != o.Chat || route.ChannelID != o.Channel) {
 			return false
 		}
 	}
@@ -38,7 +38,7 @@ func (s *DiscussionService) designCurrent(o DiscussionOwner, target engine.Desig
 	if err != nil || !target.Matches(st, filepath.Join(s.actions.runsRoot, target.TaskID)) {
 		return false
 	}
-	return st.DiscussionSource == nil || st.DiscussionSource.RouteHash == discussionRouteHash(o.App, o.User, o.Chat)
+	return st.DiscussionSource == nil || st.DiscussionSource.RouteHash == discussionRouteHash(o.Channel, o.App, o.User, o.Chat)
 }
 
 func (s *DiscussionService) recordDesignInput(snap *discussionSnapshot, text string, now time.Time) string {

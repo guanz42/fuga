@@ -24,9 +24,6 @@ func setupServeCLIEnv(t *testing.T) (homeDir, runsRoot string) {
 	t.Setenv("HOME", homeDir)
 	t.Setenv("TMPDIR", sysTmp)
 	t.Setenv("FUGA_SERVE_TOKEN", "")
-	t.Setenv("FUGA_FEISHU_APP_ID", "")
-	t.Setenv("FUGA_FEISHU_APP_SECRET", "")
-	t.Setenv("FUGA_FEISHU_NOTIFY_CHAT_ID", "")
 	return homeDir, runsRoot
 }
 
@@ -34,7 +31,7 @@ func TestServeCLIStartupGates(t *testing.T) {
 	t.Run("non-loopback without token exits 2", func(t *testing.T) {
 		_, runsRoot := setupServeCLIEnv(t)
 		var out, errBuf bytes.Buffer
-		code := runServe(context.Background(), []string{"--listen", "0.0.0.0:7788", "--runs-root", runsRoot, "--no-feishu"}, &out, &errBuf)
+		code := runServe(context.Background(), []string{"--listen", "0.0.0.0:7788", "--runs-root", runsRoot, "--no-im"}, &out, &errBuf)
 		if code != exitUsageOrBl {
 			t.Fatalf("code = %d, want 2 (stderr=%s)", code, errBuf.String())
 		}
@@ -47,7 +44,7 @@ func TestServeCLIStartupGates(t *testing.T) {
 			t.Fatalf("write token: %v", err)
 		}
 		var out, errBuf bytes.Buffer
-		code := runServe(context.Background(), []string{"--listen", "0.0.0.0:7788", "--runs-root", runsRoot, "--token-file", tokFile, "--no-feishu"}, &out, &errBuf)
+		code := runServe(context.Background(), []string{"--listen", "0.0.0.0:7788", "--runs-root", runsRoot, "--token-file", tokFile, "--no-im"}, &out, &errBuf)
 		if code != exitUsageOrBl {
 			t.Fatalf("code = %d, want 2 (stderr=%s)", code, errBuf.String())
 		}
@@ -68,20 +65,20 @@ func TestServeCLIStartupGates(t *testing.T) {
 	t.Run("unsafe runs-root /tmp exits 2", func(t *testing.T) {
 		setupServeCLIEnv(t)
 		var out, errBuf bytes.Buffer
-		code := runServe(context.Background(), []string{"--runs-root", "/tmp/fuga-unsafe", "--no-feishu"}, &out, &errBuf)
+		code := runServe(context.Background(), []string{"--runs-root", "/tmp/fuga-unsafe", "--no-im"}, &out, &errBuf)
 		if code != exitUsageOrBl {
 			t.Fatalf("code = %d, want 2 (stderr=%s)", code, errBuf.String())
 		}
 	})
 
-	t.Run("feishu enabled without credentials fails closed with exit 2", func(t *testing.T) {
+	t.Run("feishu channel enabled without credentials fails closed with exit 2", func(t *testing.T) {
 		homeDir, runsRoot := setupServeCLIEnv(t)
 		fugaDir := filepath.Join(homeDir, ".fuga")
 		if err := os.MkdirAll(fugaDir, 0o755); err != nil {
 			t.Fatalf("mkdir .fuga: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(fugaDir, "config.json"),
-			[]byte(`{"remote":{"feishu":{"enabled":true}}}`), 0o644); err != nil {
+			[]byte(`{"remote":{"channels":[{"id":"fs","type":"feishu","enabled":true,"feishu":{}}]}}`), 0o644); err != nil {
 			t.Fatalf("write global config: %v", err)
 		}
 		var out, errBuf bytes.Buffer
@@ -89,8 +86,28 @@ func TestServeCLIStartupGates(t *testing.T) {
 		if code != exitUsageOrBl {
 			t.Fatalf("code = %d, want 2 (stderr=%s)", code, errBuf.String())
 		}
-		if !strings.Contains(errBuf.String(), "--no-feishu") {
-			t.Errorf("stderr should hint --no-feishu: %s", errBuf.String())
+		if !strings.Contains(errBuf.String(), "app_id") {
+			t.Errorf("stderr should mention app_id: %s", errBuf.String())
+		}
+	})
+
+	t.Run("planned channel enabled fails closed with clear message", func(t *testing.T) {
+		homeDir, runsRoot := setupServeCLIEnv(t)
+		fugaDir := filepath.Join(homeDir, ".fuga")
+		if err := os.MkdirAll(fugaDir, 0o755); err != nil {
+			t.Fatalf("mkdir .fuga: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(fugaDir, "config.json"),
+			[]byte(`{"remote":{"channels":[{"id":"tg","type":"telegram","enabled":true}]}}`), 0o644); err != nil {
+			t.Fatalf("write global config: %v", err)
+		}
+		var out, errBuf bytes.Buffer
+		code := runServe(context.Background(), []string{"--runs-root", runsRoot}, &out, &errBuf)
+		if code != exitUsageOrBl {
+			t.Fatalf("code = %d, want 2 (stderr=%s)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "--no-im") {
+			t.Errorf("stderr should mention --no-im: %s", errBuf.String())
 		}
 	})
 
@@ -100,7 +117,7 @@ func TestServeCLIStartupGates(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		done := make(chan int, 1)
 		go func() {
-			done <- runServe(ctx, []string{"--listen", "127.0.0.1:0", "--runs-root", runsRoot, "--no-feishu"}, &out, &errBuf)
+			done <- runServe(ctx, []string{"--listen", "127.0.0.1:0", "--runs-root", runsRoot, "--no-im"}, &out, &errBuf)
 		}()
 		// Give server a brief moment to bind, then trigger graceful shutdown.
 		time.Sleep(150 * time.Millisecond)

@@ -147,7 +147,7 @@ func NewAuthPolicy(loopback bool, token string) (*AuthPolicy, error) {
 func (a *AuthPolicy) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		usedCookieAuth := false
-		if !a.Loopback && r.URL.Path != "/login" {
+		if !a.Loopback && r.URL.Path != "/login" && r.URL.Path != "/auth/handoff" {
 			ok, viaCookie := a.checkToken(r)
 			if !ok {
 				if shouldRedirectToLogin(r) {

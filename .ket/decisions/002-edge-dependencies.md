@@ -1,5 +1,5 @@
 ---
-status: active
+status: superseded
 paths:
   - "go.mod"
   - "go.sum"
@@ -8,7 +8,7 @@ paths:
   - "AGENTS.md"
 tags:
   - dependencies
-summary: "边缘适配层可克制引入第三方依赖，核心包维持 Go 标准库边界"
+summary: "（已由 ADR-004 取代）早期边缘适配层第三方依赖边界"
 ---
 
 # ADR-002: v0.2+ 边缘适配层克制引入第三方依赖与核心包零依赖边界

@@ -28,7 +28,7 @@ func (c Config) ChatProvider(design bool) DiscussionProviderConfig {
 	if design && c.DesignQAProvider != nil {
 		return *c.DesignQAProvider
 	}
-	return c.Remote.Feishu.Discussion.WithDefaults().Provider
+	return c.Remote.Discussion.WithDefaults().Provider
 }
 
 func agentsPath(home string) (string, error) {
@@ -92,7 +92,7 @@ func (c *Config) decodeAgents(data []byte) error {
 			}
 			p = d.WithDefaults().Provider
 			if stage == "discussion" {
-				c.Remote.Feishu.Discussion.Provider = p
+				c.Remote.Discussion.Provider = p
 			} else {
 				c.DesignQAProvider = &p
 			}

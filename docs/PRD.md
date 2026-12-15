@@ -15,7 +15,7 @@
 **目标用户**：熟练使用 Git、IDE 与至少两个本地 Coding Agent（准入最低基线：`codex-cli >= 0.171.0`、`claude >= 2.1.332`）的个人软件工程师（单用户、单机）。
 
 **产品形态与核心约束**：
-- **单二进制与依赖克制（ADR-002）**：核心 8 包与 `internal/serve` 严守 Go 1.22+ 标准库零第三方依赖；仅边缘适配层（`internal/serve/feishu` 飞书长连接与卡片回调）在标准库缺失时克制引入官方 SDK；Web 前端使用 `net/http` + `go:embed`，不引入 Node 构建链。
+- **单二进制与依赖克制（ADR-004）**：不强制仅用纯 Go 标准库，但禁止随意 import 第三方依赖；仅在确有必要时克制引入权威、轻量的第三方库并封装在内部（如边缘渠道适配器 `internal/serve/channel/*` 的官方 SDK），严禁向任意 `internal/*` 公开接口泄漏第三方类型；Web 前端使用 `net/http` + `go:embed`，不引入 Node 构建链。
 - **后端解耦与角色准入**：首版按角色接入 Codex 和 Claude Code；角色（设计、开发、评审）、执行后端（Coding Agent CLI）与实际底层模型分别记录，未来其他 Coding Agent 可通过适配器按实测能力逐角色准入。
 - **核心引擎无终端耦合**：`internal/engine` 与 `internal/serve` 均严禁读取 `os.Stdin` 或调用 `os.Exit`；`internal/engine` 严禁反向依赖 `internal/serve`；所有远程写操作复用引擎方法、`task.lock` 与 `process_state` 守卫，不绕过状态机、修订上限、调用预算与异构准入。
 
@@ -218,7 +218,7 @@ flowchart TD
 - **R-AC-04（受控 `ignore` 与 `export`）**：支持 `finding_id`/`--reason`/`--report`（歧义返回 `400`）；`export` 通过 Tree SHA 校验，`--force` 遵守 Q-005。
 - **R-AC-05（异步 `resume`、并发冲突与优雅停机）**：按 `orig_repo` 动态构造 `Engine`，受理返回 `202`；锁冲突或并发运行映射 `409` 且 Fail-Closed；`SIGINT`/`SIGTERM` 取消并等待子进程组退出确认。
 - **R-AC-06（飞书通知、白名单与防重放）**：仅在真实状态跃迁触发一次，失败旁路降级；空 `allowed_open_ids` Fail-Closed；非白名单拒绝；重复 `event_id` 不重复执行；项目 `.fuga.json` 无法覆盖远程配置。
-- **R-AC-07（边界与回归）**：核心 8 包与 `internal/serve` 零第三方依赖，`internal/engine` 不反向依赖 `internal/serve`，无 `os.Stdin`/`os.Exit`；`go vet ./...` 与 `go test -race ./...` 全绿。
+- **R-AC-07（边界与回归）**：遵循 ADR-004 依赖克制且所有 `internal/*` 导出接口不泄漏第三方类型，核心与通用移动层不导入 `internal/serve/channel/*`，`internal/engine` 不反向依赖 `internal/serve*`，无 `os.Stdin`/`os.Exit`；`go vet ./...` 与 `go test -race ./...` 全绿。
 
 ### 6.3 飞书交互卡片与移动端表单验收（C-AC-01–C-AC-09）
 

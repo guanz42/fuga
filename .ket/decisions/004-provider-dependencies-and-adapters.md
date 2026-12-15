@@ -9,7 +9,7 @@ paths:
 tags:
   - dependencies
   - provider-governance
-summary: "放宽核心包绝对零第三方依赖为克制按需准入，并确立多 Agent 原生流式接入与项目级配置安全边界"
+summary: "不限制仅用 Go 标准库，禁止随意引入第三方依赖并严守公开接口隔离与项目级配置安全边界"
 ---
 
 # ADR-004：克制按需第三方依赖准入与多 Agent 流式适配架构
@@ -24,9 +24,9 @@ summary: "放宽核心包绝对零第三方依赖为克制按需准入，并确�
 
 本决策取代 [ADR-002](002-edge-dependencies.md) 中“核心包绝对零第三方依赖”条款，确立以下长期原则：
 
-1. **克制按需第三方依赖准入**：
-   - 允许在 `internal/provider` 等适配层按需引入权威、维护活跃、开源协议兼容（MIT/Apache-2.0/BSD）且传递依赖轻量的 Go 库；若 Go 标准库已足够干净可靠则优先使用标准库（不为了引入而引入）。
-   - **隔离边界不变**：第三方库类型严禁泄漏至 `internal/engine`、`internal/state`、`internal/validator` 公开接口，须封装在具体适配器或子包内部。
+1. **克制按需第三方依赖准入（不限制仅用标准库，但禁止随意 import）**：
+   - 仓库不强制“仅限纯 Go 标准库”。任何包在确有实际收益时均可按需引入权威、维护活跃、开源协议兼容（MIT/Apache-2.0/BSD）且传递依赖轻量的第三方 Go 库；反对为了引入而引入或随意 import 不成熟/重型依赖，标准库已足够清晰可靠时优先使用标准库。
+   - **封装与隔离边界不变**：第三方库类型严禁泄漏至任意 `internal/*` 包的导出公开接口（由 `internal/serve/boundary_test.go` 自动化检查），须封装在内部实现或适配层中。
    - **重型组件红线不变**：继续严禁引入数据库、常驻守护进程、桌面 GUI、自研容器沙箱、通用 Web 框架或前端 Node 构建链，维持单二进制 `go build` 交付。
 2. **多 Agent 原生流式接入架构**：
    - `codex`、`claude`、`agy`、`pi`、`dsh` 统一作为一等公民原生薄适配器注册在 `internal/provider`，共享 File-Backed 进程组增量行流式底座（`StreamEvent` + `stream.jsonl`），暂不实现 ACP 接入。

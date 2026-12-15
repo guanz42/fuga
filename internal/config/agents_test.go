@@ -20,7 +20,7 @@ func TestIndependentStageAgents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(filepath.Join(dir, "config.json"), `{"dev_provider":{"cli":"codex","model":"old","command":["private-wrapper"]},"remote":{"feishu":{"app_secret":"hidden"}},"stage_efforts":{"design":"high"}}`)
+	write(filepath.Join(dir, "config.json"), `{"dev_provider":{"cli":"codex","model":"old","command":["private-wrapper"]},"remote":{"channels":[{"id":"fs","type":"feishu","feishu":{"app_secret":"hidden"}}]},"stage_efforts":{"design":"high"}}`)
 	path, err := InitAgents()
 	if err != nil {
 		t.Fatal(err)

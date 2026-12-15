@@ -21,8 +21,13 @@ func TestDesignChatBindsReviewAndConsumesOnce(t *testing.T) {
 	t.Setenv("HOME", base)
 	cfg := config.Default()
 	cfg.RunsRoot = root
-	cfg.Remote.Feishu = config.FeishuConfig{AppID: "app", AllowedOpenIDs: []string{"user", "other"}, Discussion: config.DiscussionConfig{Enabled: true}}
-	owner := DiscussionOwner{App: "app", Tenant: "tenant", User: "user", Chat: "chat"}
+	cfg.Remote.Discussion = config.DiscussionConfig{Enabled: true}
+	cfg.Remote.Channels = []config.ChannelConfig{{
+		ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true,
+		Allowlist: config.ChannelAllowlist{Users: []string{"user", "other"}},
+		Feishu:    &config.FeishuChannelConfig{AppID: "app"},
+	}}
+	owner := DiscussionOwner{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "tenant", User: "user", Chat: "chat"}
 	st := mkState("design-task", "2026-12-01T10:00:00Z")
 	st.TaskStatus, st.Version, st.ActiveDesignPath = state.TaskWaitingUser, 2, "design.md"
 	st.OrigRepo = filepath.Join(base, "repo")
@@ -154,8 +159,13 @@ func TestDesignQuestionsAndNativeReview(t *testing.T) {
 	cfg := config.Default()
 	cfg.RunsRoot = root
 	cfg.DesignQAProvider = &config.DiscussionProviderConfig{CLI: "claude", Model: "qa-model"}
-	cfg.Remote.Feishu = config.FeishuConfig{AppID: "app", AllowedOpenIDs: []string{"user"}, Discussion: config.DiscussionConfig{Enabled: true}}
-	o := DiscussionOwner{App: "app", Tenant: "tenant", User: "user", Chat: "chat"}
+	cfg.Remote.Discussion = config.DiscussionConfig{Enabled: true}
+	cfg.Remote.Channels = []config.ChannelConfig{{
+		ID: "feishu", Type: config.ChannelTypeFeishu, Enabled: true,
+		Allowlist: config.ChannelAllowlist{Users: []string{"user"}},
+		Feishu:    &config.FeishuChannelConfig{AppID: "app"},
+	}}
+	o := DiscussionOwner{Channel: "feishu", Platform: config.ChannelTypeFeishu, App: "app", Tenant: "tenant", User: "user", Chat: "chat"}
 	st := mkState("design", "2026-12-01T10:00:00Z")
 	st.TaskStatus, st.Version, st.ActiveDesignPath = state.TaskWaitingUser, 1, "design.md"
 	st.PauseAfterDesign, st.EnableDesignStage = true, true

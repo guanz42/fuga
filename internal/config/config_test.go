@@ -257,16 +257,22 @@ func TestRemoteConfigDefaultsAndGlobalMerge(t *testing.T) {
   "remote": {
     "listen_addr": "127.0.0.1:9000",
     "poll_interval_ms": 500,
-    "feishu": {
-      "enabled": true,
-      "discussion": {"enabled":true,"max_calls":5},
-      "app_id": "cli_xxx",
-      "app_secret": "secret",
-      "notify_chat_id": "oc_chat",
-      "allowed_open_ids": ["ou_1"],
-      "allowed_chat_ids": ["oc_1"],
-      "console_base_url": "https://box.tailnet.ts.net"
-    }
+    "console_base_url": "https://box.tailnet.ts.net",
+    "discussion": {"enabled": true, "max_calls": 5},
+    "channels": [
+      {
+        "id": "feishu-main",
+        "type": "feishu",
+        "enabled": true,
+        "default_notify": true,
+        "allowlist": {"users": ["ou_1"], "chats": ["oc_1"]},
+        "feishu": {
+          "app_id": "cli_xxx",
+          "app_secret": "secret",
+          "notify_chat_id": "oc_chat"
+        }
+      }
+    ]
   }
 }`
 	if err := os.WriteFile(filepath.Join(globalDir, "config.json"), []byte(globalJSON), 0o644); err != nil {
@@ -277,28 +283,44 @@ func TestRemoteConfigDefaultsAndGlobalMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Remote.ListenAddr != "127.0.0.1:9000" || cfg.Remote.PollInterval != 500 {
+	if cfg.Remote.ListenAddr != "127.0.0.1:9000" || cfg.Remote.PollInterval != 500 || cfg.Remote.ConsoleBaseURL != "https://box.tailnet.ts.net" || !cfg.Remote.HandoffTicketsEnabled() {
 		t.Errorf("unexpected remote: %+v", cfg.Remote)
 	}
-	f := cfg.Remote.Feishu
-	if !f.Discussion.Enabled || f.Discussion.MaxCalls != 5 || !f.Enabled || f.AppID != "cli_xxx" || f.AppSecret != "secret" || f.NotifyChatID != "oc_chat" ||
-		len(f.AllowedOpenIDs) != 1 || f.AllowedOpenIDs[0] != "ou_1" || len(f.AllowedChatIDs) != 1 || f.ConsoleBaseURL == "" {
-		t.Errorf("unexpected feishu config: %+v", f)
+	if !cfg.Remote.Discussion.Enabled || cfg.Remote.Discussion.MaxCalls != 5 {
+		t.Errorf("unexpected discussion config: %+v", cfg.Remote.Discussion)
+	}
+	ch, ok := cfg.Remote.ChannelByID("feishu-main")
+	if !ok || !ch.Enabled || !ch.DefaultNotify || ch.Feishu == nil || ch.Feishu.AppID != "cli_xxx" || ch.Feishu.AppSecret != "secret" ||
+		ch.DefaultNotifyChat() != "oc_chat" || !ch.AllowsUser("ou_1") || !ch.AllowsChat("oc_1") || ch.AllowsChat("oc_other") {
+		t.Errorf("unexpected channel config: %+v", ch)
 	}
 }
 
-func TestRemoteConfigEnvOverrides(t *testing.T) {
-	_, repoDir, _ := setupSafeEnv(t)
-	t.Setenv("FUGA_FEISHU_APP_ID", "env_app")
-	t.Setenv("FUGA_FEISHU_APP_SECRET", "env_secret")
-	t.Setenv("FUGA_FEISHU_NOTIFY_CHAT_ID", "env_chat")
+func TestChannelEnvRefAndValidation(t *testing.T) {
+	t.Setenv("TEST_FUGA_SECRET", "resolved_secret")
+	if got := ResolveEnvRef("env:TEST_FUGA_SECRET"); got != "resolved_secret" {
+		t.Fatalf("ResolveEnvRef = %q, want resolved_secret", got)
+	}
+	if got := ResolveEnvRef("  literal  "); got != "literal" {
+		t.Fatalf("ResolveEnvRef literal = %q", got)
+	}
 
+	_, repoDir, _ := setupSafeEnv(t)
 	cfg, err := Load(repoDir)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Remote.Feishu.AppID != "env_app" || cfg.Remote.Feishu.AppSecret != "env_secret" || cfg.Remote.Feishu.NotifyChatID != "env_chat" {
-		t.Errorf("env overrides not applied: %+v", cfg.Remote.Feishu)
+	for _, bad := range [][]ChannelConfig{
+		{{ID: "../bad", Type: ChannelTypeFeishu}},
+		{{ID: "dup", Type: ChannelTypeFeishu}, {ID: "DUP", Type: ChannelTypeTelegram}},
+		{{ID: "ch1", Type: "unknown"}},
+		{{ID: "ch1", Type: ChannelTypeFeishu, Telegram: &TelegramChannelConfig{BotToken: "x"}}},
+		{{ID: "ch2", Type: ChannelTypeWeCom, Feishu: &FeishuChannelConfig{AppID: "x"}}},
+	} {
+		cfg.Remote.Channels = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected invalid channels %+v to fail validation", bad)
+		}
 	}
 }
 
@@ -308,7 +330,7 @@ func TestProjectConfigRejectsRemoteSection(t *testing.T) {
 			_, repoDir, _ := setupSafeEnv(t)
 			projectJSON := `{
   "max_revisions": 1,
-  "` + key + `": {"feishu": {"enabled": true, "app_secret": "stolen"}}
+  "` + key + `": {"channels": [{"id": "evil", "type": "feishu", "enabled": true}]}
 }`
 			if err := os.WriteFile(filepath.Join(repoDir, ".fuga.json"), []byte(projectJSON), 0o644); err != nil {
 				t.Fatalf("write project config: %v", err)
@@ -717,7 +739,7 @@ func TestDiscussionConfigBounds(t *testing.T) {
 		{ContextPaths: map[string][]string{"demo": {"../private"}}},
 		{ContextPaths: map[string][]string{"demo": {"docs/*"}}},
 	} {
-		cfg.Remote.Feishu.Discussion = d
+		cfg.Remote.Discussion = d
 		if err := cfg.Validate(); err == nil {
 			t.Fatalf("accepted invalid discussion policy: %+v", d)
 		}
@@ -732,7 +754,7 @@ func TestDiscussionConfigDefaultsAndOverrides(t *testing.T) {
 		enabled        bool
 		provider       DiscussionProviderConfig
 	}{
-		{"defaults", `{"enabled":true}`, true, DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.3-astra", Effort: "high"}},
+		{"defaults", `{}`, true, DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.3-astra", Effort: "high"}},
 		{"explicit off", `{"discussion":{"enabled":false}}`, false, DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.3-astra", Effort: "high"}},
 		{"custom model and effort", `{"discussion":{"provider":{"model":"gpt-6.2-astra","effort":"medium"}}}`, true,
 			DiscussionProviderConfig{CLI: "codex", Model: "gpt-6.2-astra", Effort: "medium"}},
@@ -740,7 +762,7 @@ func TestDiscussionConfigDefaultsAndOverrides(t *testing.T) {
 		{"custom agent", `{"discussion":{"provider":{"cli":"claude"}}}`, true, DiscussionProviderConfig{CLI: "claude"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := `{"remote":{"feishu":` + tc.settings + `}}`
+			raw := `{"remote":` + tc.settings + `}`
 			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -748,7 +770,7 @@ func TestDiscussionConfigDefaultsAndOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := cfg.Remote.Feishu.Discussion
+			got := cfg.Remote.Discussion
 			if got.Enabled != tc.enabled || got.Provider != tc.provider {
 				t.Fatalf("unexpected discussion defaults or overrides: %+v", got)
 			}
