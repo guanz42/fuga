@@ -586,3 +586,74 @@ func TestDesignReviewAutoRetriesOnceOnFormatValidationFailure(t *testing.T) {
 		t.Errorf("expected resumed design prompt to receive decision.md feedback, got %q", lastDesignPrompt)
 	}
 }
+
+func TestSteerTaskPreservesApprovedDesignAndGrantsBoundedRevision(t *testing.T) {
+	t.Parallel()
+	origRepo, base, cfg := setupEngineEnv(t)
+	cfg.MaxRevisions = 1
+
+	var designRuns, devRuns int
+	var lastDevPrompt string
+	dev := standardDevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		if strings.Contains(req.OutputPath, "design.md") {
+			designRuns++
+			return "# Design\n\n## Architecture\nApproved design.\n", nil
+		}
+		devRuns++
+		lastDevPrompt = req.Prompt
+		return "handoff", os.WriteFile(filepath.Join(req.WorkDir, "impl.txt"),
+			[]byte(strings.Repeat("v", devRuns)+"\n"), 0o644)
+	})
+	var codeRevRuns int
+	rev := standardRevProvider(func(req provider.RunRequest, _ int) (string, error) {
+		if strings.Contains(req.OutputPath, "design-review.json") {
+			return makeDesignReviewJSON("deepseek-v4.1-flash", extractDesignHashFromPrompt(t, req.Prompt), "v1/design.md", false), nil
+		}
+		codeRevRuns++
+		// Block first 2 code reviews so auto revision cap (1) is exhausted, pass on steered 3rd review.
+		return makeCodeReviewJSON("deepseek-v4.1-flash", extractCheckpointFromPrompt(t, req.Prompt), codeRevRuns <= 2), nil
+	})
+
+	eng := newTestEngine(cfg, dev, rev)
+	if _, err := eng.Init(InitRequest{
+		TaskID: "T-STEER", OrigRepo: origRepo, BaseSHA: base,
+		Template: "feature", EnableDesignStage: true, PauseAfterDesign: false,
+		Goal: "verify human code steering without invalidating design", TestCmd: fastVerboseTestCmd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stBlocked, err := eng.Run(context.Background(), "T-STEER")
+	if err == nil || stBlocked.TaskStatus != state.TaskWaitingUser || stBlocked.CodeRevisionCount != 1 {
+		t.Fatalf("expected WAITING_USER at rev 1/1, got st=%+v err=%v", stBlocked, err)
+	}
+	if designRuns != 1 {
+		t.Fatalf("designRuns = %d, want 1", designRuns)
+	}
+
+	steered, err := eng.SteerTask("T-STEER", SteerOptions{
+		Guidance:      "用互斥锁保护共享映射写入",
+		GrantRevision: true,
+	})
+	if err != nil {
+		t.Fatalf("SteerTask: %v", err)
+	}
+	if steered.MaxRevisions != 2 || steered.CodeRevisionCount != 2 {
+		t.Fatalf("expected rev 2/2 after GrantRevision, got %d/%d", steered.CodeRevisionCount, steered.MaxRevisions)
+	}
+
+	stDone, err := eng.Resume(context.Background(), "T-STEER", "")
+	if err != nil || stDone.TaskStatus != state.TaskCompleted || stDone.QualityStatus != state.QualityPassed {
+		t.Fatalf("Resume after SteerTask failed: st=%+v err=%v", stDone, err)
+	}
+	if designRuns != 1 {
+		t.Fatalf("SteerTask must NOT invalidate approved design.md: designRuns = %d, want 1", designRuns)
+	}
+	if !strings.Contains(lastDevPrompt, "用互斥锁保护共享映射写入") || !strings.Contains(lastDevPrompt, "F-001") {
+		t.Errorf("expected steered dev prompt to include guidance and open finding F-001, got %q", lastDevPrompt)
+	}
+
+	readiness := gitops.InspectDeliveryTarget(origRepo, filepath.Join(eng.TaskDir("T-STEER"), "candidate.patch"))
+	if !readiness.CanMergeCleanly || readiness.SuggestedMode != CommitModeMerge {
+		t.Errorf("expected clean merge readiness on origRepo, got %+v", readiness)
+	}
+}

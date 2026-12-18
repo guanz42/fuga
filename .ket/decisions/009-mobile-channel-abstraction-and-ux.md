@@ -31,4 +31,4 @@ summary: "多 IM 移动端渠道抽象、语义卡片 IR、飞书 Card 2.0 与�
 
 ## 生效
 
-用户于 2026-12-15 确认该架构与体验方向（优先落地飞书、接受 5 分钟单次 HMAC 跳转票据、企微免公网 IP 优先、钉钉后续采用官方 SDK、移除全部历史兼容代码、并在 Phase 2 同时落地 UI 与 UX 重构）。
+用户于 2026-12-15 确认该架构与体验方向（优先落地飞书、接受 5 分钟单次 HMAC 跳转票据、企微免公网 IP 优先、钉钉后续采用官方 SDK、移除全部历史兼容代码、并在 Phase 2 同时落地 UI 与 UX 重构）。2026-12-16，[ADR-010](010-pwa-primary-workbench-and-stateless-im-doorbell.md) 在保留本决定的多渠道 `ChannelAdapter` / `CardDoc` 抽象、飞书 Card 2.0 双轴品牌语义与 HMAC 免密跳转基础上，将需求/设计工作台升级为独立移动端 PWA 主阵地，并将 IM 侧简化为运行期静默的无状态门铃（移除 `ActionCodec` 与 `CapabilityAdapter` 微向导）。

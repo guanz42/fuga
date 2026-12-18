@@ -662,6 +662,63 @@ func CurrentBranch(repo string) (string, error) {
 	return branch, nil
 }
 
+// DeliveryReadiness reports read-only preflight status of origRepo for local delivery.
+type DeliveryReadiness struct {
+	Branch          string `json:"branch,omitempty"`
+	Detached        bool   `json:"detached,omitempty"`
+	Clean           bool   `json:"clean"`
+	CanMergeCleanly bool   `json:"can_merge_cleanly"`
+	SuggestedMode   string `json:"suggested_mode"` // "local_commit" | "local_branch"
+	Reason          string `json:"reason,omitempty"`
+}
+
+// InspectDeliveryTarget performs a read-only check on origRepo to determine whether a verified
+// patch can be merged cleanly onto the current local branch or should default to a new branch.
+func InspectDeliveryTarget(origRepo, patchPath string) DeliveryReadiness {
+	res := DeliveryReadiness{SuggestedMode: "local_branch"}
+	origRepo = strings.TrimSpace(origRepo)
+	if origRepo == "" {
+		res.Reason = "missing_repo"
+		return res
+	}
+	branch, err := CurrentBranch(origRepo)
+	if err != nil {
+		res.Detached = true
+		res.Reason = "detached_head"
+		return res
+	}
+	res.Branch = branch
+
+	trackedStatus, _, statusErr := runGit(origRepo, "-c", "core.fileMode=true", "status", "--porcelain=v1", "--untracked-files=no")
+	if statusErr != nil || len(bytes.TrimSpace(trackedStatus)) > 0 {
+		res.Reason = "dirty_worktree"
+		return res
+	}
+	res.Clean = true
+
+	patchPath = strings.TrimSpace(patchPath)
+	if patchPath == "" {
+		res.Reason = "missing_patch"
+		return res
+	}
+	absPatchPath, err := filepath.Abs(patchPath)
+	if err != nil {
+		res.Reason = "missing_patch"
+		return res
+	}
+	if info, serr := os.Stat(absPatchPath); serr != nil || info.Size() == 0 {
+		res.Reason = "missing_patch"
+		return res
+	}
+	if _, _, checkErr := runGit(origRepo, "-c", "apply.whitespace=nowarn", "apply", "--check", "--index", "--whitespace=nowarn", absPatchPath); checkErr != nil {
+		res.Reason = "patch_conflict"
+		return res
+	}
+	res.CanMergeCleanly = true
+	res.SuggestedMode = "local_commit"
+	return res
+}
+
 // ApplyPatchAndCommit applies a verified patch onto origRepo's currently checked-out local branch
 // and creates a local commit (never pushing to any remote). It fails closed if origRepo is in
 // detached HEAD, has tracked/staged uncommitted modifications, or if git apply --check fails.

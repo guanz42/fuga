@@ -160,3 +160,40 @@ func discussionGit(ctx context.Context, repo string, limit int, args ...string) 
 	}
 	return data, cmd.Wait()
 }
+
+// DetectDefaultTestCmd inspects top-level project manifest files at sha (or HEAD when empty)
+// and returns a safe suggested verification command when a repository has no default_test_cmd.
+func DetectDefaultTestCmd(ctx context.Context, repo, sha string) string {
+	target := strings.TrimSpace(sha)
+	if target == "" {
+		target = "HEAD"
+	} else if !discussionHex(target) && target != "HEAD" {
+		resolved, err := DiscussionCommit(ctx, repo, target)
+		if err != nil {
+			return ""
+		}
+		target = resolved
+	}
+	out, err := discussionGit(ctx, repo, 64<<10, "ls-tree", "--name-only", target)
+	if err != nil {
+		return ""
+	}
+	names := map[string]bool{}
+	for _, name := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if n := strings.TrimSpace(name); n != "" {
+			names[n] = true
+		}
+	}
+	switch {
+	case names["go.mod"]:
+		return "go test ./..."
+	case names["Cargo.toml"]:
+		return "cargo test"
+	case names["package.json"]:
+		return "npm test"
+	case names["pyproject.toml"], names["pytest.ini"]:
+		return "pytest"
+	default:
+		return ""
+	}
+}

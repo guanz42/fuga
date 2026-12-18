@@ -1,0 +1,149 @@
+{{define "new"}}
+<div class="back-row">
+  <a href="/">← 返回任务收件箱</a>
+  <span class="muted mono" style="font-size:.78rem">隔离 Worktree · 严禁 push</span>
+</div>
+
+<div id="studio-page" data-csrf="{{.CSRFToken}}">
+  <div class="mode-switch" role="tablist" aria-label="建单模式">
+    <button type="button" class="mode-btn active" id="tab-mode-chat" data-mode="chat">对话梳理需求</button>
+    <button type="button" class="mode-btn" id="tab-mode-quick" data-mode="quick">10秒极速直启</button>
+  </div>
+
+  <div id="studio-drafts-bar" class="drafts-bar" style="display:none"></div>
+
+  <!-- Mode 1: Conversational Requirement Studio -->
+  <section id="studio-chat-pane" class="studio-pane">
+    <div class="card" id="studio-repo-bar">
+      <div class="section-label">1. 选择目标仓库</div>
+      <div class="repo-chips" id="chat-repo-chips">
+        <span class="muted" style="font-size:.86rem">正在加载授权仓库…</span>
+      </div>
+      <div class="muted mono" id="chat-repo-meta" style="font-size:.78rem;margin-top:6px"></div>
+    </div>
+
+    <div class="studio-chat-card card" id="studio-chat-card">
+      <div class="studio-messages" id="studio-messages">
+        <div class="studio-welcome" id="studio-welcome">
+          <div class="welcome-title">把模糊想法交给需求声部</div>
+          <p class="muted" style="margin:6px 0 0;font-size:.88rem">
+            用自然语言描述你想解决的问题、期望行为或报错现象。Agent 将只读检索仓库文档与代码结构，仅在关键分歧处提供带推荐项的单选题，自动生成可执行规格卡。
+          </p>
+        </div>
+      </div>
+
+      <form id="studio-chat-form" class="studio-composer">
+        <textarea id="studio-input" rows="2" placeholder="描述需求背景、期望效果或粘贴报错摘要…" required></textarea>
+        <div class="composer-actions">
+          <button type="button" class="btn btn-sm" id="studio-force-draft-btn" style="display:none">全按推荐生成草稿</button>
+          <button type="submit" class="btn btn-primary" id="studio-send-btn">发送</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Pinned / Expandable Requirement Spec Sheet -->
+    <div class="card spec-sheet" id="studio-spec-sheet" style="display:none">
+      <div class="spec-sheet-head">
+        <div>
+          <span class="verdict-pill verdict-hot" id="spec-phase-badge">草稿就绪</span>
+          <strong id="spec-title" style="margin-left:6px">未命名需求草稿</strong>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn btn-sm" id="spec-edit-toggle">微调规格</button>
+          <button type="button" class="btn btn-sm btn-danger" id="spec-discard-btn">丢弃</button>
+        </div>
+      </div>
+      <div id="spec-summary-body" class="spec-summary-body"></div>
+
+      <form id="spec-edit-form" class="form-stack" style="display:none;margin-top:12px">
+        <label class="field-label">任务标题</label>
+        <input type="text" name="title" maxlength="120" required>
+        <label class="field-label">研发流程模式</label>
+        <select name="mode">
+          <option value="feature_design_pause">新功能 · 先审设计稿再开发（推荐）</option>
+          <option value="feature_design">新功能 · 自动设计并进入开发</option>
+          <option value="feature">小改动 · 跳过设计直接开发</option>
+          <option value="bug">缺陷修复 · 直接定位修复与验证</option>
+        </select>
+        <div class="grid-2">
+          <div>
+            <label class="field-label">基线分支 / Ref</label>
+            <input type="text" name="ref" placeholder="HEAD">
+          </div>
+          <div>
+            <label class="field-label">本地验证命令</label>
+            <input type="text" name="command" placeholder="例如 go test ./...">
+          </div>
+        </div>
+        <label class="field-label">任务目标</label>
+        <textarea name="goal" rows="3" required></textarea>
+        <label class="field-label">涉及范围（每行一项）</label>
+        <textarea name="scope" rows="3" required></textarea>
+        <label class="field-label">验收标准（每行一项）</label>
+        <textarea name="acceptance" rows="3" required></textarea>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="spec-edit-cancel">收起</button>
+          <button type="submit" class="btn btn-primary">保存草稿修改</button>
+        </div>
+      </form>
+
+      <div class="spec-launch-bar">
+        <span class="muted mono" id="spec-baseline-hint" style="font-size:.78rem"></span>
+        <button type="button" class="btn btn-primary" id="spec-confirm-btn">确认需求并启动研发</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Mode 2: 10-Second Quick Direct Launch -->
+  <section id="studio-quick-pane" class="studio-pane" style="display:none">
+    <form id="quick-launch-form" class="card form-stack">
+      <div class="section-label">1. 选择目标仓库</div>
+      <div class="repo-chips" id="quick-repo-chips"></div>
+      <input type="hidden" name="repo_alias" id="quick-repo-input" required>
+
+      <div class="section-label" style="margin-top:6px">2. 选择工作流声部</div>
+      <div class="workflow-grid" id="quick-workflow-cards">
+        <button type="button" class="wf-card active" data-wf="design_pause">
+          <div class="wf-title">先审设计再开发</div>
+          <div class="wf-desc">设计 → 设计评审 → 人工拍板 → 开发 → 评审 → 验证</div>
+        </button>
+        <button type="button" class="wf-card" data-wf="design_auto">
+          <div class="wf-title">自动设计并开发</div>
+          <div class="wf-desc">全自动跑通设计与代码双闭环，完成或阻塞时通知</div>
+        </button>
+        <button type="button" class="wf-card" data-wf="direct_feature">
+          <div class="wf-title">跳过设计直接开发</div>
+          <div class="wf-desc">适合范围明确的小功能与重构，直接开发与评审</div>
+        </button>
+        <button type="button" class="wf-card" data-wf="bug">
+          <div class="wf-title">缺陷修复</div>
+          <div class="wf-desc">聚焦根因定位、最小化补丁修复与回归测试验证</div>
+        </button>
+      </div>
+
+      <div class="section-label" style="margin-top:6px">3. 任务目标与验收要求</div>
+      <input type="text" name="title" placeholder="任务简称（选填，留空自动提取）" maxlength="120">
+      <textarea name="goal" rows="5" placeholder="清晰描述要实现的目标、边界条件或复现步骤…" required></textarea>
+
+      <details class="advanced-box">
+        <summary>基线与验证命令（已自动探测，可按需覆盖）</summary>
+        <div class="grid-2" style="margin-top:10px">
+          <div>
+            <label class="field-label">基线分支 / Commit</label>
+            <input type="text" name="base_ref" id="quick-base-ref" placeholder="默认当前 HEAD">
+          </div>
+          <div>
+            <label class="field-label">本地验证命令</label>
+            <input type="text" name="test_cmd" id="quick-test-cmd" placeholder="自动探测仓库默认测试命令">
+          </div>
+        </div>
+      </details>
+
+      <button type="submit" class="btn btn-primary btn-block" id="quick-submit-btn">立即创建隔离工作区并启动</button>
+    </form>
+  </section>
+</div>
+
+<script src="/static/console.js"></script>
+<script src="/static/studio.js"></script>
+{{end}}

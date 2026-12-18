@@ -50,4 +50,5 @@ const (
 	ReasonTaskCancelled                     = "task_cancelled"
 	ReasonLocalCommitted                    = "local_committed"
 	ReasonBranchCommitted                   = "branch_committed"
+	ReasonHumanSteered                      = "human_steered"
 )

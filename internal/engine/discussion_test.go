@@ -32,8 +32,11 @@ func TestRequirementAnalysisRejectsInvalidOutput(t *testing.T) {
 }
 
 func TestDesignAnswerOnlyAcceptsText(t *testing.T) {
-	if a, err := parseDesignAnswer(`{"reply":"保留现有接口可以降低迁移成本。"}`); err != nil || a.Reply == "" || a.Draft != nil {
+	if a, err := parseDesignAnswer(`{"reply":"保留现有接口可以降低迁移成本。"}`); err != nil || a.Reply == "" || a.Draft != nil || a.SuggestedNote != "" {
 		t.Fatalf("unexpected answer %+v, %v", a, err)
+	}
+	if a, err := parseDesignAnswer(`{"reply":"建议改为最多重试 1 次。","suggested_note":"Webhook 发送失败最多重试 1 次"}`); err != nil || a.SuggestedNote != "Webhook 发送失败最多重试 1 次" {
+		t.Fatalf("unexpected suggested_note answer %+v, %v", a, err)
 	}
 	for _, raw := range []string{`{"reply":"ok","command":"start"}`, `{"reply":"ok","draft":null}`, `{"reply":"first","reply":"second"}`, `{"reply":" "}`, `{"reply":"ok"}{}`} {
 		if _, err := parseDesignAnswer(raw); err == nil {

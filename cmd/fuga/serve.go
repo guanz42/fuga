@@ -36,11 +36,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	flags.Usage = func() {}
 
 	var listenFlag, runsRootFlag, tokenFileFlag, channelFlag string
-	var noIM bool
+	var noIM, initToken bool
 	flags.StringVar(&listenFlag, "listen", "", "监听地址（默认读取 remote.listen_addr 或使用 127.0.0.1:7788）")
 	flags.StringVar(&runsRootFlag, "runs-root", "", "覆盖 runs_root 目录")
 	flags.StringVar(&tokenFileFlag, "token-file", "", "服务令牌文件路径（权限 0600，监听非回环地址且未设置 FUGA_SERVE_TOKEN 时必填）")
-	flags.BoolVar(&noIM, "no-im", false, "禁用所有 IM 渠道通知与入站接入")
+	flags.BoolVar(&initToken, "init-token", false, "当非回环监听缺少令牌文件时，自动安全生成 0600 权限的随机令牌文件")
+	flags.BoolVar(&noIM, "no-im", false, "禁用所有 IM 门铃通知与入站接入")
 	flags.StringVar(&channelFlag, "channel", "", "仅启用指定的 IM 渠道 ID（逗号分隔）")
 
 	if err := flags.Parse(args); err != nil {
@@ -84,11 +85,22 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	cfg.RunsRoot = runsRoot
 
-	var token string
+	var token, createdTokenPath string
 	if !loopback {
-		token, err = serve.LoadServeToken(tokenFileFlag)
-		if err != nil {
-			return cliError(stderr, "serve", err, exitUsageOrBl)
+		if initToken {
+			var created bool
+			token, createdTokenPath, created, err = serve.EnsureServeToken(tokenFileFlag)
+			if err != nil {
+				return cliError(stderr, "serve", err, exitUsageOrBl)
+			}
+			if !created {
+				createdTokenPath = ""
+			}
+		} else {
+			token, err = serve.LoadServeToken(tokenFileFlag)
+			if err != nil {
+				return cliError(stderr, "serve", err, exitUsageOrBl)
+			}
 		}
 	}
 	authPolicy, err := serve.NewAuthPolicy(loopback, token)
@@ -105,7 +117,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 
-	// Build active IM adapters via Fail-Closed validation.
+	// Build active IM doorbell adapters via Fail-Closed validation.
 	router := mobile.NewChannelRouter()
 	var adapters []mobile.ChannelAdapter
 	var activeChannelLabels []string
@@ -145,43 +157,52 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return cliError(stderr, "serve", err, exitFailed)
 	}
 
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return cliError(stderr, "serve", fmt.Errorf("监听 %s 失败： %w", listenAddr, err), exitFailed)
+	}
+
+	consoleBaseURL := strings.TrimSpace(cfg.Remote.ConsoleBaseURL)
+	if consoleBaseURL == "" && !loopback {
+		consoleBaseURL = serve.DetectRecommendedBaseURL(ln.Addr().String())
+	}
+	if consoleBaseURL != "" {
+		srv.Watcher().SetConsoleBaseURL(consoleBaseURL)
+	}
+
+	// Start Web-native Requirement Studio & Design Co-pilot regardless of whether IM is configured.
 	var discussion *serve.DiscussionService
+	if cfg.Remote.Discussion.Enabled {
+		serveStatePath, err := serve.DefaultServeStatePath()
+		if err != nil {
+			_ = ln.Close()
+			return cliError(stderr, "serve", err, exitFailed)
+		}
+		discussion, err = serve.NewDiscussionService(
+			filepath.Join(filepath.Dir(serveStatePath), "discussions"),
+			cfg,
+			actions,
+			srv.Watcher().Hub(),
+		)
+		if err != nil {
+			_ = ln.Close()
+			return cliError(stderr, "serve", err, exitFailed)
+		}
+		defer discussion.Close()
+		srv.SetDiscussion(discussion)
+	}
+
 	var controller *mobile.InteractionController
 	if len(adapters) > 0 {
-		if cfg.Remote.Discussion.Enabled {
-			serveStatePath, err := serve.DefaultServeStatePath()
-			if err != nil {
-				return cliError(stderr, "serve", err, exitFailed)
-			}
-			discussion, err = serve.NewDiscussionService(
-				filepath.Join(filepath.Dir(serveStatePath), "discussions"),
-				cfg,
-				actions,
-				srv.Watcher(),
-				router.DiscussionSender(),
-			)
-			if err != nil {
-				return cliError(stderr, "serve", err, exitFailed)
-			}
-			defer discussion.Close()
-			srv.SetDiscussion(discussion)
-		}
 		controller = mobile.NewInteractionController(mobile.ControllerOptions{
 			Router:         router,
 			Deduper:        srv.Watcher(),
 			Actions:        actions,
 			Routes:         srv.Watcher(),
-			Tokens:         srv.Watcher(),
-			Discussion:     discussion,
 			Tracker:        actions.Jobs(),
 			Handoff:        srv.Handoff(),
-			ConsoleBaseURL: cfg.Remote.ConsoleBaseURL,
+			ConsoleBaseURL: consoleBaseURL,
 		})
-	}
-
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return cliError(stderr, "serve", fmt.Errorf("监听 %s 失败： %w", listenAddr, err), exitFailed)
 	}
 
 	httpServer := &http.Server{
@@ -230,8 +251,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if len(activeChannelLabels) > 0 {
 		channelsSummary = strings.Join(activeChannelLabels, ", ")
 	}
+	if createdTokenPath != "" {
+		fmt.Fprintf(stdout, "已初始化 0600 服务令牌文件：%s\n", createdTokenPath)
+	}
 	fmt.Fprintf(stdout, "Fuga 控制台已启动 http://%s（runs_root=%s，仅回环访问：%s，IM 渠道：%s）\n",
 		ln.Addr().String(), runsRoot, presentation.YesNo(loopback), channelsSummary)
+	if !loopback && consoleBaseURL != "" {
+		if pairURL := srv.Handoff().BuildRootURL(consoleBaseURL, "cli", "owner"); pairURL != "" {
+			fmt.Fprintf(stdout, "  📱 手机免密直达链接（5 分钟内单次有效）：%s\n", pairURL)
+		}
+		if pin, _, perr := srv.Pairing().Issue(10 * time.Minute); perr == nil {
+			fmt.Fprintf(stdout, "  🔑 手机桌面 PWA 一次性配对码（10 分钟有效）：%s %s（打开 %s 输入即可）\n", pin[:3], pin[3:], consoleBaseURL)
+		}
+	}
 
 	var exitCode = exitOK
 	select {

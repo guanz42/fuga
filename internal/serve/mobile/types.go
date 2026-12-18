@@ -1,5 +1,5 @@
-// Package mobile implements the channel-agnostic mobile interaction kernel, semantic card IR,
-// short action codec, capability negotiation, and multi-channel router.
+// Package mobile implements Fuga's stateless multi-IM doorbell notification kernel,
+// semantic CardDoc representation, and zero-input quick-approval callback controller.
 package mobile
 
 import (
@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// ChannelID uniquely identifies a configured IM channel instance (e.g. "feishu-main", "tg-me").
+// ChannelID uniquely identifies a configured IM channel instance (e.g. "feishu-main").
 type ChannelID string
 
-// Principal uniquely identifies an external human actor on a specific IM channel.
+// Principal uniquely identifies an external human actor on an IM channel.
 type Principal struct {
 	ChannelID ChannelID
 	Platform  string
@@ -28,8 +28,7 @@ type Route struct {
 	ThreadID  string
 }
 
-// ChannelCapabilities statically declares what native UI/protocol features an IM adapter supports
-// so the mobile kernel can adapt interactions without platform-specific branches.
+// ChannelCapabilities declares the protocol capabilities of an IM channel adapter.
 type ChannelCapabilities struct {
 	InPlaceUpdate       bool
 	InlineForm          bool
@@ -39,9 +38,9 @@ type ChannelCapabilities struct {
 	PersistentMenu      bool
 	DirectTextChat      bool
 	RichCardLayout      bool
-	CallbackMaxBytes    int           // 0 = unlimited; Telegram = 64; WeCom = 128
-	MaxMessageBytes     int           // safe payload cap; Feishu = 28KB; Telegram = 4KB
-	CallbackTimeout     time.Duration // synchronous callback deadline; e.g. Feishu = 3s
+	CallbackMaxBytes    int
+	MaxMessageBytes     int
+	CallbackTimeout     time.Duration
 }
 
 // MessageReceipt is returned when an adapter delivers a message or card.
@@ -50,27 +49,26 @@ type MessageReceipt struct {
 	ChatID    string
 }
 
-// InboundMenuEvent represents a persistent bot menu or slash command click (new/list/repos/help).
+// InboundMenuEvent represents a bot menu or slash trigger.
 type InboundMenuEvent struct {
 	EventID   string
 	Principal Principal
 	Route     Route
-	Key       string // "new" | "list" | "repos" | "help"
+	Key       string
 }
 
-// InboundActionEvent represents an interactive card button or form submission callback.
+// InboundActionEvent represents a card button callback.
 type InboundActionEvent struct {
 	EventID   string
 	Principal Principal
 	Route     Route
 	MessageID string
-	Token     string            // optional compact/opaque token encoded by ActionCodec
-	Action    string            // action name if passed directly
-	Values    map[string]string // direct button key/value payload
-	Form      map[string]string // submitted form field values
+	Action    string
+	Values    map[string]string
+	Form      map[string]string
 }
 
-// InboundTextEvent represents an inbound direct-chat text message for discussion or micro-wizards.
+// InboundTextEvent represents an inbound direct-chat text message.
 type InboundTextEvent struct {
 	EventID   string
 	MessageID string
@@ -87,8 +85,7 @@ type ActionToast struct {
 	Content string
 }
 
-// ActionResponse is returned synchronously from InteractionController.OnAction within the
-// platform's callback deadline.
+// ActionResponse is returned synchronously from InteractionController.OnAction.
 type ActionResponse struct {
 	Toast      *ActionToast
 	UpdatedDoc *CardDoc
@@ -101,7 +98,7 @@ type InboundSink interface {
 	OnText(ctx context.Context, ev InboundTextEvent) error
 }
 
-// ChannelAdapter is the thin edge contract implemented per IM platform (Feishu, Telegram, DingTalk, WeCom).
+// ChannelAdapter is the thin edge contract implemented per IM platform.
 type ChannelAdapter interface {
 	ID() ChannelID
 	Platform() string
@@ -113,8 +110,7 @@ type ChannelAdapter interface {
 	SendText(ctx context.Context, target Route, text string, idempotencyKey string) (MessageReceipt, error)
 }
 
-// WebhookMountable is an optional interface for adapters that receive inbound HTTPS callbacks
-// via fuga serve's HTTP server.
+// WebhookMountable is an optional interface for adapters receiving HTTPS callbacks.
 type WebhookMountable interface {
 	WebhookPath() string
 	WebhookHandler(sink InboundSink) http.Handler

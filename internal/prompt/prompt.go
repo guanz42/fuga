@@ -42,6 +42,7 @@ type DevInput struct {
 	TaskID             string
 	TaskSpec           string
 	DecisionMD         string
+	GuidanceMD         string
 	DesignMD           string
 	DesignAdvisoryJSON string
 	ExternalContext    string
@@ -73,6 +74,7 @@ type FixInput struct {
 	TaskID           string
 	TaskSpec         string
 	DecisionMD       string
+	GuidanceMD       string
 	DesignMD         string
 	ExternalContext  string
 	CheckpointSHA    string
@@ -301,6 +303,11 @@ func RenderDev(in DevInput) (string, error) {
 		sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.DesignMD)))
 		sb.WriteString("\n\n")
 	}
+	if strings.TrimSpace(in.GuidanceMD) != "" {
+		sb.WriteString("## 人工实现与修复指导（guidance.md，必须优先落实）\n\n")
+		sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.GuidanceMD)))
+		sb.WriteString("\n\n")
+	}
 	if adv := strings.TrimSpace(in.DesignAdvisoryJSON); adv != "" && adv != "[]" {
 		sb.WriteString("## 设计评审非阻塞建议（MEDIUM，实现与测试时顺手留意）\n\n")
 		sb.WriteString(fenceBlock("json", adv))
@@ -495,6 +502,11 @@ func RenderFix(in FixInput) (string, error) {
 	sb.WriteString("## 4. 待修复的阻塞代码评审项（OPEN CRITICAL/HIGH）\n\n")
 	sb.WriteString(fenceBlock("json", strings.TrimSpace(in.OpenFindingsJSON)))
 	sb.WriteString("\n\n")
+	if strings.TrimSpace(in.GuidanceMD) != "" {
+		sb.WriteString("## 5. 人工修复指导与测试排障上下文（guidance.md，必须优先落实）\n\n")
+		sb.WriteString(fenceBlock("markdown", strings.TrimSpace(in.GuidanceMD)))
+		sb.WriteString("\n\n")
+	}
 	writeExternalContext(&sb, in.ExternalContext)
 
 	sb.WriteString("## 修复与交接要求（必须严格遵守）\n\n")

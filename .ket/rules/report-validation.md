@@ -4,7 +4,7 @@ paths:
   - "internal/validator/**"
   - "internal/prompt/**"
   - "internal/report/**"
-verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
+verified_at: d424689a7ee3803a641cfd24f1b70cbb07a7019b
 tags:
   - report-validation
 summary: "findings.json / design-review.json 的目标绑定、结构、严重度、处置与行号校验"

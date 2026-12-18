@@ -5,7 +5,7 @@ paths:
   - "internal/config/**"
   - "internal/gitops/**"
   - "internal/serve/**"
-verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
+verified_at: d424689a7ee3803a641cfd24f1b70cbb07a7019b
 tags:
   - workspace-integrity
 summary: "runs_root 路径红线、detached worktree 隔离、子进程禁 push、checkpoint、篡改检测与 Tree SHA 补丁重建"
@@ -37,6 +37,7 @@ summary: "runs_root 路径红线、detached worktree 隔离、子进程禁 push�
 - **补丁完整重建：** 在 `verify-tmp/` 检出干净基线，执行 `git apply --index candidate.patch`，仅当 `git write-tree == checkpoint_tree` 才通过；新增、删除、二进制与 `chmod +x` 均需覆盖。
 - **远程配置凭据隔离（v0.2）：** 飞书 AppID/AppSecret、白名单与远程监听安全配置仅从全局 `~/.fuga/` 或环境变量加载，严禁项目级 `<repo>/.fuga.json` 覆盖；因 Go `encoding/json` 大小写不敏感匹配结构体字段，拦截项目级 `remote` 须做大小写不敏感顶层键检查并解码进结构上不含 `Remote` 字段的视图。`fuga serve` 枚举与详情读取任务目录时须统一校验 `safeTaskIDRe`、拒绝软链接目录与 `st.TaskID != dirName` 篡改（见 [Q-008](../questions/Q-008.md) 与 `docs/TECH_DESIGN.md` §2.2、§7.1、§9）。
 - **失败保留证据：** 补丁重建或一致性检查失败时保留日志与差异，不得删除后重试掩盖失败。
+- **只读交付预检与默认验证探测：** `gitops.InspectDeliveryTarget` 在本地合入前对原仓当前分支、游离 HEAD、未提交改动及 `git apply --check --index` 进行零副作用只读预检，供工作台提前推荐「合入当前分支」或「新建本地分支」；`gitops.DetectDefaultTestCmd` 从目标提交只读识别 `go.mod`/`Cargo.toml`/`package.json`/`pyproject.toml` 默认测试命令。
 - **只读钩子：** 在隔离副本中执行并检查前后快照。丢弃造成工作区变更的钩子输出。原本干净时可恢复快照，原有人工编辑须保留并暂停待核对。
 
 ## 跨能力约束

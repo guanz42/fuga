@@ -1,4 +1,22 @@
 {{define "index"}}
+<section class="inbox-banner">
+  <div class="inbox-stats">
+    <div class="stat-chip {{if gt .DecisionCount 0}}stat-awaiting{{end}}">
+      <span class="stat-num mono" id="stat-decision">{{.DecisionCount}}</span>
+      <span class="stat-label">待你定音</span>
+    </div>
+    <div class="stat-chip {{if gt .RunningCount 0}}stat-running{{end}}">
+      <span class="stat-num mono" id="stat-running">{{.RunningCount}}</span>
+      <span class="stat-label">声部运行中</span>
+    </div>
+    <div class="stat-chip {{if gt .ReadyCount 0}}stat-passed{{end}}">
+      <span class="stat-num mono" id="stat-ready">{{.ReadyCount}}</span>
+      <span class="stat-label">待审阅合入</span>
+    </div>
+  </div>
+  <a href="/new" class="btn btn-primary inbox-cta">＋ 新建研发任务</a>
+</section>
+
 <div class="toolbar">
   <div class="pills" id="task-filters" role="tablist" aria-label="按状态筛选">
     <button type="button" class="pill active" data-filter="all">全部</button>
@@ -7,13 +25,13 @@
     <button type="button" class="pill" data-filter="COMPLETED">已完成</button>
     <button type="button" class="pill" data-filter="FAILED">失败</button>
   </div>
-  <input id="task-search" class="search-input" type="search" placeholder="搜索任务标题或 ID…" aria-label="搜索任务">
+  <input id="task-search" class="search-input" type="search" placeholder="搜索仓库、标题或任务 ID…" aria-label="搜索任务">
 </div>
 
 <div class="task-list" id="task-list">
   {{range .Tasks}}
     {{if .Corrupt}}
-      <div class="task-card" data-status="CORRUPT" data-search="{{.TaskID}}">
+      <div class="task-card task-card-corrupt" data-status="CORRUPT" data-search="{{.TaskID}}">
         <div class="task-card-head">
           <span class="task-title corrupt">{{.TaskID}}</span>
           <span class="badge st-FAILED">状态异常</span>
@@ -21,28 +39,47 @@
         <div class="muted" style="font-size:.85rem">任务状态文件无法读取，请在主机检查。</div>
       </div>
     {{else}}
-      <a class="task-card" href="/tasks/{{.TaskID}}" data-status="{{.TaskStatus}}" data-search="{{.Title}} {{.TaskID}} {{.CurrentStage}}">
+      {{$taskID := .TaskID}}
+      {{$verdict := taskVerdict .}}
+      <a class="task-card {{if needsAction .}}needs-action{{end}}" href="/tasks/{{.TaskID}}" data-task-id="{{.TaskID}}" data-status="{{.TaskStatus}}" data-search="{{.RepoAlias}} {{.Title}} {{.TaskID}} {{.CurrentStage}} {{$verdict}}">
         <div class="task-card-head">
-          <div>
+          <div style="min-width:0;flex:1">
+            <div class="task-eyebrow">
+              {{if .RepoAlias}}<span class="repo-tag mono">{{.RepoAlias}}</span>{{end}}
+              {{if $verdict}}<span class="verdict-pill {{if needsAction .}}verdict-hot{{end}}">{{$verdict}}</span>{{end}}
+            </div>
             <div class="task-title">{{if .Title}}{{.Title}}{{else}}{{.TaskID}}{{end}}</div>
-            {{if .Title}}<div class="muted mono" style="font-size:.78rem">{{.TaskID}}</div>{{end}}
+            {{if .Title}}<div class="muted mono" style="font-size:.76rem">{{.TaskID}}</div>{{end}}
           </div>
           <div class="badges">
             <span class="badge st-{{.TaskStatus}}">{{taskStatus .TaskStatus}}</span>
             <span class="badge q-{{.QualityStatus}}">{{qualityStatus .QualityStatus}}</span>
           </div>
         </div>
+        {{with .ActivityPulse}}
+          <div class="pulse-strip" data-pulse-for="{{$taskID}}">
+            <span class="pulse-dot"></span>
+            <span>{{.Activity}}</span>
+            <span class="muted mono">· {{.ToolCalls}} 次工具 · {{.ElapsedSec}}s</span>
+          </div>
+        {{end}}
         <div class="task-meta">
           <span>阶段：{{stage .CurrentStage}}{{with .Discussion}} · {{discussionPhase .Phase}}{{end}}</span>
-          <span>进程：{{processState .ProcessState}}</span>
+          {{with .DiffStat}}<span class="mono">{{.Files}} 文件 (+{{.Added}} / -{{.Deleted}})</span>{{end}}
+          {{if .DeliveryBranch}}<span class="mono">分支：{{.DeliveryBranch}}</span>{{end}}
           <span class="mono">调用：{{.AgentCallsUsed}}/{{.MaxAgentCalls}}</span>
           <span class="mono">{{.UpdatedAt}}</span>
         </div>
       </a>
     {{end}}
   {{else}}
-    <div class="card muted">暂无任务。</div>
+    <div class="card empty-inbox">
+      <p class="muted" style="margin:0 0 12px">暂无任务。点击下方按钮通过需求对话或 10 秒极速模式开启首个受控研发闭环。</p>
+      <a href="/new" class="btn btn-primary">＋ 新建研发任务</a>
+    </div>
   {{end}}
 </div>
+
+<a href="/new" class="fab-new" aria-label="新建研发任务">＋ 新建任务</a>
 <script src="/static/console.js"></script>
 {{end}}

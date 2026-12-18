@@ -134,4 +134,35 @@ func TestServeCLIStartupGates(t *testing.T) {
 			t.Fatalf("runServe did not shut down cleanly after cancel")
 		}
 	})
+
+	t.Run("non-loopback with --init-token creates 0600 token file and starts cleanly", func(t *testing.T) {
+		homeDir, runsRoot := setupServeCLIEnv(t)
+		tokFile := filepath.Join(homeDir, ".fuga", "serve.token")
+		ctx, cancel := context.WithCancel(context.Background())
+		var out, errBuf bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runServe(ctx, []string{"--listen", "0.0.0.0:0", "--runs-root", runsRoot, "--token-file", tokFile, "--init-token", "--no-im"}, &out, &errBuf)
+		}()
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+		select {
+		case code := <-done:
+			if code != exitOK {
+				t.Fatalf("code = %d, want 0 (stdout=%s stderr=%s)", code, out.String(), errBuf.String())
+			}
+			info, err := os.Stat(tokFile)
+			if err != nil {
+				t.Fatalf("expected token file created: %v", err)
+			}
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("token file perm = %o, want 0600", perm)
+			}
+			if !strings.Contains(out.String(), "一次性配对码") {
+				t.Errorf("expected startup PIN banner on non-loopback: %s", out.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("runServe --init-token did not shut down cleanly")
+		}
+	})
 }

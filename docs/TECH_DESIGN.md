@@ -109,7 +109,7 @@ internal/
 ```
 
 - **Provider 无关预算与分阶段护栏**：`max_task_tokens` 与 `max_task_cost_usd` 为可选任务级总上限（`0` 表示不限）；`stage_timeouts` 按阶段（`design`/`design-review`/`dev`/`review`/`test`）覆盖 `stage_timeout_sec`，`stage_efforts` 按 Agent 阶段（`design`/`design-review`/`dev`/`review`）覆盖 `dev_provider.effort` / `review_provider.effort`（`low`/`medium`/`high`），项目级与全局 map 按键合并。`provider.RunRequest.Budget` 以厂商无关方式下发 `MaxBudgetUSD` 与 `Effort`，各适配器按 `RoleCapabilities`（`SupportsMaxBudgetUSD`、`SupportsEffort`）映射原生参数，未支持的字段由引擎层预算/超时守卫兜底。
-- **全局环境变量覆盖与可信仓库白名单**：`FUGA_SERVE_TOKEN`、`FUGA_FEISHU_APP_ID`、`FUGA_FEISHU_APP_SECRET`、`FUGA_FEISHU_NOTIFY_CHAT_ID` 仅全局生效；`remote.allowed_repos` 将合法短别名（`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`，大小写不敏感去重）映射为本机已存在目录（支持 `~/` 展开），空即 Fail-Closed 拒绝一切远程建单，且严禁在项目级 `.fuga.json` 中声明（Q-008）。
+- **全局环境变量覆盖与可信仓库白名单**：`FUGA_SERVE_TOKEN` 及 `remote.channels[]` 中的 `"env:VAR_NAME"` 密钥引用仅全局生效；`remote.allowed_repos` 将合法短别名（`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`，大小写不敏感去重）映射为本机已存在目录（支持 `~/` 展开），空即 Fail-Closed 拒绝一切远程建单，且严禁在项目级 `.fuga.json` 中声明（Q-008）。
 - **只读命令钩子（`hooks`）与 `HookEnv`**：每项含 `name`/`cmd`/`timeout_sec`（默认 30s，范围 1–120s）/`max_output_bytes`（默认 16 KiB，范围 256–65536B）/`on_error`（`warn`/`fail`），项目级列表整体覆盖全局同名列表。`pre_context` 在首个入口阶段执行一次并落盘至 `v<N>/hooks/pre_context/rendered.txt`，供 `design`/`design-review`/`dev`/`fix` 复用（入口阶段因输入变更失效时清空重采）；`pre_code_review` 每次新代码评审前执行并绑定 `checkpoint_sha`。`fuga init --env KEY=VAL` 持久化于 `state.json`（仅允许 `^[A-Z][A-Z0-9_]{0,63}$` 且禁止覆盖 `PATH`、`HOME`、`FUGA_SERVE_*`、`FUGA_FEISHU_*` 及引擎内置 `FUGA_*` 变量）。钩子执行前后核对工作区一致性，发现修改则丢弃输出并按原工作区是否干净决定还原或暂停。
 - **`task.md` 初始模板**（`fuga init` 生成，其中 `## Verification Command` 独立参与 `test_cmd_hash`，其余正文参与 `task_spec_hash`）：
 
@@ -295,7 +295,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | `fuga prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]` | 清理超过保留期且进程为 `IDLE` 的终态任务 |
 | `fuga export <task-id> [--force]` | 刷新 `delivery.md` 与经过 Tree SHA 校验的 `candidate.patch` |
 | `fuga commit <task-id> [--message "..."] [--branch <name> \| --new-branch]` | 将通过质量门禁与 Tree SHA 校验的补丁在原仓本地合并提交至当前分支，或零工作区触碰创建独立本地分支（严禁 `git push`） |
-| `fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]` | 启动按需前台 Web 控制台与飞书长连接服务 |
+| `fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--init-token] [--no-im] [--channel <id>]` | 启动按需前台移动端 PWA 工作台与可选无状态 IM 门铃服务 |
 
 **统一退出码**：`0` = 正常完成或质量通过；`1` = 质量未通过、阻塞暂停（`WAITING_USER`）或校验失败；`2` = 参数/配置错误、非回环缺 Token、锁冲突或安全拦截（进程未退、模型非异构、越级 `resume`）。
 
@@ -303,25 +303,34 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 ## 7. 远程控制架构：`fuga serve`（`internal/serve`）
 
-### 7.1 监听门禁、游标存储与任务枚举
-- **监听与 Token 门禁**：仅 `127.0.0.1`、`::1`、`localhost` 视为本机回环。非回环监听不提供明文 `--token` 参数，强制按 `FUGA_SERVE_TOKEN` > `--token-file`（默认 `~/.fuga/serve.token`，强制非符号链接、`mode == 0600`、Trim 后 ≥ 16 字节）读取；缺失或不安全时退出码 `2` 拒绝启动。浏览器访问非回环控制台自动跳转 `/login`，以 Token 换取 `HttpOnly; SameSite=Strict` 会话 Cookie。
-- **游标与去重状态（`~/.fuga/serve-state.json`，`0600` 原子写）**：维护 `TaskCursors[task_id]`（`last_transition_seq` / `last_task_status` / `last_quality_status`）与 `ProcessedEvents[event_id]`（定期裁剪 >7 天记录），二者共用同一互斥锁与单点原子写入器。首次扫描为历史任务播种基线避免历史事件洪泛；运行期新任务从 `seq=0` 正常投递；停机 `ctx` 取消中断批次时不提前推进游标。
+### 7.1 监听门禁、6 位配对码与游标存储
+- **监听与 Token 门禁**：仅 `127.0.0.1`、`::1`、`localhost` 视为本机回环。非回环监听不提供明文 `--token` 参数，强制按 `FUGA_SERVE_TOKEN` > `--token-file`（默认 `~/.fuga/serve.token`，强制非符号链接、`mode == 0600`、Trim 后 ≥ 16 字节）读取；默认缺失或不安全时退出码 `2` 拒绝启动（支持显式 `--init-token` 首次自动创建 `0600` 令牌文件）。非回环浏览器访问自动跳转 `/login`，支持完整服务令牌或 `PairingManager` 签发的 **6 位一次性数字配对码**（5 分钟有效、连续 5 次输错立即销毁），校验通过后签发 30 天 `HttpOnly; SameSite=Strict` 会话 Cookie。仅 `/static/app.css`、`/static/icon.svg`、`/manifest.webmanifest` 允许未登录 `GET` 访问。
+- **游标与去重状态（`~/.fuga/serve-state.json`，`0600` 原子写）**：维护 `TaskCursors[task_id]`、`TaskRoutes[task_id]` 与 `<channel_id>:<event_id>` 命名空间的 `ProcessedEvents`（定期裁剪 >7 天记录），共用同一互斥锁与单点原子写入器。首次扫描为历史任务播种基线；运行期新任务从 `seq=0` 正常投递；停机 `ctx` 取消中断批次时不提前推进游标。
 - **任务枚举容错**：`ListTasks` 跳过非目录、软链接与非法名称（`safeTaskIDRe`）；校验 `st.TaskID == dirName`；单个任务损坏返回 `Corrupt: true` 占位项而不阻断列表。
 
 ### 7.2 HTTP API 契约
 
 | Method & Path | 认证/安全要求 | 说明 |
 | :--- | :--- | :--- |
-| `GET /login` / `POST /login` / `POST /logout` | 非回环会话登录 | Token 换取 `HttpOnly; SameSite=Strict` Cookie 会话（常量时间比对） |
-| `GET /` / `GET /tasks/{id}` | 非回环需认证 | SSR HTML 任务列表页与详情页（含 SSE 实时时间线与受控操作表单） |
-| `GET /api/tasks` / `GET /api/tasks/{id}` | 非回环需认证 | JSON 列表与详情（原样 `state`、`active_reviews`、`delivery_markdown`、`active_job`） |
-| `POST /api/tasks` | 非回环需认证 + 本机写 CSRF | `{repo_alias, base_ref?, template?, enable_design?, pause_after_design?, goal, test_cmd?, hook_env?}` → 仅接受 `remote.allowed_repos` 已注册别名，同步 `engine.Init` 并异步启动 `engine.Run`（`150ms` 预检），返回 `202 Accepted` |
-| `GET /api/tasks/{id}/events` | 非回环需认证 | `?after_seq=<N>` 返回 JSON 数组；`Accept: text/event-stream` 返回 SSE 流（支持 `Last-Event-ID`，30s `: ping` 心跳） |
-| `POST /api/tasks/{id}/ignore` | 非回环需认证 + 本机写 CSRF | `{finding_id, reason, report?}` → 同步调用 `engine.Ignore` |
-| `POST /api/tasks/{id}/export` | 非回环需认证 + 本机写 CSRF | `{force?}` → 同步调用 `engine.Export` |
-| `POST /api/tasks/{id}/resume` | 非回环需认证 + 本机写 CSRF | `{from?, rebind_models?}` → 前置锁/守卫预检 → 异步派发 `engine.Resume`，返回 `202 Accepted` |
-| `POST /api/tasks/{id}/cancel` | 非回环需认证 + 本机写 CSRF | 中止当前 `serve` 进程托管运行中的任务并安全停止子进程组，返回 `202 Accepted` |
-| `POST /api/tasks/{id}/commit` | 非回环需认证 + 本机写 CSRF | `{message?, branch?, new_branch?}` → 同步调用 `engine.CommitLocal` 在原仓本地合并提交或创建本地分支（不 push） |
+| `GET /manifest.webmanifest` / `/static/icon.svg` / `/static/app.css` | 公开静态 | PWA 清单、矢量图标与样式表 |
+| `GET /login` / `POST /login` / `POST /logout` | 非回环会话登录 | 服务令牌或 6 位配对码换取 30 天 `HttpOnly; SameSite=Strict` Cookie 会话 |
+| `GET /auth/handoff?t=<ticket>` | 单次 HMAC 票据 | 校验并单次消费 5 分钟有效票据（支持任务详情与根路径 `/`），`no-store` + `no-referrer` |
+| `POST /api/auth/pair-pin` | 非回环需认证 + CSRF | 签发新的 6 位一次性配对码供手机 PWA 安装登录 |
+| `GET /` / `GET /new` / `GET /tasks/{id}` | 非回环需认证 | SSR HTML 收件箱、双模式需求工作台与任务指挥室 |
+| `GET /api/bootstrap` | 非回环需认证 | 返回授权仓库列表（含当前分支与自动探测的 `default_test_cmd`）及讨论开关 |
+| `GET /api/events/stream` | 非回环需认证 | 全局 SSE 多路复用流（`task_event` / `task_pulse` / `studio_updated` / `copilot_updated`） |
+| `GET /api/discussions` / `POST /api/discussions` | 非回环需认证 + CSRF | 列出或创建需求讨论草稿（`initial_text` 或 `message`），自动预填默认测试命令 |
+| `GET/PATCH/DELETE /api/discussions/{id}` | 非回环需认证 + CSRF | 读取、手动微调规格/设置或丢弃草稿 |
+| `POST /api/discussions/{id}/messages` | 非回环需认证 + CSRF | 追加对话或 `draft_requested: true` 触发按推荐生成草稿 |
+| `POST /api/discussions/{id}/confirm` | 非回环需认证 + CSRF | 核对最新摘要后沿 `RESERVED → INIT_INTENT → INITIALIZED` 移交为 `disc-<id>` 任务 |
+| `GET /api/tasks` / `GET /api/tasks/{id}` | 非回环需认证 | JSON 列表与详情（含 `stage_timeline`、`activity_pulse`、`diff_stat`、`delivery_readiness`、`guidance_markdown`） |
+| `GET /api/tasks/{id}/{diff,design,test-log}` | 非回环需认证 | 只读受限证据接口（`diff` 含双栏行号 `hunks`） |
+| `GET/POST/PUT /api/tasks/{id}/design-copilot` | 非回环需认证 + CSRF | 持久化设计副驾驶问答（提取 `suggested_note`）与修改清单维护 |
+| `POST /api/tasks/{id}/design-copilot/submit` | 非回环需认证 + CSRF | 将待改清单写入 `decision.md` 并触发重新设计 |
+| `POST /api/tasks/{id}/steer` | 非回环需认证 + CSRF | `{guidance, include_test_failure?, grant_revision?}` → 原子写入 `guidance.md`（保留已确认设计稿）并从 `dev` 恢复 |
+| `POST /api/tasks` | 非回环需认证 + 本机写 CSRF | 仅接受 `remote.allowed_repos` 已注册别名，同步 `engine.Init` 并异步启动 `engine.Run`（`202 Accepted`） |
+| `GET /api/tasks/{id}/events` | 非回环需认证 | `?after_seq=<N>` 返回 JSON 数组；`Accept: text/event-stream` 返回单任务 SSE 流 |
+| `POST /api/tasks/{id}/{ignore,export,resume,cancel,commit}` | 非回环需认证 + 本机写 CSRF | 复用 `internal/engine` 受控写操作（`commit` 仅写本地，严禁 `git push`） |
 
 ### 7.3 按 `orig_repo` 动态构造 Engine、异步执行与优雅停机
 - 长生命周期的 `fuga serve` 不持有静态 `Provider` 单例：写操作（含 `CreateAndStart` 与 `StartResume`）按仓库路径加载 `<origRepo>/.fuga.json`（强制锁定 `RunsRoot`、禁止项目覆盖 `remote`）构造专属 `Engine`；`CreateAndStart` 仅接受 `remote.allowed_repos` 已注册别名，自动生成 `<alias>-YYYYMMDD-HHMMSS`（同秒碰撞追 `-01`/`-02`）任务 ID，同步执行 `engine.Init` 后立即将 `engine.Run` 纳入 `JobManager` 异步执行。
@@ -341,79 +350,20 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 
 ---
 
-## 8. 飞书自建应用长连接与交互卡片遥控（`internal/serve/feishu`）
+## 8. 无状态 IM 门铃与 Web 需求工作台（ADR-010）
 
-### 8.1 出站通知触发规则与交互卡片按钮矩阵
-- **通知分层（方案 A，ADR-006）**：
-  - **主进度卡原地刷新**：`models_admitted`、`models_rebound`、`resume_started`、`stage_started`、`stage_completed`、`stage_needs_fix`、`finding_ignored` 通过飞书 `Im.Message.Patch` 原地刷新该任务主进度卡（`ServeState.TaskProgressCards`），展示任务标题、开发/评审 Agent 与模型绑定、适用阶段的进度与耗时、修订/调用预算、质量与工程验证结论，以及截断后的 `Summary`；托管 `RUNNING` 态提供带二次确认的「中止任务」按钮。
-  - **告警/终态发新卡强提醒**：全部阻塞、失败、等待设计确认、取消与完成事件（含 `probe_failed`、`stage_failed`、`validation_failed`、`hook_blocked`、`verification_tamper`、`workspace_dirty`、`model_identity_violation`、`checkpoint_failed`、`rebind_rejected`、`task_waiting`、`task_cancelled`、`task_completed`等）新发独立告警卡并同步刷新主卡；抑制 `task_initialized`，同批次折叠紧邻终态/确认前的冗余 `stage_completed`。
-  - **提交回执**。飞书执行本地提交前登记进行中的操作。Watcher 遇到 `local_committed` 或 `branch_committed` 时暂缓该任务从该事件起的游标推进，最多一分钟。同步返回成功结果卡或异步更新原卡、文本兜底成功后，用任务号、接收目标、事件序号、完整提交 SHA 生成回执键，复用 `ProcessedEvents` 持久化。命中回执只省略该交付的新卡，仍刷新主卡。缺少回执、持久化失败、进程中断或其他会话交付时照常提醒。
-  - **会话路由**：飞书建单自动登记来源会话（`ServeState.TaskNotifyChats`）。直接建单的任务通知优先回推发起会话，其次使用全局 `notify_chat_id`。经需求讨论建立的任务只向经复核的原会话投递。
-- **工程验证结论**：`status` 从同一份 `TaskDetail` 读取质量和验证结论。验证证据必须与当前检查点、验证命令哈希及证据规则哈希匹配。验证进程正在启动或运行时显示进行中。当前验证取消记录与状态序号匹配时显示已取消。验证前工作区不一致由事件诊断说明，只有状态快照的 `status` 在无验证证据时显示「暂无当前验证结论」。
-  - Watcher 优先采用事件明确记录的验证结果，再读取任务 ID 和非零 `transition_seq` 均匹配的状态。历史事件仅凭自身事实显示结论。无原因码的旧 `test/stage_completed`，以及事件本身为 `delivery/task_completed`、任务已完成且质量通过或接受风险的记录，可显示验证通过。无法判定时显示「暂无该事件的验证结论」。
-  - 主进度卡与告警共用诊断。验证事件的未知原因码按事件类型回退到固定文案，且遵循 [ADR-007](../.ket/decisions/007-feishu-verification-conclusion-only.md)（[Q-010](../.ket/questions/Q-010.md)）仅展示固定中文诊断，不读取或追加原始 `Summary`；非验证事件继续按 ADR-006 截断后另行显示 `Summary`。
-  - 完成卡和强制导出卡在操作按钮前显示质量与验证结论。控制台链接不可用时提示在任务所在主机查阅证据。导出或本地提交回刷采用操作返回的状态计算验证结论。
-- **按钮渲染矩阵（Card JSON 1.0 `action` 组件）**：
+### 8.1 渠道抽象与静默门铃通知（`internal/serve/mobile` + `internal/serve/channel/feishu`）
+- **运行期零打扰**：任务处于 `RUNNING` 自动推进期间（`stage_started`、`stage_completed`、`stage_needs_fix` 及 `ActivityPulse`），IM 保持完全静默；实时进展统一通过 `Watcher` 广播至 PWA 工作台的全局 `/api/events/stream`。
+- **卡点与终态强提醒**：仅在 `WAITING_USER`、`FAILED`、`COMPLETED` 及 `local_committed`/`branch_committed` 节点由 `ChannelRouter.DispatchAlert` 推送一屏式通知卡（飞书渲染 Card JSON 2.0，双轴独立状态徽章，`WAITING_USER` 纯决策为紫色，`ACCEPTED_WITH_RISKS` 为橙色）。工程验证事件严守 [ADR-007](../.ket/decisions/007-feishu-verification-conclusion-only.md) 仅展示固定中文结论，绝不拼接原始 `Summary`。
+- **入站极简与零输入快捷拍板**：
+  - 授权用户在飞书单聊发任意文本或点击菜单，统一返回附带 5 分钟单次 HMAC 免密直达链接的「工作台传送门卡」（`BuildPortalCardDoc`）。
+  - 卡片回调仅支持 `approve_design`、`commit_merge`、`cancel`、`refresh` 四个零输入操作，并绑定 `(task_id, transition_seq)`；旧卡点击拒绝写操作并原地自愈刷新；不支持原生弹窗的渠道自动降级为原地两步确认卡。
+  - 安全链依次执行：`HasProcessedEvent(<channel_id>:<event_id>)` → `allowlist.users`（空即 Fail-Closed）→ 可选 `allowlist.chats` → `transition_seq` 校验 → `ClaimEvent` 原子落盘 → 业务执行。
 
-| 任务状态条件 | 渲染按钮 | 样式与二次确认 |
-| :--- | :--- | :--- |
-| `TaskStatus == RUNNING && CanCancel` | **中止任务（Cancel）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
-| `TaskStatus ∈ {WAITING_USER, FAILED}` 且无阻塞 | **恢复任务（Resume）** | `primary`，无弹窗 |
-| `CandidateAvailable && TaskStatus == COMPLETED && QualityStatus ∈ {PASSED, ACCEPTED_WITH_RISKS}` | **本地合并提交** + **新建本地分支** + **导出补丁** | 本地合并提交（`primary`）与新建本地分支（`default`）均附原生 `confirm` 弹窗（仅本地提交，严禁 `git push`）；已提交后自动隐藏提交按钮 |
-| `CandidateAvailable && (TaskStatus != COMPLETED \|\| QualityStatus ∈ {FAILED, PENDING})` | 「更多操作」→ **强制导出（--force）** | `danger`，附飞书原生 `confirm` 二次确认弹窗 |
-
-- 所有按钮与表单提交按钮 `value` 使用扁平字符串 KV：
-  - 任务按钮：`{"fuga_action":"resume|export","task_id":"...","transition_seq":"<N>","force":"true|false"}`；
-  - 新建任务表单卡片（`BuildCreateTaskCard`，`fuga_create_form`）：包含 `repo_alias`（单仓自动预选）、`mode`（`feature` / `feature_design` / `bug`）、`goal`、`target_files` 与提交按钮（`{"fuga_action":"create_task"}`）；
-  - 阻塞卡片内嵌忽略表单（`fuga_ignore_form`）：当 `actionNote == ""`、`len(Blocking) > 0` 且 `TaskStatus != "RUNNING"` 时，空闲任务优先渲染 `form`，隐藏主恢复与交付按钮，含 `finding_target`（值 `attempt_id|finding_id`，单条阻塞自动预选）、`reason` 与提交按钮（`{"fuga_action":"ignore","task_id":"...","transition_seq":"<N>"}`）。
-
-### 8.2 卡片回调与菜单事件安全链
-同一条 WebSocket 长连接（`oapi-sdk-go/v3@v3.14.0`，`ws.Client.Start(ctx)` 原生响应取消）在 `BuildEventDispatcher` 中注册 `OnP2CardActionTrigger`（提取 `Action.Value` 与 `Action.FormValue`）及 `OnCustomizedEvent("application.bot.menu_v6", ...)`。飞书通道启用时默认注册 `OnP2MessageReceiveV1`，只处理授权用户的单聊讨论输入。配置 `remote.feishu.discussion.enabled: false` 可取消该订阅处理。讨论的 Agent 和模型由全局 `remote.feishu.discussion.provider` 选择。菜单处理器只解码分发、鉴权与去重所需字段，以兼容平台事件样例中的字符串 `timestamp`。该版本的 `OnP2BotMenuV6` 将此字段解码为整数。 [Lark 菜单事件样例](https://open.larksuite.com/document/uAjLw4CM/ukTMukTMukTM/bot-v3/bot-customized-menu)
-
-1. **卡片回调的安全守卫顺序**：
-   - `HasProcessedEvent(event_id)` 幂等防重放预检；
-   - `allowed_open_ids` 白名单校验（**空即 Fail-Closed 全拒绝**，含只读任务详情）；
-   - 可选 `allowed_chat_ids` 会话校验（未授权点击仅返错误 `Toast`、**不改原卡片、不泄密**，并在本地 `slog` 打印 `open_id`/`chat_id` 便于首次配置白名单）；
-   - （`resume`/`export`/`ignore` 卡片回调）比对 `state.json` 的 `TransitionSeq`：若 `current.TransitionSeq != cardSeq`，**不执行写操作**，返回过期 `Toast` 并同步回刷原卡片移除按钮与表单；
-   - （`create_task`/`ignore` 表单回调）必填项校验前置在 `ClaimEvent` 之前，缺失仅返警告 `Toast`、不消费 `event_id` 也不替换卡片，允许用户补填后原地重试；
-   - `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` 后再执行业务动作。
-2. **任务列表和任务卡片**：任务列表卡片按更新时间分页，显示任务标题、状态、阶段及质量结论。`task_list` 翻页，`task_open` 读取最新任务并原地替换卡片，显示进程状态、工程验证结论及待处置阻塞项。通知与任务详情通过 `appendTaskActions` 共用状态判断。阻塞时显示忽略原因表单，完成后突出交付。若有高级操作，`task_more` 重新读取状态，在原卡展开恢复阶段、重绑模型、自定义提交或强制导出。
-   - `design_chat_start` 绑定原单聊、卡片消息、任务号、状态序号、设计版本及内容哈希。与需求讨论互斥，按同一持有人快照去重并保存。以“问：”开头或以问号结尾的消息进入独立问答历史。“意见：”优先指定为意见。问答使用受限讨论适配器、独立调用计数及相同进程登记和恢复逻辑，输入仅含经哈希校验的设计稿前 24000 字、本次问答和意见。输出只允许 reply，不可写入决策。逐条追加或撤回会作废旧核对令牌。发“核对意见”会发送核对卡，回执成功后仅最新卡可提交。`design_chat_review` 返回完整原文与一次性令牌。仅 `design_chat_submit` 经原生确认、校验并消费当前令牌后，才能持任务锁复核待确认状态和设计、决策文件哈希，追加 `decision.md` 并自动恢复。恢复失败时提示从列表恢复。切换讨论、退出、重启或闲置 30 分钟时清空未提交草稿。
-   - 设计确认卡概要与设计稿预览共用 `active_design_path`。预览在后台分页发送，正文总计最多 24,000 字符，每段最多 2,800 字符。超限提示查阅控制台或本地产物，分页卡片发送失败时降级为文本。
-   - 旧 Diff、验证日志和交付报告预览按钮通过鉴权后仅返回停用 Toast。详细证据仍可在 Web 控制台及本机查阅，Web 任务详情继续返回 `delivery_markdown`。
-3. **卡片回调 3 秒超时兜底与原地刷新（`CardActionHandler`）**：
-   - `create_task`：在受管异步 goroutine 中调用 `CreateAndStart`，复用 `1500ms` 同步窗口 + `PatchCard` / `SendText` 降级回刷模式；快速完成同步替换为结果卡片（移除表单），超时未完先替换为初始化中状态卡片防连点，完成后异步调用 `Im.Message.Patch` 回刷结果卡片（Patch 失败则降级补发文本消息）；同步窗口内失败仅返错误 `Toast` 保留表单内容便于修正；
-   - `ignore`：同步调用 `Ignore` 后重读任务详情原地刷新原卡片——仍有阻塞项时更新为最新 `transition_seq` 与剩余下拉项，全部清空时自动去掉忽略表单并保留最新 `transition_seq` 的一键 `Resume` 按钮；
-   - `resume`：同步完成 `StartResumeWithOptions` 前置校验，返回 `Toast` 并回刷原卡片（移除按钮、附加结果 note）；
-   - `export`：在受管异步 goroutine（随 `SIGTERM` 优雅等待）中执行，回调主路径等待 `1500ms` 同步窗口（互斥锁协调切换防止边界竞态）：窗口内完成则直接返回终态 `Toast` + 更新卡片；超时未完先返回「已受理导出」`Toast` 与进行中卡片，后台完成后异步调用 `Im.Message.Patch` 回刷原卡片（Patch 失败则降级补发文本结果消息）。
-4. **菜单推送（`application.bot.menu_v6`）**：精确匹配事件键 `new`、`list`、`repos` 或 `help`，校验非空 `header.event_id` 和 `event.operator.operator_id.open_id`，并检查 `allowed_open_ids`。`new` 还要求有可选仓库。事件缺少 `chat_id`，所以 `allowed_chat_ids` 非空时 Fail-Closed 拒绝并记录启动诊断。
-   - 由 `ActionService.Jobs()` 受理后台任务，事件回调随即结束，由 SDK 应答。停机时若任务未受理，记录事件 ID 并结束。后台任务调用 `Watcher.ClaimEvent` 原子落盘，去重或落盘失败时结束处理。
-   - 认领成功后，`new` 在讨论开启时发送讨论入口，关闭时复用 `BuildCreateTaskCard` 发送交互表单，表单提交走独立鉴权的 `create_task` 回调。`list` 返回可选任务的列表卡片。`repos` 与 `help` 返回文本结果。响应通过现有 REST 客户端按点击者 `open_id` 发送，随服务停机取消。出站失败记录事件 ID 和可用的飞书错误码，保留认领记录。
-
-### 8.3 需求讨论与建单恢复
-
-需求讨论是任务的首个用户可见阶段 `discussion`。开启时由讨论 ID 派生稳定的 `disc-<id>`，确认后沿用该 ID 预留执行任务。讨论和引擎执行各自持久化。入站校验应用、租户、用户、单聊会话及白名单。无活动讨论且只有一个授权仓库时，第一条普通单聊需求与开会话、认领消息同次落盘。已知操作短语、斜杠命令或仓库不唯一时只限频发送入口，正文不落盘。旧引用不创建讨论。入口卡绑定发送回执的会话和消息 ID，草稿操作还核对版本。快捷建单表单只消费一次，补充、切换和重启使旧卡失效，引用回复只接受最新讨论消息。纯文本回执与操作卡 ID 分开保存，引用文本不能授权卡片操作。
-
-按所有者保存到 `~/.fuga/discussions/<owner_hash>/state.json`。目录权限为 `0700`，文件权限为 `0600`。事件去重、活动草稿、版本和待发标记在同一个快照原子写入。重启后旧卡失效，需要确认的活动卡片重新投递，已送达的普通追问不重复发送。暂存稿通过入口恢复。普通草稿按保留期限清理，未决建单和进程待核对记录保留。
-
-飞书、Web 和默认 CLI 列表按相同任务 ID 合并讨论与执行记录。交接中已有执行快照时优先展示执行进度，交接不明时保留待核对提示。讨论阶段按处理进度映射到 `RUNNING` 或 `WAITING_USER`，质量为 `PENDING`。讨论调用与研发调用各自计量。确认后从 `discussion_source` 显示首阶段确认版本，不将讨论加入引擎的 `StageOrder`、恢复选项、事件游标或 `prune`。
-
-讨论记录在原单聊通过 `discussion_inspect` 查看。按输入序号保存已采纳的分析摘要，旧会话只显示现存输入和最近一次分析。翻页不改活动会话、确认版本或保留期。恢复操作校验查看消息 ID 与版本，重新绑定操作卡。Web 与 CLI 在讨论期间只展示状态和计数等元数据，不提供讨论正文或研发写操作。
-
-入口回调原地显示聊天提示。设置、固定基线、重试和确认启动将原消息 ID 记入待投递记录，旧版本立即失效，后台完成后优先 PATCH，失败才补发并绑定新消息 ID。放弃草稿只在按钮上保留一次原生确认。后台先解析基线，再处理待分析输入，最后只投递当前版本的结果。日常追问使用飞书原生文本，带下一步提示。“查看草稿”只请求操作卡，不进入模型上下文。“按建议整理”“完成这个任务”等表达会在分析输入中标记 `draft_requested`，建议作为待核对的方案写入草稿。若模型仍有问题，显示手动编辑和处理待决项的入口。未回答的问题和阻塞项均阻止启动。失败重试取决于分析结果与预算，独立于资料覆盖提示。
-
-分析只从固定提交读取白名单内的普通文本，每轮最多 64 KiB，跳过链接、二进制、敏感文件和未生效的 KET 规则。引用须能定位到实际提供的文件和行号。受限适配器使用私有目录和最小环境，关闭宿主工具和 MCP。探测、分析和重试占用独立讨论额度。变更 Agent、模型或推理档位时重新验证身份，沿用原草稿调用计数。迟到结果不得覆盖新输入。
-
-确认事务要求目标、范围、可验证的验收条件与有效执行设置齐备，且已处理补充和待决问题。事务核对 `READY`、卡片版本和摘要后，冻结需求来源、执行设置和唯一任务号。服务在调用引擎前复核授权、仓库、配置和基线。基线前移后，用户可固定原提交或更新基线再确认新版。建单保留目标、范围、约束、非目标及验收条件，并使用已确认的验证命令。
-
-| 交接记录 | 恢复行为 |
-| --- | --- |
-| `RESERVED`，任务路径不存在 | 复核授权与冻结配置后沿用预留任务号。先持久化原会话路由，再记录 `INIT_INTENT` 并初始化 |
-| 已有任务路径或已记录 `INIT_INTENT` | 只核对已有任务的来源、正文、基线、执行设置及进程状态。匹配时补记关联，从任务详情查看或恢复 |
-| 初始化意图已落盘但任务缺失，或证据不匹配、路由冲突、权限撤销 | 标记 `UNCERTAIN` 并保留现场，等待本机核对 |
-| `INITIALIZED` | 重启仅恢复建单回执或提供任务入口，后续沿用正式任务的恢复流程 |
-
-首次启动作业之前持久化任务关联。讨论回执和正式任务进度分别投递。讨论建单的进度通知校验原会话指纹和当前白名单，路由缺失、冲突或撤权时停止投递。
+### 8.2 Web 原生需求工作台与设计副驾驶（`internal/serve/studio.go`）
+- **单所有者原子持久化**：`DiscussionService` 在 `~/.fuga/discussions/studio.json`（`0700` 目录 + `0600` 文件 + `TaskLock`）中统一持久化需求草稿（`StudioDraft`）与设计副驾驶会话（`DesignCopilotSession`），独立计量讨论调用额度并记录 `Attempt/Boot/PGID` 以支持崩溃恢复。
+- **需求讨论与建单交接**：创建草稿即预探测仓库默认验证命令（`gitops.DetectDefaultTestCmd`），确认最新版本摘要后沿 `RESERVED → INIT_INTENT → INITIALIZED` 原子移交研发引擎并沿用稳定任务号 `disc-<id>`。
+- **设计副驾驶**：问答基于当前活跃 `design.md` 哈希绑定，结构化提取 `suggested_note` 供用户暂存至待改清单，仅明确调用 `/design-copilot/submit` 后才追加 `decision.md` 并触发重新设计。
 
 ---
 
@@ -423,7 +373,7 @@ func ComputeQualityStatus(ev QualityEvidence) string {
 | :--- | :--- |
 | 隔离工作区越权污染原仓、`/tmp` 或误推远端 | `ValidateRunsRoot` 拒绝 `/tmp`、`/private/tmp`、`$TMPDIR`、原仓内部；`git worktree add --detach` 隔离工作区与分支；`RunProcessGroup` 注入 `GIT_CONFIG_*` 阻断任意 `git push`；`RemoveWorktree` 同步清理 worktree 注册记录。 |
 | 浏览器跨站伪造（本机免 Token 写接口） | 写接口同时校验：① 回环 `Host`（防 DNS Rebinding）；② `Sec-Fetch-Site` 与 `Origin` 同源；③ `HttpOnly; SameSite=Strict` + 表单/头 CSRF token。 |
-| 非回环未鉴权或 Token 经命令行泄露 | 禁止明文 `--token` 参数；非回环强制 `FUGA_SERVE_TOKEN` 或 `0600` 非 symlink `--token-file`（≥ 16 字节），常量时间比对，缺失即退出码 `2`。 |
-| 恶意仓库 `.fuga.json` 劫持飞书配置 | 大小写不敏感拦截项目级 `.fuga.json` 中的 `remote` 键并解码入无 `Remote` 字段视图，发现即报错。 |
-| 飞书未授权操作、旧卡误触或重放 | `allowed_open_ids` Fail-Closed + 可选 `allowed_chat_ids` + `event_id` 原子持久化去重 + 卡片 `(task_id, transition_seq)` 校验与回刷去按钮。 |
+| 非回环未鉴权或 Token 经命令行泄露 | 禁止明文 `--token` 参数；非回环强制 `FUGA_SERVE_TOKEN` 或 `0600` 非 symlink `--token-file`（≥ 16 字节），常量时间比对，缺失默认退出码 `2`（支持显式 `--init-token`）；6 位配对码 5 分钟有效且输错 5 次立即销毁。 |
+| 恶意仓库 `.fuga.json` 劫持远程配置 | 大小写不敏感拦截项目级 `.fuga.json` 中的 `remote` 键并解码入无 `Remote` 字段视图，发现即报错。 |
+| IM 未授权操作、旧卡误触或重放 | `allowlist.users` Fail-Closed + 可选 `allowlist.chats` + `<channel_id>:<event_id>` 原子持久化去重 + 卡片 `(task_id, transition_seq)` 校验与自愈刷新。 |
 | 路径遍历 / 软链接逃逸 | `safeTaskIDRe` 校验 `task_id`、`ValidateRunsRoot` 校验根目录、枚举与读取均拒绝符号链接。 |

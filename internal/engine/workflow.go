@@ -638,6 +638,10 @@ func (e *Engine) runDevOrFixStage(
 		_ = e.saveStateOnly(taskDir, st)
 		return "", err
 	}
+	var guidanceMD string
+	if gData, gerr := os.ReadFile(filepath.Join(taskDir, "guidance.md")); gerr == nil {
+		guidanceMD = string(gData)
+	}
 	var designMD, designAdvisoryJSON string
 	if st.EnableDesignStage && st.ActiveDesignPath != "" {
 		if data, rerr := os.ReadFile(filepath.Join(taskDir, st.ActiveDesignPath)); rerr == nil {
@@ -661,6 +665,7 @@ func (e *Engine) runDevOrFixStage(
 			TaskID:           st.TaskID,
 			TaskSpec:         taskSpec,
 			DecisionMD:       decisionMD,
+			GuidanceMD:       guidanceMD,
 			DesignMD:         designMD,
 			ExternalContext:  externalContext,
 			CheckpointSHA:    prevSHA,
@@ -673,6 +678,7 @@ func (e *Engine) runDevOrFixStage(
 			TaskID:             st.TaskID,
 			TaskSpec:           taskSpec,
 			DecisionMD:         decisionMD,
+			GuidanceMD:         guidanceMD,
 			DesignMD:           designMD,
 			DesignAdvisoryJSON: designAdvisoryJSON,
 			ExternalContext:    externalContext,

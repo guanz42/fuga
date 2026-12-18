@@ -32,9 +32,10 @@ type HandoffClaims struct {
 	ExpiresAt int64  `json:"exp"`
 }
 
-// HandoffIssuer builds deep links for mobile IM cards (optionally signed with a one-time ticket).
+// HandoffIssuer builds deep links for mobile IM cards and workbench pairing.
 type HandoffIssuer interface {
 	BuildTaskURL(baseURL, taskID, tab, channelID, userID string) string
+	BuildRootURL(baseURL, channelID, userID string) string
 }
 
 // HandoffManager issues and single-use verifies HMAC-SHA256 signed jump tickets for Mobile Web.
@@ -69,9 +70,9 @@ func (m *HandoffManager) Enabled() bool {
 	return m != nil && m.enabled
 }
 
-// Issue mints a single-use signed ticket valid for 5 minutes.
+// Issue mints a single-use signed ticket valid for 5 minutes. An empty taskID targets root "/".
 func (m *HandoffManager) Issue(taskID, tab, channelID, userID string) string {
-	if !m.Enabled() || !safeTaskIDRe.MatchString(taskID) {
+	if !m.Enabled() || (taskID != "" && !safeTaskIDRe.MatchString(taskID)) {
 		return ""
 	}
 	tab = sanitizeHandoffTab(tab)
@@ -126,6 +127,21 @@ func (m *HandoffManager) BuildTaskURL(baseURL, taskID, tab, channelID, userID st
 	return target
 }
 
+// BuildRootURL returns an absolute Mobile Web URL for the root workbench ("/"), optionally wrapped
+// in a single-use /auth/handoff ticket.
+func (m *HandoffManager) BuildRootURL(baseURL, channelID, userID string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return ""
+	}
+	if m != nil && m.enabled {
+		if tok := m.Issue("", "", channelID, userID); tok != "" {
+			return base + "/auth/handoff?t=" + url.QueryEscape(tok)
+		}
+	}
+	return base + "/"
+}
+
 // Consume verifies signature, expiry, and single-use jti, atomically burning the ticket.
 func (m *HandoffManager) Consume(raw string) (HandoffClaims, bool) {
 	if !m.Enabled() {
@@ -148,7 +164,7 @@ func (m *HandoffManager) Consume(raw string) (HandoffClaims, bool) {
 		return HandoffClaims{}, false
 	}
 	nowUnix := m.now().Unix()
-	if claims.JTI == "" || !safeTaskIDRe.MatchString(claims.TaskID) || claims.ExpiresAt <= nowUnix {
+	if claims.JTI == "" || (claims.TaskID != "" && !safeTaskIDRe.MatchString(claims.TaskID)) || claims.ExpiresAt <= nowUnix {
 		return HandoffClaims{}, false
 	}
 	m.mu.Lock()
@@ -218,7 +234,7 @@ func (m *HandoffManager) VerifySignature(raw string) (HandoffClaims, bool) {
 		return HandoffClaims{}, false
 	}
 	var claims HandoffClaims
-	if err := json.Unmarshal(payload, &claims); err != nil || !safeTaskIDRe.MatchString(claims.TaskID) {
+	if err := json.Unmarshal(payload, &claims); err != nil || (claims.TaskID != "" && !safeTaskIDRe.MatchString(claims.TaskID)) {
 		return HandoffClaims{}, false
 	}
 	claims.Tab = sanitizeHandoffTab(claims.Tab)
@@ -248,9 +264,12 @@ func (s *Server) handleAuthHandoff(w http.ResponseWriter, r *http.Request) {
 		// If the ticket is authentic (valid HMAC) but expired/already used, preserve the target
 		// task destination: already-authenticated devices go straight there; others go via /login?next=.
 		if signed, sigOK := s.handoff.VerifySignature(rawTicket); sigOK {
-			dest := "/tasks/" + signed.TaskID
-			if signed.Tab != "" {
-				dest += "#" + signed.Tab
+			dest := "/"
+			if signed.TaskID != "" {
+				dest = "/tasks/" + signed.TaskID
+				if signed.Tab != "" {
+					dest += "#" + signed.Tab
+				}
 			}
 			if s.auth == nil || s.auth.Loopback {
 				http.Redirect(w, r, dest, http.StatusSeeOther)
@@ -276,9 +295,12 @@ func (s *Server) handleAuthHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 		s.auth.setCSRFCookie(w, r)
 	}
-	target := "/tasks/" + claims.TaskID
-	if claims.Tab != "" {
-		target += "#" + claims.Tab
+	target := "/"
+	if claims.TaskID != "" {
+		target = "/tasks/" + claims.TaskID
+		if claims.Tab != "" {
+			target += "#" + claims.Tab
+		}
 	}
 	escaped := html.EscapeString(target)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

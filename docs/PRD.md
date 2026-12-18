@@ -122,24 +122,21 @@ flowchart TD
 | **R-FR-01** | 任务枚举 | 只读扫描 `runs_root`（支持 `--runs-root` 指定），列出合法任务及 `task_status`/`quality_status`/`current_stage`；跳过非任务目录与软链接，损坏任务的 `state.json` 单独标示异常，不阻断整体列表。 |
 | **R-FR-02** | 任务详情 | 展示单任务 `state.json` 摘要、当前活跃评审报告（含 `attempt_id` 与阻塞 `finding_id`）、已忽略处置、验证与补丁证据、`delivery.md`。 |
 | **R-FR-03** | 事件时间线 | 基于 `(task_id, transition_seq)` 增量读取 `events.jsonl`（SSE 流式推送或轮询），展示阶段、事件、`task_status` 与 `quality_status`；容忍并发写入半行并在 `ReconcileEvents` 重写后自动去重。 |
-| **R-FR-04** | 阻塞/结论通知 | 依据 `events.jsonl` 中真实状态跃迁（`task_status` 变为 `WAITING_USER`/`COMPLETED`/`FAILED`、`quality_status` 变化、阶段完成）经飞书自建应用推送结构化通知卡片；支持 `--no-feishu` 禁用，推送失败旁路降级不影响任务执行。 |
-| **R-FR-05** | 受控遥控指令 | Web HTTP 与飞书长连接双向通道支持白名单动作：`POST /api/tasks` 或飞书「新建任务」菜单提交表单（仅限全局 `remote.allowed_repos` 已注册别名建单并异步启动）；仓库查询和帮助通过对应的飞书菜单。恢复、忽略、导出等操作可在飞书任务卡片上执行，写操作复用 `internal/engine`。 |
-| **R-FR-06** | 鉴权与防滥用 | 本机 `127.0.0.1` 默认免 Token 但写接口强制 `Host` + `Origin`/`Sec-Fetch-Site` + CSRF token 校验；非回环监听强制 `--token-file`（`0600`）或 `FUGA_SERVE_TOKEN`（禁止明文 `--token`，支持 `/login` 换取 `HttpOnly; SameSite=Strict` 会话 Cookie）；飞书入站强制 `allowed_open_ids` 白名单（空即 Fail-Closed）与 `event_id` 持久化去重；项目级 `.fuga.json` 严禁覆盖远程配置与凭据。 |
+| **R-FR-04** | 阻塞/结论通知 | 依据 `events.jsonl` 中真实状态跃迁（`WAITING_USER`、`COMPLETED`、`FAILED` 及本地提交）经已启用 IM 门铃渠道推送结构化通知卡片；`RUNNING` 自动推进期间 IM 保持静默零打扰（实时进展由 PWA 工作台 SSE 承载）；支持 `--no-im` 禁用，推送失败旁路降级不影响任务执行。 |
+| **R-FR-05** | 受控遥控指令 | 移动端 PWA 工作台承载 100% 重度交互：`/new`（对话梳理需求 + 10 秒极速直启，仅限全局 `remote.allowed_repos` 已注册别名）、设计稿 Markdown 阅读与设计副驾驶、评审阻塞内联 Diff 与前向修复指引（`guidance.md`）、测试失败一键排障与本地提交预检；IM 门铃仅提供免密直达传送门与零输入快捷拍板。所有写操作复用 `internal/engine`。 |
+| **R-FR-06** | 鉴权与防滥用 | 本机 `127.0.0.1` 默认免 Token 但写接口强制 `Host` + `Origin`/`Sec-Fetch-Site` + CSRF token 校验；非回环监听强制 `--token-file`（`0600`）或 `FUGA_SERVE_TOKEN`（禁止明文 `--token`，缺失默认退出码 `2`，支持显式 `--init-token` 首次创建）；`/login` 支持服务令牌或 **6 位一次性配对码**换取 30 天 `HttpOnly; SameSite=Strict` 会话 Cookie；IM 入站强制 `remote.channels[].allowlist.users` 白名单（空即 Fail-Closed）与 `<channel_id>:<event_id>` 持久化去重；项目级 `.fuga.json` 严禁覆盖远程配置与凭据。 |
 
-### 4.3 飞书交互卡片按钮与移动端表单遥控（C-FR-01–C-FR-08）
+### 4.3 移动端 PWA 工作台与无状态 IM 门铃（C-FR-01–C-FR-05，见 ADR-010）
 
-> [飞书全流程交互](FEISHU_INTERACTION.md)说明菜单、聊天与卡片的分工。需求讨论的实现契约见[需求讨论与建单恢复](TECH_DESIGN.md#83-需求讨论与建单恢复)。
+> 架构决策见 [ADR-010](../.ket/decisions/010-pwa-primary-workbench-and-stateless-im-doorbell.md)，实现契约见 [TECH_DESIGN.md](TECH_DESIGN.md) §7–§8。
 
 | 编号 | 需求 | 说明 |
 | :--- | :--- | :--- |
-| **C-FR-01** | 状态感知卡片按钮渲染 | 按 `TaskStatus`、`QualityStatus` 与 `CandidateAvailable` 渲染操作按钮：通知卡与详情共用操作规则，阻塞项优先处理，无阻塞的 `WAITING_USER`/`FAILED` 可恢复；存在候选快照时，`COMPLETED` 且通过（`PASSED`/`ACCEPTED_WITH_RISKS`）显示 `Export`，未通过或未完成在「更多操作」显示带飞书原生 `confirm` 二次弹窗的 `强制导出 (--force)`；本服务托管的 `RUNNING` 任务可经二次确认后中止。 |
-| **C-FR-02** | 长连接事件与卡片回调接入 | 边缘适配层在同一 WebSocket 长连接上注册 `application.bot.menu_v6` 菜单事件与 `card.action.trigger` 卡片回调（提取 `Action.Value` 与 `Action.FormValue`），免公网回调服务器。飞书文本消息不触发命令（SDK 选型见 [TECH_DESIGN.md](TECH_DESIGN.md) §1、§8.2）。 |
-| **C-FR-03** | 陈旧卡片防误触 | 按钮与阻塞忽略表单提交载荷绑定发卡时的 `task_id`、`transition_seq`、`fuga_action`（及 `force`）。回调前比对最新 `state.json`，若 `current.TransitionSeq != cardSeq`，拒绝写操作并返回过期 `Toast`，同时回刷移除该旧卡片按钮与表单。 |
-| **C-FR-04** | 3 秒响应与原卡片回刷 | `Resume` 在回调内完成前置锁/守卫校验后同步返回 `Toast` 并回刷原卡片；`Export` 与 `create_task` 在 `1500ms` 短同步窗口内完成则同步返回终态 `Toast` + 更新卡片，超时未完先返回进行中 `Toast` 与锁定卡片，完成后异步更新原卡片（失败降级补发文本消息），纳入优雅停机等待。 |
-| **C-FR-05** | 入站鉴权与防重放 | 卡片回调依次执行 `HasProcessedEvent(event_id)` → `allowed_open_ids`（空即 Fail-Closed 拒绝）→ 可选 `allowed_chat_ids` → 表单必填项/旧卡预检（不消费 `event_id`）→ `ClaimEvent(event_id)` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。未授权点击仅返回错误 `Toast`、不改原卡片、不泄密，并在本地日志打印 `open_id`/`chat_id`。菜单事件只接受精确键 `new`、`list`、`repos` 和 `help`，要求非空 `event_id`、点击者 `open_id` 命中用户白名单且 `allowed_chat_ids` 为空。`new` 还要求有可选仓库。守卫通过后在受管后台任务中 `ClaimEvent`，并向点击者发送对应卡片或文本结果。 |
-| **C-FR-06** | 移动端表单建单（`new` / `create_task`） | 需求讨论关闭时，「新建任务」直接发送单聊表单。开启时，用户可从讨论入口点选「快速创建」打开同一表单。表单含仓库别名、流程模板、目标和可选 `FUGA_TARGET_FILES`，仓库选项仅来自全局 `remote.allowed_repos`。严禁传入任意路径或由项目级配置声明仓库白名单；提交通过校验后同步 `engine.Init`、异步 `engine.Run` 并替换表单为结果卡片防重复建单。 |
-| **C-FR-07** | 阻塞卡片内嵌忽略表单（`ignore`） | 非 `RUNNING` 且存在阻塞项时，阻塞卡片内嵌 `select_static` + 原因输入框的忽略表单（单阻塞项自动预选）；提交后原地刷新最新 `transition_seq` 与剩余阻塞项，清空后自动移除表单并保留一键 `Resume` 按钮。 |
-| **C-FR-08** | 任务第一阶段 · 需求讨论 | 开启讨论即生成稳定的任务 ID，纳入统一任务列表。查看记录不切换当前讨论，恢复、确认及交付沿用同一 ID。 飞书通道默认提供需求讨论，可通过全局配置关闭。单仓库可直接发需求开启会话，多仓库先选择目标。日常澄清使用普通单聊，优先一次问一个影响范围或验收的问题，提示直接回答或按建议整理。草稿、执行设置与确认使用卡片，支持版本差异、暂存恢复和复制。只在用户确认最新卡片版本后初始化工作区并启动研发。保留快速创建。 |
+| **C-FR-01** | 独立移动端 PWA 工作台（主阵地） | 内置 `/manifest.webmanifest` 与品牌图标，可安装至手机主屏幕。提供行动优先级收件箱（`/`）、双模式需求工作台（`/new`，自动探测默认验证命令）、5 阶段进度轨、全局 `/api/events/stream` 实时脉冲、零 XSS Markdown 设计稿阅读与持久化设计副驾驶（`/api/tasks/{id}/design-copilot`）、评审阻塞内联 12 行代码 Diff 与一键忽略、测试失败日志直览与前向修复、以及基于只读预检的本地合并/新建分支提交。 |
+| **C-FR-02** | 无状态 IM 随身门铃 | IM 渠道（本期 `channel/feishu`，Card JSON 2.0）不再维护会话状态机、多页卡片或内嵌表单。`RUNNING` 期间完全静默，仅在 `WAITING_USER`、`FAILED`、`COMPLETED` 与本地提交节点推送通知卡；在单聊发消息或点菜单统一返回带 5 分钟单次 HMAC 免密直达链接的「工作台传送门卡」。工程验证事件严守 [ADR-007](../.ket/decisions/007-feishu-verification-conclusion-only.md) 仅展示固定中文结论。 |
+| **C-FR-03** | 零输入快捷拍板与陈旧卡片自愈 | 通知卡按钮回调仅保留确定性零输入操作（`approve_design`、`commit_merge`、`cancel`、`refresh`），并绑定 `(task_id, transition_seq)`。点击旧卡时拒绝过期写操作并原地自愈刷新为最新状态；不支持原生弹窗的渠道自动降级为原地两步确认卡。 |
+| **C-FR-04** | 入站鉴权与防重放 | 回调依次执行 `HasProcessedEvent` → `allowlist.users`（空即 Fail-Closed）→ 可选 `allowlist.chats` → `transition_seq` 校验 → `ClaimEvent` 原子落盘 `~/.fuga/serve-state.json` → 业务执行。 |
+| **C-FR-05** | 代码级前向修复闭环（`guidance.md`） | 评审触达修订上限或工程验证失败暂停时，用户可通过 `POST /api/tasks/{id}/steer` 写入 `<task-dir>/guidance.md`（可附测试失败日志尾部），仅使 `dev` 及其下游失效而保留已确认的 `design.md` 与 `design-review.json`；显式授权 `grant_revision` 时受控递增单轮修订与调用预算并记录 `human_steered` 审计事件。 |
 
 飞书任务列表显示标题、任务状态、当前阶段和质量结论。任务详情卡、主进度卡、告警卡和完成卡同时显示工程验证结论。任务详情卡仅列出当前待处置的阻塞项，并附阶段、严重级别、简短说明及处置所需的 `finding_id` 和 `attempt_id`。飞书预览仅提供当前设计稿，设计确认卡继续提供确认和修改意见入口。详情首屏只显示当前阶段操作，指定恢复阶段、重绑模型、自定义提交及强制导出收在「更多操作」。已交付任务优先展示分支和提交号。
 

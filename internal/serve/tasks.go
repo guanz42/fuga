@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"fuga/internal/config"
+	"fuga/internal/gitops"
 	"fuga/internal/report"
 	"fuga/internal/state"
 	"fuga/internal/validator"
@@ -25,21 +26,29 @@ var safeTaskIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // For corrupt tasks, Corrupt is true, Error carries the reason, and the state-derived fields
 // are zero.
 type TaskSummary struct {
-	Discussion     *DiscussionProgress `json:"discussion,omitempty"`
-	TaskID         string              `json:"task_id"`
-	Title          string              `json:"title,omitempty"`
-	Corrupt        bool                `json:"corrupt,omitempty"`
-	Error          string              `json:"error,omitempty"`
-	TaskStatus     string              `json:"task_status,omitempty"`
-	QualityStatus  string              `json:"quality_status,omitempty"`
-	CurrentStage   string              `json:"current_stage,omitempty"`
-	ProcessState   string              `json:"process_state,omitempty"`
-	Template       string              `json:"template,omitempty"`
-	UpdatedAt      string              `json:"updated_at,omitempty"`
-	OrigRepo       string              `json:"-"`
-	TransitionSeq  int64               `json:"transition_seq"`
-	AgentCallsUsed int                 `json:"agent_calls_used"`
-	MaxAgentCalls  int                 `json:"max_agent_calls"`
+	Discussion        *DiscussionProgress `json:"discussion,omitempty"`
+	TaskID            string              `json:"task_id"`
+	Title             string              `json:"title,omitempty"`
+	RepoAlias         string              `json:"repo_alias,omitempty"`
+	Corrupt           bool                `json:"corrupt,omitempty"`
+	Error             string              `json:"error,omitempty"`
+	TaskStatus        string              `json:"task_status,omitempty"`
+	QualityStatus     string              `json:"quality_status,omitempty"`
+	CurrentStage      string              `json:"current_stage,omitempty"`
+	ProcessState      string              `json:"process_state,omitempty"`
+	Template          string              `json:"template,omitempty"`
+	UpdatedAt         string              `json:"updated_at,omitempty"`
+	OrigRepo          string              `json:"-"`
+	TransitionSeq     int64               `json:"transition_seq"`
+	AgentCallsUsed    int                 `json:"agent_calls_used"`
+	MaxAgentCalls     int                 `json:"max_agent_calls"`
+	IsDesignPause      bool                `json:"is_design_pause,omitempty"`
+	CandidateAvailable bool                `json:"candidate_available,omitempty"`
+	OpenBlockingCount  int                 `json:"open_blocking_count,omitempty"`
+	DeliveryBranch    string              `json:"delivery_branch,omitempty"`
+	DeliveryCommitSHA string              `json:"delivery_commit_sha,omitempty"`
+	ActivityPulse     *ActivityPulse      `json:"activity_pulse,omitempty"`
+	DiffStat          *DiffStat           `json:"diff_stat,omitempty"`
 }
 
 // FindingView is a resolved finding with its effective disposition for the detail view.
@@ -68,12 +77,20 @@ type ReviewView struct {
 
 // TaskDetail is the full read-only detail payload for /api/tasks/{id}.
 type TaskDetail struct {
-	Discussion       *DiscussionProgress `json:"discussion,omitempty"`
-	TaskID           string              `json:"task_id"`
-	State            state.TaskState     `json:"state"`
-	ActiveReviews    []ReviewView        `json:"active_reviews"`
-	DeliveryMarkdown string              `json:"delivery_markdown"`
-	ActiveJob        bool                `json:"active_job"`
+	Discussion        *DiscussionProgress       `json:"discussion,omitempty"`
+	TaskID            string                    `json:"task_id"`
+	RepoAlias         string                    `json:"repo_alias,omitempty"`
+	State             state.TaskState           `json:"state"`
+	StageTimeline     []StageTimelineItem       `json:"stage_timeline,omitempty"`
+	ActiveReviews     []ReviewView              `json:"active_reviews"`
+	DeliveryMarkdown  string                    `json:"delivery_markdown"`
+	DecisionMarkdown  string                    `json:"decision_markdown,omitempty"`
+	GuidanceMarkdown  string                    `json:"guidance_markdown,omitempty"`
+	ActiveJob         bool                      `json:"active_job"`
+	IsDesignPause     bool                      `json:"is_design_pause,omitempty"`
+	ActivityPulse     *ActivityPulse            `json:"activity_pulse,omitempty"`
+	DiffStat          *DiffStat                 `json:"diff_stat,omitempty"`
+	DeliveryReadiness *gitops.DeliveryReadiness `json:"delivery_readiness,omitempty"`
 }
 
 // jobActive is the predicate used to annotate a task as having an in-process resume running.
@@ -126,9 +143,10 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 			continue
 		}
 
-		out = append(out, TaskSummary{
+		sum := TaskSummary{
 			TaskID:         st.TaskID,
 			Title:          st.Title,
+			RepoAlias:      filepath.Base(st.OrigRepo),
 			TaskStatus:     st.TaskStatus,
 			QualityStatus:  st.QualityStatus,
 			CurrentStage:   st.CurrentStage,
@@ -139,7 +157,22 @@ func ListTasks(runsRoot string) ([]TaskSummary, error) {
 			TransitionSeq:  st.TransitionSeq,
 			AgentCallsUsed: st.AgentCallsUsed,
 			MaxAgentCalls:  st.MaxAgentCalls,
-		})
+			IsDesignPause: st.PauseAfterDesign && st.TaskStatus == state.TaskWaitingUser &&
+				st.IsStageValidlyCompleted(state.StageDesignReview) && !st.IsStageValidlyCompleted(state.StageDev),
+			CandidateAvailable: st.CandidateAvailable,
+		}
+		if del := st.Evidence.Delivery; del != nil {
+			sum.DeliveryBranch = del.Branch
+			sum.DeliveryCommitSHA = del.CommitSHA
+		}
+		if st.TaskStatus == state.TaskRunning {
+			sum.ActivityPulse = ReadActivityPulse(taskDir, st, time.Now())
+		} else if st.TaskStatus == state.TaskWaitingUser {
+			sum.OpenBlockingCount = len(openBlockingItems(buildReviewViews(taskDir, st)))
+		} else if st.TaskStatus == state.TaskCompleted && st.CandidateAvailable {
+			sum.DiffStat = ComputeDiffStat(taskDir, st)
+		}
+		out = append(out, sum)
 	}
 
 	sortTasks(out)
@@ -218,14 +251,43 @@ func LoadTaskDetail(runsRoot, taskID string, active jobActive) (TaskDetail, erro
 
 	detail := TaskDetail{
 		TaskID:           st.TaskID,
+		RepoAlias:        filepath.Base(st.OrigRepo),
 		State:            st,
+		StageTimeline:    BuildStageTimeline(st),
 		ActiveReviews:    buildReviewViews(taskDir, st),
 		DeliveryMarkdown: readDeliveryMarkdown(taskDir),
+		DecisionMarkdown: readOptionalTaskMarkdown(taskDir, "decision.md"),
+		GuidanceMarkdown: readOptionalTaskMarkdown(taskDir, "guidance.md"),
+		IsDesignPause: st.PauseAfterDesign && st.TaskStatus == state.TaskWaitingUser &&
+			st.IsStageValidlyCompleted(state.StageDesignReview) && !st.IsStageValidlyCompleted(state.StageDev),
 	}
 	if active != nil {
 		detail.ActiveJob = active(taskID)
 	}
+	if st.TaskStatus == state.TaskRunning {
+		detail.ActivityPulse = ReadActivityPulse(taskDir, st, time.Now())
+	}
+	if st.CandidateAvailable || st.TaskStatus == state.TaskCompleted {
+		detail.DiffStat = ComputeDiffStat(taskDir, st)
+	}
+	if !detail.ActiveJob &&
+		(st.ProcessState == "" || st.ProcessState == state.ProcessIdle) &&
+		st.CandidateAvailable && st.CheckpointSHA != "" &&
+		st.TaskStatus == state.TaskCompleted &&
+		(st.QualityStatus == state.QualityPassed || st.QualityStatus == state.QualityAcceptedWithRisks) &&
+		(st.Evidence.Delivery == nil || st.Evidence.Delivery.CommitSHA == "") {
+		rd := inspectTaskDeliveryReadiness(taskDir, st)
+		detail.DeliveryReadiness = &rd
+	}
 	return detail, nil
+}
+
+func readOptionalTaskMarkdown(taskDir, name string) string {
+	data, _, err := readSafeTaskFile(taskDir, name, 64<<10, false)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 func readDeliveryMarkdown(taskDir string) string {

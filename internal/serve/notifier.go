@@ -9,37 +9,35 @@ import (
 	"sync"
 	"time"
 
+	"fuga/internal/gitops"
 	"fuga/internal/presentation"
 	"fuga/internal/report"
 	"fuga/internal/state"
 	"fuga/internal/validator"
 )
 
-const (
-	DeliveryModeProgress = "progress"
-	DeliveryModeAlert    = "alert"
-)
+const DeliveryModeAlert = "alert"
 
 // BlockingItem describes one currently-blocking finding surfaced to a notification.
 type BlockingItem struct {
 	Stage     string `json:"stage"`
 	FindingID string `json:"finding_id"`
-	AttemptID string `json:"attempt_id"` // report attempt_id used to disambiguate ignore --report
+	AttemptID string `json:"attempt_id"`
 	Severity  string `json:"severity"`
 	Claim     string `json:"claim"`
 	Location  string `json:"location,omitempty"`
 }
 
-// StageTimelineItem summarizes one required workflow stage for progress card rendering.
+// StageTimelineItem summarizes one required workflow stage for UI stepper rendering.
 type StageTimelineItem struct {
-	Stage      string
-	Status     string // "done" | "running" | "needs_fix" | "blocked" | "pending"
-	Executor   string
-	DurationMS int64
+	Stage      string `json:"stage"`
+	Status     string `json:"status"` // "done" | "running" | "needs_fix" | "blocked" | "pending"
+	Executor   string `json:"executor,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
 }
 
-// Notification is the structured payload handed to a NotificationRouter when a task undergoes a
-// state transition or live activity heartbeat worth showing to a human.
+// Notification is the structured payload handed to a NotificationRouter on high-signal human
+// checkpoints, failures, or completion (stateless IM Doorbell mode).
 type Notification struct {
 	TaskID                 string
 	TaskTitle              string
@@ -49,10 +47,10 @@ type Notification struct {
 	TransitionSeq          int64
 	Stage                  string
 	Event                  string
-	DeliveryMode           string // DeliveryModeProgress | DeliveryModeAlert
-	TargetChannelID        string // originating channel_id (empty -> fan out to default_notify channels)
-	TargetChatID           string // originating chat_id (empty -> channel default notify chat)
-	TargetThreadID         string // optional originating thread/topic ID
+	DeliveryMode           string
+	TargetChannelID        string
+	TargetChatID           string
+	TargetThreadID         string
 	TaskStatus             string
 	QualityStatus          string
 	Summary                string
@@ -71,14 +69,12 @@ type Notification struct {
 	TokensUsed             *int64
 	CostUSD                *float64
 	StageTimeline          []StageTimelineItem
-	ActivityPulse          *ActivityPulse
 	DiffStat               *DiffStat
+	DeliveryReadiness      *gitops.DeliveryReadiness
 	VerificationConclusion VerificationConclusion
 	VerificationHistorical bool
 	DesignReviewSummary    string
-	DesignPreview          string
 	IsDesignConfirm        bool
-	DesignChat             bool
 	ProcessState           string
 	HasDesign              bool
 	DeliveryModeLabel      string
@@ -94,29 +90,20 @@ type Notification struct {
 	Stale                  bool
 }
 
-// NotificationRouter is the multi-channel outbound sink wired into Watcher (implemented by
-// mobile.ChannelRouter in production and FakeRouter in tests).
+// NotificationRouter is the stateless outbound doorbell sink wired into Watcher.
 type NotificationRouter interface {
 	Name() string
-	DispatchProgress(ctx context.Context, n Notification, existingMsgIDs map[string]string) map[string]string
 	DispatchAlert(ctx context.Context, n Notification) error
 }
 
-// TaskRouteRegistrar allows inbound IM controllers to bind a task's originating route and initial
-// progress message ID, and to coordinate delivery receipt deduplication.
+// TaskRouteRegistrar coordinates delivery receipt deduplication when a quick local merge is
+// triggered directly from an IM doorbell card button.
 type TaskRouteRegistrar interface {
-	RegisterTaskRoute(taskID, channelID, chatID, threadID, progressMsgID string)
+	RegisterTaskRoute(taskID, channelID, chatID, threadID string)
 	BeginDelivery(taskID, channelID, chatID, userID string) func(seq int64, sha string)
 }
 
-// ActionTokenStore persists short opaque callback tokens in ServeState.
-type ActionTokenStore interface {
-	SaveActionToken(token string, rec ActionTokenRecord) error
-	LookupActionToken(token string) (ActionTokenRecord, bool)
-	DeleteActionToken(token string) error
-}
-
-// alertEvents always trigger a fresh alert card regardless of prior status delta.
+// alertEvents trigger an IM doorbell notification (zero progress-card chatter during RUNNING).
 var alertEvents = map[string]struct{}{
 	"stage_blocked":                {},
 	"stage_failed":                 {},
@@ -143,17 +130,6 @@ var alertEvents = map[string]struct{}{
 	"branch_committed":             {},
 }
 
-// progressEvents refresh the task's live progress card without spamming fresh alert messages.
-var progressEvents = map[string]struct{}{
-	"models_admitted": {},
-	"models_rebound":  {},
-	"resume_started":  {},
-	"stage_started":   {},
-	"stage_completed": {},
-	"stage_needs_fix": {},
-	"finding_ignored": {},
-}
-
 var terminalTaskStatuses = map[string]struct{}{
 	state.TaskWaitingUser: {},
 	state.TaskCompleted:   {},
@@ -167,7 +143,7 @@ var notableQualityStatuses = map[string]struct{}{
 }
 
 func classifyNotification(ev state.Event, prev TaskCursor) string {
-	if ev.Event == "task_initialized" {
+	if ev.Event == "task_initialized" || ev.Event == "human_steered" || ev.Event == "finding_ignored" {
 		return ""
 	}
 	if _, ok := alertEvents[ev.Event]; ok {
@@ -178,9 +154,6 @@ func classifyNotification(ev state.Event, prev TaskCursor) string {
 	}
 	if _, ok := notableQualityStatuses[ev.QualityStatus]; ok && ev.QualityStatus != prev.LastQualityStatus {
 		return DeliveryModeAlert
-	}
-	if _, ok := progressEvents[ev.Event]; ok {
-		return DeliveryModeProgress
 	}
 	return ""
 }
@@ -200,33 +173,29 @@ func (w *Watcher) notificationForEvent(taskDir string, ev state.Event, prev Task
 func (w *Watcher) buildNotification(taskDir string, ev state.Event, mode string) Notification {
 	route := w.taskRoute(ev.TaskID)
 	n := Notification{
-		TaskID:          ev.TaskID,
-		TransitionSeq:   ev.TransitionSeq,
-		Stage:           ev.Stage,
-		Event:           ev.Event,
-		DeliveryMode:    mode,
-		TargetChannelID: route.ChannelID,
-		TargetChatID:    route.ChatID,
-		TargetThreadID:  route.ThreadID,
-		TaskStatus:      ev.TaskStatus,
-		QualityStatus:   ev.QualityStatus,
-		Summary:         ev.Summary,
-		ReasonCode:      ev.ReasonCode,
-		ConsoleURL:      w.consoleURL(ev.TaskID, "overview", route.ChannelID),
-		ConsoleDiffURL:  w.consoleURL(ev.TaskID, "diff", route.ChannelID),
+		TaskID:             ev.TaskID,
+		TransitionSeq:      ev.TransitionSeq,
+		Stage:              ev.Stage,
+		Event:              ev.Event,
+		DeliveryMode:       mode,
+		TargetChannelID:    route.ChannelID,
+		TargetChatID:       route.ChatID,
+		TargetThreadID:     route.ThreadID,
+		TaskStatus:         ev.TaskStatus,
+		QualityStatus:      ev.QualityStatus,
+		Summary:            ev.Summary,
+		ReasonCode:         ev.ReasonCode,
+		ConsoleURL:         w.consoleURL(ev.TaskID, "overview", route.ChannelID),
+		ConsoleDiffURL:     w.consoleURL(ev.TaskID, "diff", route.ChannelID),
 		ConsoleEvidenceURL: w.consoleURL(ev.TaskID, "evidence", route.ChannelID),
 	}
-	n.DesignChat = w.remote.Discussion.Enabled && n.TargetChatID != ""
 	var st state.TaskState
 	if taskDir != "" {
 		if loaded, err := state.Load(taskDir); err == nil && loaded.TaskID == ev.TaskID {
 			st = loaded
 			PopulateNotificationFromState(taskDir, st, &n, w.jobActive)
-			if n.RepoAlias == "" {
-				n.RepoAlias = w.repoAliasForPath(st.OrigRepo)
-			}
-			if mode == DeliveryModeProgress && st.TaskStatus == state.TaskRunning {
-				n.ActivityPulse = ReadActivityPulse(taskDir, st, w.now())
+			if alias := w.repoAliasForPath(st.OrigRepo); alias != "" {
+				n.RepoAlias = alias
 			}
 		}
 	}
@@ -318,11 +287,12 @@ func resolveStageExecutor(st state.TaskState, stage, eventName string, seq int64
 	return formatRoleExecutor(stage, "", "", st), 0
 }
 
-func buildStageTimeline(st state.TaskState) []StageTimelineItem {
+// BuildStageTimeline summarizes each required stage's progress and executor for UI rendering.
+func BuildStageTimeline(st state.TaskState) []StageTimelineItem {
 	stages := st.RequiredStages()
 	items := make([]StageTimelineItem, 0, len(stages)+1)
 	if src := st.DiscussionSource; src != nil {
-		items = append(items, StageTimelineItem{Stage: state.StageDiscussion, Status: "done", Executor: fmt.Sprintf("已确认 v%d", src.Version)})
+		items = append(items, StageTimelineItem{Stage: state.StageDiscussion, Status: "done", Executor: fmt.Sprintf("需求确认 v%d", src.Version)})
 	}
 	for _, s := range stages {
 		var latest *state.StageRecord
@@ -363,7 +333,7 @@ func shortStageExecutor(stage, providerName, model string, st state.TaskState) s
 			return FormatModelBinding(st.Models.ForStage(stage))
 		}
 	case state.StageTest:
-		return "本地命令"
+		return "本地验证"
 	}
 	if p != "" && m != "" {
 		return p + " / " + m
@@ -397,7 +367,7 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 	n.AgentCallsUsed = st.AgentCallsUsed
 	n.MaxAgentCalls = st.MaxAgentCalls
 	n.StageExecutor, n.StageDurationMS = resolveStageExecutor(st, n.Stage, n.Event, n.TransitionSeq)
-	n.StageTimeline = buildStageTimeline(st)
+	n.StageTimeline = BuildStageTimeline(st)
 	n.Stale = n.TransitionSeq != 0 && n.TransitionSeq != st.TransitionSeq
 	n.IsDesignConfirm = n.Event == "awaiting_design_confirmation" ||
 		(st.PauseAfterDesign && st.TaskStatus == state.TaskWaitingUser &&
@@ -440,7 +410,12 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 		if n.CandidateAvailable || n.TaskStatus == state.TaskCompleted {
 			n.DiffStat = ComputeDiffStat(taskDir, st)
 		}
-
+		if st.TaskStatus == state.TaskCompleted &&
+			(st.QualityStatus == state.QualityPassed || st.QualityStatus == state.QualityAcceptedWithRisks) &&
+			n.DeliveryBranch == "" && n.CandidateAvailable {
+			rd := inspectTaskDeliveryReadiness(taskDir, st)
+			n.DeliveryReadiness = &rd
+		}
 		if n.IsDesignConfirm {
 			if rev := st.Evidence.DesignReview; rev != nil && rev.ReportPath != "" {
 				if raw, rerr := report.ReadReview(taskDir, rev.ReportPath); rerr == nil {
@@ -459,11 +434,16 @@ func PopulateNotificationFromState(taskDir string, st state.TaskState, n *Notifi
 					n.DesignReviewSummary = strings.TrimSpace(sum)
 				}
 			}
-			if design, err := loadActiveDesign(taskDir, st); err == nil {
-				n.DesignPreview = truncateDesign(design, 550, "\n…（点击下方「审阅完整设计」阅读全文）")
-			}
 		}
 	}
+}
+
+func inspectTaskDeliveryReadiness(taskDir string, st state.TaskState) gitops.DeliveryReadiness {
+	patchRel := "candidate.patch"
+	if st.Evidence.Patch != nil && st.Evidence.Patch.PatchPath != "" && filepath.IsLocal(st.Evidence.Patch.PatchPath) {
+		patchRel = st.Evidence.Patch.PatchPath
+	}
+	return gitops.InspectDeliveryTarget(st.OrigRepo, filepath.Join(taskDir, patchRel))
 }
 
 func (w *Watcher) consoleURL(taskID, tab, channelID string) string {
@@ -487,75 +467,15 @@ var (
 	notificationTimeout = 10 * time.Second
 )
 
-type classifiedEvent struct {
-	ev   state.Event
-	mode string
-}
-
-func collapseBatchEvents(items []classifiedEvent) []classifiedEvent {
-	hasTaskCompleted := false
-	hasDesignConfirm := false
-	for _, it := range items {
-		if it.ev.Event == "task_completed" {
-			hasTaskCompleted = true
-		}
-		if it.ev.Event == "awaiting_design_confirmation" {
-			hasDesignConfirm = true
-		}
-	}
-	out := make([]classifiedEvent, 0, len(items))
-	for _, it := range items {
-		if hasTaskCompleted && it.ev.Event == "stage_completed" && it.ev.Stage == state.StageTest {
-			continue
-		}
-		if hasDesignConfirm && it.ev.Event == "stage_completed" && it.ev.Stage == state.StageDesignReview {
-			continue
-		}
-		out = append(out, it)
-	}
-	return out
-}
-
-// discussionRouteAllowed ensures a missing or revoked private discussion route never falls back
-// to any other chat or channel.
-func (w *Watcher) discussionRouteAllowed(taskDir string) bool {
-	id := filepath.Base(taskDir)
-	if !strings.HasPrefix(id, "disc-") || !validDiscussionID(strings.TrimPrefix(id, "disc-")) {
-		return true
-	}
-	st, err := state.Load(taskDir)
-	if err != nil || st.TaskID != id {
-		return false
-	}
-	if st.DiscussionSource == nil {
-		return true
-	}
-	route := w.taskRoute(id)
-	if route.ChannelID == "" || route.ChatID == "" {
-		return false
-	}
-	ch, ok := w.remote.ChannelByID(route.ChannelID)
-	if !ok || !ch.Enabled || !ch.AllowsChat(route.ChatID) {
-		return false
-	}
-	appID := ch.AppID()
-	for _, user := range ch.Allowlist.Users {
-		if discussionRouteHash(ch.ID, appID, strings.TrimSpace(user), route.ChatID) == st.DiscussionSource.RouteHash {
-			return true
-		}
-	}
-	return false
-}
-
 func (w *Watcher) dispatchNotifications(ctx context.Context, taskDir string, events []state.Event, cursor TaskCursor) {
 	if w.router == nil {
 		return
 	}
 	prev := cursor
-	var classified []classifiedEvent
+	var alerts []state.Event
 	for _, ev := range events {
-		if mode := classifyNotification(ev, prev); mode != "" {
-			classified = append(classified, classifiedEvent{ev: ev, mode: mode})
+		if classifyNotification(ev, prev) == DeliveryModeAlert {
+			alerts = append(alerts, ev)
 		}
 		prev = TaskCursor{
 			LastTransitionSeq: ev.TransitionSeq,
@@ -563,43 +483,6 @@ func (w *Watcher) dispatchNotifications(ctx context.Context, taskDir string, eve
 			LastQualityStatus: ev.QualityStatus,
 		}
 	}
-	classified = collapseBatchEvents(classified)
-	if len(classified) == 0 || !w.discussionRouteAllowed(taskDir) {
-		return
-	}
-
-	var taskID string
-	var latestProgress *state.Event
-	var alerts []state.Event
-	for i := range classified {
-		taskID = classified[i].ev.TaskID
-		if classified[i].mode == DeliveryModeAlert {
-			alerts = append(alerts, classified[i].ev)
-		} else {
-			evCopy := classified[i].ev
-			latestProgress = &evCopy
-		}
-	}
-
-	existingProgress := w.progressMessageIDs(taskID)
-	var progressEv *state.Event
-	if len(alerts) > 0 && len(existingProgress) > 0 {
-		evCopy := alerts[len(alerts)-1]
-		progressEv = &evCopy
-	} else if latestProgress != nil {
-		progressEv = latestProgress
-	}
-
-	if progressEv != nil && ctx.Err() == nil {
-		pnNotif := w.buildNotification(taskDir, *progressEv, DeliveryModeProgress)
-		attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
-		updated := w.router.DispatchProgress(attemptCtx, pnNotif, existingProgress)
-		cancel()
-		if len(updated) > 0 {
-			w.mergeProgressMessageIDs(taskID, updated)
-		}
-	}
-
 	for _, ev := range alerts {
 		if ctx.Err() != nil {
 			return
@@ -626,7 +509,7 @@ func (w *Watcher) dispatchAlertWithRetry(ctx context.Context, n Notification) {
 		if err == nil {
 			return
 		}
-		slog.Warn("serve: alert notification delivery failed",
+		slog.Warn("serve: doorbell alert delivery failed",
 			"router", w.router.Name(), "task_id", n.TaskID, "transition_seq", n.TransitionSeq,
 			"event", n.Event, "attempt", attempt, "error", err)
 	}
@@ -636,12 +519,10 @@ func (w *Watcher) dispatchAlertWithRetry(ctx context.Context, n Notification) {
 type FakeRouter struct {
 	mu       sync.Mutex
 	alerts   []Notification
-	progress []Notification
 	failNext int
 	name     string
 }
 
-// NewFakeRouter creates a FakeRouter that fails its first failNext alert deliveries.
 func NewFakeRouter(failNext int) *FakeRouter {
 	return &FakeRouter{failNext: failNext, name: "fake"}
 }
@@ -651,20 +532,6 @@ func (f *FakeRouter) Name() string {
 		return "fake"
 	}
 	return f.name
-}
-
-func (f *FakeRouter) DispatchProgress(_ context.Context, n Notification, existing map[string]string) map[string]string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.progress = append(f.progress, n)
-	if len(existing) > 0 {
-		return nil
-	}
-	ch := n.TargetChannelID
-	if ch == "" {
-		ch = "default"
-	}
-	return map[string]string{ch: fmt.Sprintf("msg-%d", len(f.progress))}
 }
 
 func (f *FakeRouter) DispatchAlert(_ context.Context, n Notification) error {
@@ -678,30 +545,14 @@ func (f *FakeRouter) DispatchAlert(_ context.Context, n Notification) error {
 	return nil
 }
 
-// Received returns all recorded notifications (progress followed by alerts in order of call).
 func (f *FakeRouter) Received() []Notification {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]Notification, 0, len(f.progress)+len(f.alerts))
-	out = append(out, f.progress...)
-	out = append(out, f.alerts...)
-	return out
+	return f.Alerts()
 }
 
-// Alerts returns recorded alert notifications.
 func (f *FakeRouter) Alerts() []Notification {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]Notification, len(f.alerts))
 	copy(out, f.alerts)
-	return out
-}
-
-// Progress returns recorded progress notifications.
-func (f *FakeRouter) Progress() []Notification {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]Notification, len(f.progress))
-	copy(out, f.progress)
 	return out
 }

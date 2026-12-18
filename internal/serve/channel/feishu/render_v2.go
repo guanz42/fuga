@@ -34,27 +34,14 @@ func RenderCardV2(doc mobile.CardDoc) map[string]any {
 
 	var elements []map[string]any
 
-	// Zone 1: Hero Verdict
 	if v := strings.TrimSpace(doc.Verdict); v != "" {
 		elements = append(elements, mdElement("**"+escapeMD(v)+"**"))
 	}
 
-	// Zone 2: 2-Column Metric Grid
 	if len(doc.Metrics) > 0 {
 		elements = append(elements, renderMetricGrid(doc.Metrics)...)
 	}
 
-	// Live Activity Pulse
-	if pulse := strings.TrimSpace(doc.PulseLine); pulse != "" {
-		elements = append(elements, mdElement("<font color='blue'>● "+escapeMD(pulse)+"</font>"))
-	}
-
-	// Zone 3: Stage Timeline
-	if len(doc.Timeline) > 0 {
-		elements = append(elements, hrElement(), mdElement(renderTimelineMD(doc.Timeline)))
-	}
-
-	// Focused Content Sections
 	for _, sec := range doc.Sections {
 		if sec.Heading != "" {
 			elements = append(elements, hrElement(), mdElement("**"+escapeMD(sec.Heading)+"**"))
@@ -73,41 +60,13 @@ func RenderCardV2(doc mobile.CardDoc) map[string]any {
 		}
 	}
 
-	// Collapsible Secondary Details
-	for _, col := range doc.Collapsibles {
-		if strings.TrimSpace(col.Markdown) == "" {
-			continue
-		}
-		elements = append(elements, map[string]any{
-			"tag":      "collapsible_panel",
-			"expanded": col.Expanded,
-			"header": map[string]any{
-				"title": plainText(col.Title),
-			},
-			"border": map[string]any{
-				"color":         "grey",
-				"corner_radius": "6px",
-			},
-			"elements": []map[string]any{
-				mdElement(col.Markdown),
-			},
-		})
-	}
-
-	// Zone 4: Optional Inline Form
-	if doc.Form != nil {
-		elements = append(elements, hrElement(), renderFormV2(*doc.Form))
-	}
-
-	// Action Dock
 	for _, group := range doc.Actions {
 		if len(group.Buttons) == 0 {
 			continue
 		}
-		elements = append(elements, renderButtonGroupV2(group.Buttons))
+		elements = append(elements, hrElement(), renderButtonGroupV2(group.Buttons))
 	}
 
-	// Audit Footer & Mobile Web Evidence Links
 	var footerParts []string
 	if strings.TrimSpace(doc.Footer) != "" {
 		footerParts = append(footerParts, "<font color='grey'>"+escapeMD(doc.Footer)+"</font>")
@@ -186,121 +145,13 @@ func metricColumn(m mobile.MetricItem) map[string]any {
 	}
 }
 
-func renderTimelineMD(steps []mobile.TimelineStep) string {
-	var b strings.Builder
-	b.WriteString("**声部进度**\n")
-	for _, s := range steps {
-		icon := "○"
-		switch s.Status {
-		case "done":
-			icon = "●"
-		case "running":
-			icon = "◉"
-		case "needs_fix":
-			icon = "↻"
-		case "blocked":
-			icon = "▲"
-		}
-		line := fmt.Sprintf("%s **%s**", icon, escapeMD(s.Label))
-		if s.Executor != "" {
-			line += " · " + escapeMD(s.Executor)
-		}
-		if s.Duration != "" {
-			line += "（" + escapeMD(s.Duration) + "）"
-		}
-		b.WriteString(line + "\n")
-	}
-	return strings.TrimRight(b.String(), "\n")
-}
-
 func renderBulletItem(item mobile.BulletItem) map[string]any {
 	var text strings.Builder
 	text.WriteString("**" + escapeMD(item.Title) + "**")
 	if item.Subtitle != "" {
 		text.WriteString("\n<font color='grey'>" + escapeMD(item.Subtitle) + "</font>")
 	}
-	if item.Action == nil {
-		return mdElement(text.String())
-	}
-	return map[string]any{
-		"tag":                "column_set",
-		"flex_mode":          "none",
-		"horizontal_spacing": "8px",
-		"columns": []map[string]any{
-			{
-				"tag":            "column",
-				"width":          "weighted",
-				"weight":         4,
-				"vertical_align": "center",
-				"elements":       []map[string]any{mdElement(text.String())},
-			},
-			{
-				"tag":            "column",
-				"width":          "auto",
-				"vertical_align": "center",
-				"elements":       []map[string]any{renderButtonV2(*item.Action, "")},
-			},
-		},
-	}
-}
-
-func renderFormV2(f mobile.FormSpec) map[string]any {
-	elems := make([]map[string]any, 0, len(f.Fields)+1)
-	for _, field := range f.Fields {
-		switch field.Kind {
-		case "select":
-			opts := make([]map[string]any, 0, len(field.Options))
-			for _, o := range field.Options {
-				opts = append(opts, map[string]any{
-					"text":  plainText(o.Label),
-					"value": o.Value,
-				})
-			}
-			sel := map[string]any{
-				"tag":         "select_static",
-				"name":        field.Name,
-				"required":    field.Required,
-				"placeholder": plainText(coalesce(field.Placeholder, field.Label)),
-				"options":     opts,
-			}
-			if field.Initial != "" {
-				sel["initial_option"] = field.Initial
-			}
-			elems = append(elems, sel)
-		default:
-			inp := map[string]any{
-				"tag":         "input",
-				"name":        field.Name,
-				"required":    field.Required,
-				"label":       plainText(field.Label),
-				"placeholder": plainText(field.Placeholder),
-			}
-			if field.Initial != "" {
-				inp["default_value"] = field.Initial
-			}
-			if field.Kind == "multiline" {
-				inp["input_type"] = "multiline_text"
-			}
-			if field.MaxLength > 0 {
-				inp["max_length"] = field.MaxLength
-			}
-			elems = append(elems, inp)
-		}
-	}
-	submitBtn := renderButtonV2(mobile.ButtonSpec{
-		Label:   f.SubmitLabel,
-		Style:   coalesce(f.SubmitStyle, "primary"),
-		Payload: f.SubmitAction,
-		Confirm: f.Confirm,
-	}, f.Name+"_submit")
-	submitBtn["form_action_type"] = "submit"
-	elems = append(elems, submitBtn)
-
-	return map[string]any{
-		"tag":      "form",
-		"name":     f.Name,
-		"elements": elems,
-	}
+	return mdElement(text.String())
 }
 
 func renderButtonGroupV2(buttons []mobile.ButtonSpec) map[string]any {
@@ -309,7 +160,7 @@ func renderButtonGroupV2(buttons []mobile.ButtonSpec) map[string]any {
 		cols = append(cols, map[string]any{
 			"tag":      "column",
 			"width":    "auto",
-			"elements": []map[string]any{renderButtonV2(b, "")},
+			"elements": []map[string]any{renderButtonV2(b)},
 		})
 	}
 	return map[string]any{
@@ -320,7 +171,7 @@ func renderButtonGroupV2(buttons []mobile.ButtonSpec) map[string]any {
 	}
 }
 
-func renderButtonV2(b mobile.ButtonSpec, name string) map[string]any {
+func renderButtonV2(b mobile.ButtonSpec) map[string]any {
 	btnType := "default"
 	switch b.Style {
 	case "primary":
@@ -333,9 +184,6 @@ func renderButtonV2(b mobile.ButtonSpec, name string) map[string]any {
 		"type": btnType,
 		"size": "medium",
 		"text": plainText(b.Label),
-	}
-	if name != "" {
-		btn["name"] = name
 	}
 	if strings.TrimSpace(b.URL) != "" {
 		btn["behaviors"] = []map[string]any{
@@ -412,13 +260,6 @@ func mdElement(content string) map[string]any {
 
 func hrElement() map[string]any {
 	return map[string]any{"tag": "hr"}
-}
-
-func coalesce(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
-	}
-	return b
 }
 
 func escapeMD(s string) string {

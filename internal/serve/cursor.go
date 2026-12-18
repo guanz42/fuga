@@ -6,17 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 )
 
 // ServeStateVersion is the schema version persisted in serve-state.json.
 const ServeStateVersion = 2
 
-// processedEventTTL bounds how long inbound event dedupe entries and action tokens are retained.
+// processedEventTTL bounds how long inbound event dedupe entries are retained.
 const processedEventTTL = 7 * 24 * time.Hour
-
-const maxActionTokens = 4096
 
 // TaskCursor is the logical cursor for a single task's event stream, keyed by transition_seq.
 type TaskCursor struct {
@@ -26,36 +23,20 @@ type TaskCursor struct {
 	UpdatedAt         string `json:"updated_at"`
 }
 
-// TaskRoute binds a task to its originating IM channel/chat and tracks per-channel live progress
-// card message IDs for in-place patching.
+// TaskRoute binds a task to an optional originating IM channel/chat for doorbell delivery routing.
 type TaskRoute struct {
-	ChannelID        string            `json:"channel_id,omitempty"`
-	ChatID           string            `json:"chat_id,omitempty"`
-	ThreadID         string            `json:"thread_id,omitempty"`
-	ProgressMessages map[string]string `json:"progress_messages,omitempty"`
+	ChannelID string `json:"channel_id,omitempty"`
+	ChatID    string `json:"chat_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
 }
 
-// ActionTokenRecord stores a compact server-side callback payload bound to an opaque short token
-// so platforms with strict callback byte limits (e.g. Telegram 64B, WeCom 128B) remain tamper-proof.
-type ActionTokenRecord struct {
-	ChannelID     string            `json:"channel_id"`
-	UserID        string            `json:"user_id,omitempty"`
-	ChatID        string            `json:"chat_id,omitempty"`
-	TaskID        string            `json:"task_id,omitempty"`
-	TransitionSeq int64             `json:"transition_seq,omitempty"`
-	Action        string            `json:"action"`
-	Params        map[string]string `json:"params,omitempty"`
-	ExpiresAt     int64             `json:"expires_at"`
-}
-
-// ServeState is the durable serve-side cursor, route, action token, and dedupe state,
+// ServeState is the durable serve-side cursor, route, and dedupe state,
 // persisted separately from task directories in ~/.fuga/serve-state.json.
 type ServeState struct {
-	Version         int                          `json:"version"`
-	TaskCursors     map[string]TaskCursor        `json:"task_cursors"`
-	ProcessedEvents map[string]int64             `json:"processed_events"`
-	TaskRoutes      map[string]TaskRoute         `json:"task_routes,omitempty"`
-	ActionTokens    map[string]ActionTokenRecord `json:"action_tokens,omitempty"`
+	Version         int                   `json:"version"`
+	TaskCursors     map[string]TaskCursor `json:"task_cursors"`
+	ProcessedEvents map[string]int64      `json:"processed_events"`
+	TaskRoutes      map[string]TaskRoute  `json:"task_routes,omitempty"`
 }
 
 func newServeState() ServeState {
@@ -64,7 +45,6 @@ func newServeState() ServeState {
 		TaskCursors:     make(map[string]TaskCursor),
 		ProcessedEvents: make(map[string]int64),
 		TaskRoutes:      make(map[string]TaskRoute),
-		ActionTokens:    make(map[string]ActionTokenRecord),
 	}
 }
 
@@ -96,9 +76,6 @@ func LoadServeState(path string) (ServeState, error) {
 	if st.TaskRoutes == nil {
 		st.TaskRoutes = make(map[string]TaskRoute)
 	}
-	if st.ActionTokens == nil {
-		st.ActionTokens = make(map[string]ActionTokenRecord)
-	}
 	return st, nil
 }
 
@@ -113,9 +90,6 @@ func SaveServeState(path string, st ServeState) error {
 	}
 	if st.TaskRoutes == nil {
 		st.TaskRoutes = make(map[string]TaskRoute)
-	}
-	if st.ActionTokens == nil {
-		st.ActionTokens = make(map[string]ActionTokenRecord)
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -158,26 +132,6 @@ func (s *ServeState) pruneProcessedEvents(now time.Time) {
 	for id, ts := range s.ProcessedEvents {
 		if ts < cutoff {
 			delete(s.ProcessedEvents, id)
-		}
-	}
-	nowUnix := now.Unix()
-	for tok, rec := range s.ActionTokens {
-		if rec.ExpiresAt > 0 && rec.ExpiresAt <= nowUnix {
-			delete(s.ActionTokens, tok)
-		}
-	}
-	if len(s.ActionTokens) > maxActionTokens {
-		type pair struct {
-			tok string
-			exp int64
-		}
-		all := make([]pair, 0, len(s.ActionTokens))
-		for tok, rec := range s.ActionTokens {
-			all = append(all, pair{tok: tok, exp: rec.ExpiresAt})
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].exp < all[j].exp })
-		for _, p := range all[:len(all)-maxActionTokens] {
-			delete(s.ActionTokens, p.tok)
 		}
 	}
 }

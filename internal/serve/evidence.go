@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"fuga/internal/state"
@@ -24,13 +25,22 @@ type DiffStat struct {
 	Deleted int `json:"deleted"`
 }
 
+// DiffLineView carries parsed old/new line numbers for mobile diff and inline finding context.
+type DiffLineView struct {
+	Kind    string `json:"kind"` // "meta" | "hunk" | "ctx" | "add" | "del"
+	OldLine int    `json:"old_line,omitempty"`
+	NewLine int    `json:"new_line,omitempty"`
+	Text    string `json:"text"`
+}
+
 // DiffFileView represents one changed file parsed from a unified patch for the Mobile Web diff viewer.
 type DiffFileView struct {
-	Path      string   `json:"path"`
-	Added     int      `json:"added"`
-	Deleted   int      `json:"deleted"`
-	Lines     []string `json:"lines"`
-	Truncated bool     `json:"truncated,omitempty"`
+	Path      string         `json:"path"`
+	Added     int            `json:"added"`
+	Deleted   int            `json:"deleted"`
+	Lines     []string       `json:"lines"`
+	Hunks     []DiffLineView `json:"hunks,omitempty"`
+	Truncated bool           `json:"truncated,omitempty"`
 }
 
 // DiffView is the structured payload returned by GET /api/tasks/{id}/diff.
@@ -144,7 +154,9 @@ func parseUnifiedDiff(raw string, keepLines bool) (DiffStat, []DiffFileView) {
 	var stat DiffStat
 	var files []DiffFileView
 	var cur *DiffFileView
-	const maxLinesPerFile = 600
+	var oldLine, newLine int
+	var inHunk bool
+	const maxLinesPerFile = 800
 
 	flush := func() {
 		if cur != nil {
@@ -155,6 +167,7 @@ func parseUnifiedDiff(raw string, keepLines bool) (DiffStat, []DiffFileView) {
 				files = append(files, *cur)
 			}
 			cur = nil
+			inHunk = false
 		}
 	}
 
@@ -174,15 +187,45 @@ func parseUnifiedDiff(raw string, keepLines bool) (DiffStat, []DiffFileView) {
 		if strings.HasPrefix(line, "+++ b/") {
 			cur.Path = strings.TrimPrefix(line, "+++ b/")
 		}
+
+		kind := "meta"
+		var ol, nl int
 		switch {
-		case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+		case strings.HasPrefix(line, "@@"):
+			kind = "hunk"
+			oldLine, newLine = parseHunkHeader(line)
+			inHunk = true
+		case inHunk && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
 			cur.Added++
-		case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
+			kind = "add"
+			nl = newLine
+			newLine++
+		case inHunk && strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
+			cur.Deleted++
+			kind = "del"
+			ol = oldLine
+			oldLine++
+		case inHunk && strings.HasPrefix(line, " "):
+			kind = "ctx"
+			ol = oldLine
+			nl = newLine
+			oldLine++
+			newLine++
+		case !inHunk && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+			cur.Added++
+		case !inHunk && strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
 			cur.Deleted++
 		}
+
 		if keepLines {
 			if len(cur.Lines) < maxLinesPerFile {
 				cur.Lines = append(cur.Lines, line)
+				cur.Hunks = append(cur.Hunks, DiffLineView{
+					Kind:    kind,
+					OldLine: ol,
+					NewLine: nl,
+					Text:    line,
+				})
 			} else {
 				cur.Truncated = true
 			}
@@ -190,6 +233,26 @@ func parseUnifiedDiff(raw string, keepLines bool) (DiffStat, []DiffFileView) {
 	}
 	flush()
 	return stat, files
+}
+
+func parseHunkHeader(line string) (oldStart, newStart int) {
+	// Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@
+	oldStart, newStart = 1, 1
+	parts := strings.Fields(line)
+	for _, p := range parts {
+		if strings.HasPrefix(p, "-") && len(p) > 1 {
+			num, _, _ := strings.Cut(p[1:], ",")
+			if v, err := strconv.Atoi(num); err == nil && v >= 0 {
+				oldStart = v
+			}
+		} else if strings.HasPrefix(p, "+") && len(p) > 1 {
+			num, _, _ := strings.Cut(p[1:], ",")
+			if v, err := strconv.Atoi(num); err == nil && v >= 0 {
+				newStart = v
+			}
+		}
+	}
+	return oldStart, newStart
 }
 
 func extractDiffPath(header string) string {

@@ -2,7 +2,7 @@
 status: active
 paths:
   - "internal/provider/**"
-verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
+verified_at: d424689a7ee3803a641cfd24f1b70cbb07a7019b
 tags:
   - provider-governance
 summary: "多 Agent（Codex/Claude/Agy/Pi/DSH）流式适配、模型身份准入与复核、进程组生命周期与调用预算"

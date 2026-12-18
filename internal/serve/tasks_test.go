@@ -277,7 +277,7 @@ func TestWatcherRestartContinuesFromPersistedCursor(t *testing.T) {
 	st.TransitionSeq = 2
 	writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-r", TransitionSeq: 1, Event: "stage_started", TaskStatus: state.TaskRunning},
-		state.Event{TS: "t2", TaskID: "task-r", TransitionSeq: 2, Event: "stage_completed", TaskStatus: state.TaskRunning},
+		state.Event{TS: "t2", TaskID: "task-r", TransitionSeq: 2, Event: "stage_blocked", TaskStatus: state.TaskWaitingUser},
 	)
 
 	// Pre-persist a cursor at seq 1 as if a previous run had consumed up to it.

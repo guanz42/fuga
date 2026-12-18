@@ -442,6 +442,10 @@ func (e *Engine) collectCurrentInputs(taskDir string, st state.TaskState, cfg co
 	if err != nil {
 		return state.Hashes{}, false, err
 	}
+	guidanceHash, err := state.HashOptionalFile(filepath.Join(taskDir, "guidance.md"))
+	if err != nil {
+		return state.Hashes{}, false, err
+	}
 
 	designHash := ""
 	if st.EnableDesignStage && st.ActiveDesignPath != "" {
@@ -457,6 +461,7 @@ func (e *Engine) collectCurrentInputs(taskDir string, st state.TaskState, cfg co
 		TestRule:   state.SHA256String(cfg.TestEvidenceRegex),
 		DecisionMD: decisionHash,
 		DesignMD:   designHash,
+		GuidanceMD: guidanceHash,
 	}
 
 	repoDir := filepath.Join(taskDir, "repo")

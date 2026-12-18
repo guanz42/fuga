@@ -52,7 +52,7 @@ func usage(w io.Writer) {
   prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [--dry-run]
   export <task-id> [--force]
   commit <task-id> [--message <text>] [--branch <name>] [--new-branch]
-  serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-im] [--channel <id>]
+  serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--init-token] [--no-im] [--channel <id>]
   version
 
 若原仓库设置了项目级 runs_root，请在该仓库中运行任务命令。

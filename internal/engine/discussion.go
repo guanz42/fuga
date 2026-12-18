@@ -40,7 +40,8 @@ type RequirementAnalysis struct {
 		Start int    `json:"start"`
 		End   int    `json:"end"`
 	} `json:"evidence"`
-	Draft *RequirementDraft `json:"draft"`
+	Draft         *RequirementDraft `json:"draft"`
+	SuggestedNote string            `json:"suggested_note,omitempty"`
 }
 
 func (d RequirementDraft) Valid() bool {
@@ -125,7 +126,8 @@ func AnalyzeDiscussion(ctx context.Context, cfg config.DiscussionProviderConfig,
 
 func parseDesignAnswer(raw string) (RequirementAnalysis, error) {
 	var answer struct {
-		Reply string `json:"reply"`
+		Reply         string `json:"reply"`
+		SuggestedNote string `json:"suggested_note"`
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -133,7 +135,11 @@ func parseDesignAnswer(raw string) (RequirementAnalysis, error) {
 		dec.Decode(&answer) != nil || dec.Decode(new(any)) != io.EOF || !requirementText(answer.Reply, 2000) {
 		return RequirementAnalysis{}, errors.New("invalid design answer")
 	}
-	return RequirementAnalysis{Kind: "answer", Reply: answer.Reply}, nil
+	note := strings.TrimSpace(answer.SuggestedNote)
+	if note != "" && !requirementText(note, 500) {
+		return RequirementAnalysis{}, errors.New("invalid design suggested_note")
+	}
+	return RequirementAnalysis{Kind: "answer", Reply: answer.Reply, SuggestedNote: note}, nil
 }
 
 func parseRequirementAnalysis(raw string, docs []gitops.DiscussionDocument) (RequirementAnalysis, error) {

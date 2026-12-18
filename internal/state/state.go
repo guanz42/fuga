@@ -74,6 +74,7 @@ type Hashes struct {
 	TestRule   string `json:"test_rule"`
 	DecisionMD string `json:"decision_md"`
 	DesignMD   string `json:"design_md"`
+	GuidanceMD string `json:"guidance_md,omitempty"`
 }
 
 // ModelBinding records the probed and frozen model identity for a role.
@@ -942,6 +943,9 @@ func ComputeEarliestRequiredStage(st TaskState, cur Hashes, repoDirty bool) stri
 	}
 	if st.EnableDesignStage && cur.DesignMD != st.Hashes.DesignMD {
 		pickEarlier(StageDesignReview)
+	}
+	if cur.GuidanceMD != st.Hashes.GuidanceMD {
+		pickEarlier(StageDev)
 	}
 	if repoDirty {
 		pickEarlier(StageReview)

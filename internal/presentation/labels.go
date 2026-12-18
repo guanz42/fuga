@@ -126,6 +126,7 @@ var eventLabels = map[string]string{
 	"task_cancelled":               "任务已中止",
 	"local_committed":              "已本地合并提交",
 	"branch_committed":             "已创建本地分支",
+	"human_steered":                "人工指导修复",
 }
 
 func EventLabel(value string) string { return label(eventLabels, value) }
@@ -179,6 +180,7 @@ var reasonLabels = map[string]string{
 	state.ReasonTaskCancelled:                     "任务已按人工指令中止。",
 	state.ReasonLocalCommitted:                    "已在原仓库当前本地分支完成合并提交（未执行 push）。",
 	state.ReasonBranchCommitted:                   "已在原仓库创建独立本地交付分支（未执行 push）。",
+	state.ReasonHumanSteered:                      "已记录人工修复指导并受控扩充本轮修复额度。",
 }
 
 func label(labels map[string]string, value string) string {

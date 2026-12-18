@@ -1,13 +1,24 @@
 {{define "login"}}
-<div class="card" style="max-width:26rem;margin:2rem auto">
-  <h3 style="margin-top:0">登录 Fuga 控制台</h3>
-  <p class="muted" style="font-size:.88rem">请输入 <code>~/.fuga/serve.token</code> 或 <code>FUGA_SERVE_TOKEN</code> 中的服务令牌。从 IM 卡片打开时将自动免密跳转。</p>
-  {{if .Error}}<p class="corrupt">{{.Error}}</p>{{end}}
-  <form method="post" action="/login" class="form-stack">
-    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <input type="hidden" name="next" value="{{.Next}}">
-    <input type="password" name="token" placeholder="服务令牌" autocomplete="current-password" required autofocus>
-    <button type="submit" class="btn btn-primary">登录</button>
-  </form>
+<div class="login-shell">
+  <div class="card login-card">
+    <div class="login-eyebrow mono">TAILSCALE / LOCAL CONTROL</div>
+    <h2 style="margin:4px 0 8px;font-family:var(--font-brand)">登录 Fuga 控制台</h2>
+    <p class="muted" style="font-size:.88rem;margin-top:0">
+      输入主机终端打印的 <strong>6 位一次性配对码</strong>，或输入 <code>~/.fuga/serve.token</code> 服务令牌。从飞书通知卡片点击将自动免密直达。
+    </p>
+    {{if .Error}}
+      <div class="alert-banner alert-danger">{{.Error}}</div>
+    {{end}}
+    <form method="post" action="/login" class="form-stack">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="next" value="{{.Next}}">
+      <label class="field-label" for="login-token-input">6 位配对码 / 服务令牌</label>
+      <input id="login-token-input" type="password" name="token" placeholder="例如 482910 或完整 serve.token" autocomplete="one-time-code" required autofocus>
+      <button type="submit" class="btn btn-primary btn-block">验证并进入工作台</button>
+    </form>
+    <p class="muted" style="font-size:.78rem;margin:14px 0 0">
+      提示：将本页「添加到手机主屏幕」后，即可以独立全屏 App 形态管理全部研发任务。
+    </p>
+  </div>
 </div>
 {{end}}

@@ -5,7 +5,7 @@ paths:
   - "internal/state/**"
   - "internal/serve/**"
   - "cmd/fuga/tasks.go"
-verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
+verified_at: d424689a7ee3803a641cfd24f1b70cbb07a7019b
 tags:
   - task-state-recovery
 summary: "任务生命周期与质量状态、原子状态持久化、events.jsonl、哈希失效与安全恢复"
@@ -19,7 +19,7 @@ summary: "任务生命周期与质量状态、原子状态持久化、events.jso
 
 `state.json` 经 `.tmp → fsync → os.Rename` 原子替换，是恢复与状态判定的唯一权威源；`events.jsonl` 仅用于通知与审计。每次跃迁先原子提交 `state.json`，再追加事件；若两者之间崩溃，下次恢复以 `state.json` 为准并补写 `state_reconciled` 事件。
 
-`task.md` 拆为两个独立哈希：`task_spec`（剔除 `## Verification Command` 区块后的目标/不做事项/验收清单）与 `test_cmd`（验证命令）。`decision.md`、`design.md` 与工作区脏状态分别参与失效判定。恢复起点始终取“首个尚未完成的必要阶段”与“输入变化使之失效的最早阶段”两者中的较早者。
+`task.md` 拆为两个独立哈希：`task_spec`（剔除 `## Verification Command` 区块后的目标/不做事项/验收清单）与 `test_cmd`（验证命令）。`decision.md`、`design.md`、`guidance.md` 与工作区脏状态分别参与失效判定。恢复起点始终取“首个尚未完成的必要阶段”与“输入变化使之失效的最早阶段”两者中的较早者。
 
 ## 决策表
 
@@ -27,6 +27,7 @@ summary: "任务生命周期与质量状态、原子状态持久化、events.jso
 | --- | --- | --- | --- |
 | `idle-none` | `process_state=idle`, `change_set=none` | 确认原进程组已退出且无输入变化后，从首个尚未有效完成的必要阶段继续；Bug 模板必要阶段为 `dev/review/test`，功能模板为 `design/design-review/dev/review/test`。全部完成时只补做当前候选尚未完成的补丁重建与导出。 | `docs/TECH_DESIGN.md` §5.3 |
 | `idle-task-spec` | `process_state=idle`, `change_set=task_spec` | `task_spec` 或 `decision.md` 变化使设计与实现失效：启用设计时回到 `design`，未启用时回到 `dev`；不得越过尚未完成的更早阶段。 | `docs/TECH_DESIGN.md` §5.3、AC-10 |
+| `idle-guidance` | `process_state=idle`, `change_set=guidance` | `guidance.md`（代码级人工修复指引）变化仅使 `dev` 及其下游阶段失效，保留已确认的 `design.md` 与 `design-review.json`（若设计阶段尚未完成则仍取更早未完成阶段）。 | [ADR-010](../decisions/010-pwa-primary-workbench-and-stateless-im-doorbell.md) |
 | `idle-test-cmd` | `process_state=idle`, `change_set=test_cmd` | 仅 `test_cmd` 或测试证据规则变化时从 `test` 重跑；保留已有评审与补丁证据，但必须使旧测试结果失效。 | `docs/TECH_DESIGN.md` §5.3、AC-10 |
 | `idle-code-dirty` | `process_state=idle`, `change_set=code_dirty` | 人工手改代码后，恢复起点至少回到 `review`：先为当前工作区创建新 checkpoint，再要求新评审覆盖该快照；拒绝直接跳到 `test`。 | `docs/TECH_DESIGN.md` §5.3、AC-10 |
 | `running-any-change` | `process_state=running`, `change_set=*` | 原执行子进程组仍存活（含父进程已退但同组子进程存活）时拒绝 `resume`，退出 `2` 并保留任务与日志；不向身份未经确认的历史 PGID 发送终止信号。 | `docs/TECH_DESIGN.md` §3.2、AC-09 |

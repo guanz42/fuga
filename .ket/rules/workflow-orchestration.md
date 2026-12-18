@@ -6,7 +6,7 @@ paths:
   - "internal/prompt/**"
   - "internal/report/**"
   - "internal/serve/**"
-verified_at: 9e9db3b29f621f6d3e03f959625d5eefbbe90d10
+verified_at: d424689a7ee3803a641cfd24f1b70cbb07a7019b
 tags:
   - workflow-orchestration
 summary: "顺序阶段编排、Bug/功能模板、双评审有界修订、人工暂停、交付导出与 CLI 退出码"
@@ -44,7 +44,8 @@ summary: "顺序阶段编排、Bug/功能模板、双评审有界修订、人工
 - **设计评审通过后的流转边界：** 启用设计阶段且有效 `design-review.json` 无 OPEN 阻塞项时，`fuga run` 默认自动继续进入 `dev`；仅当显式启用 `--pause-after-design` 时暂停 `WAITING_USER` 等待人工确认（见 [Q-002](../questions/Q-002.md)）。
 - **内置 `go test` 非零用例判定边界：** `go test -json` 与 `go test -v` 按具名通过记录累计精确非零数；普通 `go test ./...`（无 `-v`/`-json`）在排除 `[no test files]`、`[no tests to run]` 与 `testing: warning: no tests to run` 后出现至少一个通过包行时，记 `ExecutedConfirmed=true`、`ExecutedCount=null`；若需严格识别全 `t.Skip`，应使用 `-v`/`-json` 或配置 `test_evidence_regex`（见 [Q-003](../questions/Q-003.md)）。
 - **收敛型复审与设计评审粒度：** 修订递增版本并清空活跃 `evidence` 后，设计/代码复审仍从 `stage_history` 读取最近一轮 `NEEDS_FIX` 报告并向独立评审器注入未闭环阻塞项详情（保持盲审独立性，不传作者对话历史），要求优先核验旧阻塞项是否闭环；设计评审按架构与契约粒度定义严重度，避免把实现细节拔高为阻塞项，上一轮 `OPEN MEDIUM` 作为非阻塞建议透传至设计修订或初次 `dev` 阶段。
-- 远程入口的鉴权、异步执行和卡片规则见[远程控制](remote-control.md)。
+- **代码级人工介入前向修复（`Engine.SteerTask`，ADR-010）：** 代码评审触达 `max_revisions` 暂停或工程验证失败暂停时，人工可通过受控 `SteerTask` 将修复指引（及可选测试失败日志尾部）原子写入 `<task-dir>/guidance.md`（不污染 `decision.md`、不推翻已确认的 `design.md`）；当显式授权 `GrantRevision: true` 时，按单轮修复闭环所需最小幅度受控递增修订上限与调用预算并记录 `human_steered` 审计事件，随后从 `dev` 阶段恢复执行。
+- 远程入口的鉴权、异步执行和移动端工作台规则见[远程控制](remote-control.md)。
 
 ## 跨能力约束
 

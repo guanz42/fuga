@@ -2,8 +2,6 @@ package serve
 
 import (
 	"context"
-	"errors"
-	"maps"
 	"path/filepath"
 	"sync"
 	"time"
@@ -12,14 +10,30 @@ import (
 	"fuga/internal/state"
 )
 
-// TaskEventHub fans out live event notifications to SSE subscribers, keyed by task_id.
+const webPulseInterval = 5 * time.Second
+
+// GlobalEvent is broadcast over GET /api/events/stream to hydrate the Mobile PWA Workbench in real time.
+type GlobalEvent struct {
+	Kind         string         `json:"kind"` // "task_event" | "task_pulse" | "studio_updated" | "copilot_updated"
+	TaskID       string         `json:"task_id,omitempty"`
+	DiscussionID string         `json:"discussion_id,omitempty"`
+	Event        *state.Event   `json:"event,omitempty"`
+	Pulse        *ActivityPulse `json:"pulse,omitempty"`
+	TS           string         `json:"ts"`
+}
+
+// TaskEventHub fans out live event notifications to per-task and global SSE subscribers.
 type TaskEventHub struct {
-	mu   sync.Mutex
-	subs map[string]map[chan state.Event]struct{}
+	mu     sync.Mutex
+	subs   map[string]map[chan state.Event]struct{}
+	global map[chan GlobalEvent]struct{}
 }
 
 func NewTaskEventHub() *TaskEventHub {
-	return &TaskEventHub{subs: make(map[string]map[chan state.Event]struct{})}
+	return &TaskEventHub{
+		subs:   make(map[string]map[chan state.Event]struct{}),
+		global: make(map[chan GlobalEvent]struct{}),
+	}
 }
 
 func (h *TaskEventHub) Subscribe(taskID string) (<-chan state.Event, func()) {
@@ -46,7 +60,47 @@ func (h *TaskEventHub) Subscribe(taskID string) (<-chan state.Event, func()) {
 	}
 }
 
+func (h *TaskEventHub) SubscribeGlobal() (<-chan GlobalEvent, func()) {
+	ch := make(chan GlobalEvent, 64)
+	h.mu.Lock()
+	h.global[ch] = struct{}{}
+	h.mu.Unlock()
+
+	return ch, func() {
+		h.mu.Lock()
+		if _, exists := h.global[ch]; exists {
+			delete(h.global, ch)
+			close(ch)
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *TaskEventHub) PublishGlobal(ev GlobalEvent) {
+	if ev.TS == "" {
+		ev.TS = time.Now().Format(time.RFC3339)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.global {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
 func (h *TaskEventHub) publish(taskID string, ev state.Event) {
+	evCopy := ev
+	gev := GlobalEvent{
+		Kind:   "task_event",
+		TaskID: taskID,
+		Event:  &evCopy,
+		TS:     ev.TS,
+	}
+	if gev.TS == "" {
+		gev.TS = time.Now().Format(time.RFC3339)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.subs[taskID] {
@@ -55,18 +109,17 @@ func (h *TaskEventHub) publish(taskID string, ev state.Event) {
 		default:
 		}
 	}
-}
-
-type pulseRecord struct {
-	sentAt   time.Time
-	stage    string
-	activity string
-	tools    int
+	for ch := range h.global {
+		select {
+		case ch <- gev:
+		default:
+		}
+	}
 }
 
 // Watcher periodically scans runsRoot, advances per-task logical cursors persisted in ServeState,
-// publishes new events to the SSE hub, forwards notifiable transitions to the multi-channel
-// NotificationRouter, and emits throttled live ActivityPulse progress updates for running tasks.
+// publishes new events and live Web pulses to the SSE hub, and dispatches high-signal doorbell
+// alerts to configured IM channels.
 type Watcher struct {
 	runsRoot     string
 	statePath    string
@@ -85,7 +138,7 @@ type Watcher struct {
 	mu              sync.Mutex
 	state           ServeState
 	pendingDelivery map[string]int
-	lastPulse       map[string]pulseRecord
+	lastWebPulse    map[string]time.Time
 }
 
 func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *TaskEventHub, router NotificationRouter) *Watcher {
@@ -103,56 +156,29 @@ func NewWatcher(runsRoot, statePath string, pollInterval time.Duration, hub *Tas
 		hub:          hub,
 		router:       router,
 		state:        newServeState(),
-		lastPulse:    make(map[string]pulseRecord),
+		lastWebPulse: make(map[string]time.Time),
 	}
 }
 
-func (w *Watcher) SetRouter(r NotificationRouter)        { w.router = r }
-func (w *Watcher) SetRemoteConfig(rc config.RemoteConfig) { w.remote = rc }
-func (w *Watcher) SetConsoleBaseURL(u string)            { w.consoleBaseURL = u }
-func (w *Watcher) SetHandoffIssuer(h HandoffIssuer)      { w.handoff = h }
+func (w *Watcher) SetRouter(r NotificationRouter)           { w.router = r }
+func (w *Watcher) SetRemoteConfig(rc config.RemoteConfig)   { w.remote = rc }
+func (w *Watcher) SetConsoleBaseURL(u string)               { w.consoleBaseURL = u }
+func (w *Watcher) ConsoleBaseURL() string                   { return w.consoleBaseURL }
+func (w *Watcher) SetHandoffIssuer(h HandoffIssuer)         { w.handoff = h }
 func (w *Watcher) SetJobActive(fn func(taskID string) bool) { w.jobActive = fn }
 
-// RegisterTaskRoute records the originating channel/chat/thread and optional initial progress
-// message ID for taskID so subsequent progress updates patch in place and route accurately.
-func (w *Watcher) RegisterTaskRoute(taskID, channelID, chatID, threadID, progressMsgID string) {
-	_ = w.registerTaskRoute(taskID, channelID, chatID, threadID, progressMsgID, false)
-}
-
-func (w *Watcher) registerTaskRoute(taskID, channelID, chatID, threadID, progressMsgID string, reserved bool) error {
+// RegisterTaskRoute records an optional originating channel/chat/thread for taskID.
+func (w *Watcher) RegisterTaskRoute(taskID, channelID, chatID, threadID string) {
 	if taskID == "" {
-		return nil
+		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.state.TaskRoutes == nil {
 		w.state.TaskRoutes = make(map[string]TaskRoute)
 	}
-	old := w.state.TaskRoutes[taskID]
-	oldCopy := old
-	if old.ProgressMessages != nil {
-		oldCopy.ProgressMessages = maps.Clone(old.ProgressMessages)
-	}
-	if reserved {
-		if channelID == "" || chatID == "" {
-			return errors.New("conflicting discussion task route")
-		}
-		if (old.ChannelID != "" && old.ChannelID != channelID) ||
-			(old.ChatID != "" && old.ChatID != chatID) ||
-			(old.ChatID == "" && len(old.ProgressMessages) > 0) {
-			return errors.New("conflicting discussion task route")
-		}
-	}
+	cur := w.state.TaskRoutes[taskID]
 	changed := false
-	_, hadCursor := w.state.TaskCursors[taskID]
-	if reserved && !hadCursor {
-		w.state.TaskCursors[taskID] = TaskCursor{UpdatedAt: w.now().Format(time.RFC3339)}
-		changed = true
-	}
-	cur := old
-	if cur.ProgressMessages == nil {
-		cur.ProgressMessages = make(map[string]string)
-	}
 	if channelID != "" && cur.ChannelID != channelID {
 		cur.ChannelID = channelID
 		changed = true
@@ -165,117 +191,16 @@ func (w *Watcher) registerTaskRoute(taskID, channelID, chatID, threadID, progres
 		cur.ThreadID = threadID
 		changed = true
 	}
-	if progressMsgID != "" && channelID != "" && cur.ProgressMessages[channelID] != progressMsgID {
-		cur.ProgressMessages[channelID] = progressMsgID
-		changed = true
-	}
 	if changed {
 		w.state.TaskRoutes[taskID] = cur
-		if err := w.persist(); err != nil {
-			w.state.TaskRoutes[taskID] = oldCopy
-			if !hadCursor {
-				delete(w.state.TaskCursors, taskID)
-			}
-			return err
-		}
+		_ = w.persist()
 	}
-	return nil
 }
 
 func (w *Watcher) taskRoute(taskID string) TaskRoute {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	r := w.state.TaskRoutes[taskID]
-	if r.ProgressMessages != nil {
-		r.ProgressMessages = maps.Clone(r.ProgressMessages)
-	}
-	return r
-}
-
-func (w *Watcher) progressMessageIDs(taskID string) map[string]string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	r := w.state.TaskRoutes[taskID]
-	if len(r.ProgressMessages) == 0 {
-		return nil
-	}
-	return maps.Clone(r.ProgressMessages)
-}
-
-func (w *Watcher) mergeProgressMessageIDs(taskID string, updates map[string]string) {
-	if taskID == "" || len(updates) == 0 {
-		return
-	}
-	w.mu.Lock()
-	if w.state.TaskRoutes == nil {
-		w.state.TaskRoutes = make(map[string]TaskRoute)
-	}
-	r := w.state.TaskRoutes[taskID]
-	if r.ProgressMessages == nil {
-		r.ProgressMessages = make(map[string]string)
-	}
-	changed := false
-	for chID, msgID := range updates {
-		if chID != "" && msgID != "" && r.ProgressMessages[chID] != msgID {
-			r.ProgressMessages[chID] = msgID
-			changed = true
-		}
-	}
-	if changed {
-		w.state.TaskRoutes[taskID] = r
-		_ = w.persist()
-	}
-	w.mu.Unlock()
-}
-
-// SaveActionToken atomically persists an opaque callback action token into ServeState.
-func (w *Watcher) SaveActionToken(token string, rec ActionTokenRecord) error {
-	if token == "" {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.state.ActionTokens == nil {
-		w.state.ActionTokens = make(map[string]ActionTokenRecord)
-	}
-	w.state.pruneProcessedEvents(w.now())
-	w.state.ActionTokens[token] = rec
-	if err := w.persist(); err != nil {
-		delete(w.state.ActionTokens, token)
-		return err
-	}
-	return nil
-}
-
-// LookupActionToken returns a stored action token record if present and unexpired.
-func (w *Watcher) LookupActionToken(token string) (ActionTokenRecord, bool) {
-	if token == "" {
-		return ActionTokenRecord{}, false
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	rec, ok := w.state.ActionTokens[token]
-	if !ok {
-		return ActionTokenRecord{}, false
-	}
-	if rec.ExpiresAt > 0 && rec.ExpiresAt <= w.now().Unix() {
-		return ActionTokenRecord{}, false
-	}
-	return rec, true
-}
-
-// DeleteActionToken removes a consumed action token.
-func (w *Watcher) DeleteActionToken(token string) error {
-	if token == "" {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if _, ok := w.state.ActionTokens[token]; !ok {
-		return nil
-	}
-	delete(w.state.ActionTokens, token)
-	return w.persist()
+	return w.state.TaskRoutes[taskID]
 }
 
 func (w *Watcher) Hub() *TaskEventHub { return w.hub }
@@ -318,7 +243,7 @@ func (w *Watcher) tick(ctx context.Context) {
 		if w.advanceTask(ctx, t.TaskID) {
 			changed = true
 		} else if t.TaskStatus == state.TaskRunning {
-			w.maybeEmitPulse(ctx, t.TaskID)
+			w.maybeEmitWebPulse(t.TaskID)
 		}
 	}
 	w.baselineSeeded = true
@@ -331,27 +256,19 @@ func (w *Watcher) tick(ctx context.Context) {
 	}
 }
 
-// maybeEmitPulse throttles live activity updates (every 20s) to the existing main progress card
-// for tasks actively executing under this serve process.
-func (w *Watcher) maybeEmitPulse(ctx context.Context, taskID string) {
-	if w.router == nil || w.jobActive == nil || !w.jobActive(taskID) {
-		return
-	}
-	existing := w.progressMessageIDs(taskID)
-	if len(existing) == 0 {
+func (w *Watcher) maybeEmitWebPulse(taskID string) {
+	if w.hub == nil {
 		return
 	}
 	now := w.now()
 	w.mu.Lock()
-	prev := w.lastPulse[taskID]
+	prev := w.lastWebPulse[taskID]
+	hasSubs := len(w.hub.global) > 0
 	w.mu.Unlock()
-	if !prev.sentAt.IsZero() && now.Sub(prev.sentAt) < pulseMinInterval {
+	if !hasSubs || (!prev.IsZero() && now.Sub(prev) < webPulseInterval) {
 		return
 	}
 	taskDir := filepath.Join(w.runsRoot, taskID)
-	if !w.discussionRouteAllowed(taskDir) {
-		return
-	}
 	st, err := state.Load(taskDir)
 	if err != nil || st.TaskStatus != state.TaskRunning {
 		return
@@ -360,41 +277,15 @@ func (w *Watcher) maybeEmitPulse(ctx context.Context, taskID string) {
 	if pulse == nil {
 		return
 	}
-	route := w.taskRoute(taskID)
-	n := Notification{
-		TaskID:             st.TaskID,
-		TransitionSeq:      st.TransitionSeq,
-		Stage:              pulse.Stage,
-		Event:              "stage_pulse",
-		DeliveryMode:       DeliveryModeProgress,
-		TargetChannelID:    route.ChannelID,
-		TargetChatID:       route.ChatID,
-		TargetThreadID:     route.ThreadID,
-		TaskStatus:         st.TaskStatus,
-		QualityStatus:      st.QualityStatus,
-		ActivityPulse:      pulse,
-		ConsoleURL:         w.consoleURL(st.TaskID, "stream", route.ChannelID),
-		ConsoleDiffURL:     w.consoleURL(st.TaskID, "diff", route.ChannelID),
-		ConsoleEvidenceURL: w.consoleURL(st.TaskID, "evidence", route.ChannelID),
-	}
-	PopulateNotificationFromState(taskDir, st, &n, w.jobActive)
-	n.RepoAlias = w.repoAliasForPath(st.OrigRepo)
-	n.VerificationConclusion = VerificationConclusionForState(st)
-
-	attemptCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
-	updated := w.router.DispatchProgress(attemptCtx, n, existing)
-	cancel()
-	if len(updated) > 0 {
-		w.mergeProgressMessageIDs(taskID, updated)
-	}
 	w.mu.Lock()
-	w.lastPulse[taskID] = pulseRecord{
-		sentAt:   now,
-		stage:    pulse.Stage,
-		activity: pulse.Activity,
-		tools:    pulse.ToolCalls,
-	}
+	w.lastWebPulse[taskID] = now
 	w.mu.Unlock()
+	w.hub.PublishGlobal(GlobalEvent{
+		Kind:   "task_pulse",
+		TaskID: taskID,
+		Pulse:  pulse,
+		TS:     now.Format(time.RFC3339),
+	})
 }
 
 func (w *Watcher) persist() error {
@@ -459,7 +350,7 @@ func (w *Watcher) advanceTask(ctx context.Context, taskID string) bool {
 		UpdatedAt:         w.now().Format(time.RFC3339),
 	}
 	if last.TaskStatus != state.TaskRunning {
-		delete(w.lastPulse, taskID)
+		delete(w.lastWebPulse, taskID)
 	}
 	w.mu.Unlock()
 	return true

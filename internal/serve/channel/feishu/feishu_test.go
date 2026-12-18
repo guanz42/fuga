@@ -16,23 +16,22 @@ import (
 func TestRenderCardV2BrandSemanticsAndADR007(t *testing.T) {
 	// 1. Pure WAITING_USER design confirmation must use purple header (not warning orange) and schema 2.0.
 	designNotif := serve.Notification{
-		TaskID:          "task-design",
-		TaskTitle:       "抽象移动端接入",
-		RepoAlias:       "fuga",
-		BaseSHA:         "1234567890abcdef",
-		TransitionSeq:   4,
-		Stage:           state.StageDesignReview,
-		Event:           "awaiting_design_confirmation",
-		TaskStatus:      state.TaskWaitingUser,
-		QualityStatus:   state.QualityPending,
-		IsDesignConfirm: true,
-		DesignChat:      true,
-		DesignModel:     "codex / gpt-5",
-		DevModel:        "codex / gpt-5",
-		ReviewModel:     "claude / sonnet",
+		TaskID:             "task-design",
+		TaskTitle:          "抽象移动端接入",
+		RepoAlias:          "fuga",
+		BaseSHA:            "1234567890abcdef",
+		TransitionSeq:      4,
+		Stage:              state.StageDesignReview,
+		Event:              "awaiting_design_confirmation",
+		TaskStatus:         state.TaskWaitingUser,
+		QualityStatus:      state.QualityPending,
+		IsDesignConfirm:    true,
+		DesignModel:        "codex / gpt-5",
+		DevModel:           "codex / gpt-5",
+		ReviewModel:        "claude / sonnet",
 		ConsoleEvidenceURL: "https://fuga.local/auth/handoff?t=abc",
 	}
-	card := RenderCardV2(mobile.BuildTaskCardDoc(designNotif, "", nil, 0, false))
+	card := RenderCardV2(mobile.BuildTaskCardDoc(designNotif, ""))
 	if card["schema"] != "2.0" {
 		t.Fatalf("schema = %v, want 2.0", card["schema"])
 	}
@@ -61,7 +60,7 @@ func TestRenderCardV2BrandSemanticsAndADR007(t *testing.T) {
 			{Stage: state.StageReview, FindingID: "F-003", Reason: "已核实为误报"},
 		},
 	}
-	riskRaw, err := MarshalCardV2(mobile.BuildTaskCardDoc(riskNotif, "", nil, 0, false))
+	riskRaw, err := MarshalCardV2(mobile.BuildTaskCardDoc(riskNotif, ""))
 	if err != nil {
 		t.Fatalf("MarshalCardV2 risk: %v", err)
 	}
@@ -87,12 +86,18 @@ func TestRenderCardV2BrandSemanticsAndADR007(t *testing.T) {
 		ReasonCode:    state.ReasonVerificationExecutionFailed,
 		Summary:       "SECRET_RAW_TEST_LOG_LINE_MUST_NOT_APPEAR",
 	}
-	verRaw, err := MarshalCardV2(mobile.BuildTaskCardDoc(verNotif, "", nil, 0, false))
+	verRaw, err := MarshalCardV2(mobile.BuildTaskCardDoc(verNotif, ""))
 	if err != nil {
 		t.Fatalf("MarshalCardV2 verification: %v", err)
 	}
 	if strings.Contains(verRaw, "SECRET_RAW_TEST_LOG_LINE_MUST_NOT_APPEAR") {
 		t.Fatalf("ADR-007 violation: raw verification summary leaked into Feishu Card 2.0: %s", verRaw)
+	}
+
+	// 4. Stateless IM Portal Card renders cleanly with magic handoff link.
+	portalRaw, err := MarshalCardV2(mobile.BuildPortalCardDoc("https://fuga.tailnet.ts.net/auth/handoff?t=xyz"))
+	if err != nil || !strings.Contains(portalRaw, "打开 Fuga 移动工作台") || !strings.Contains(portalRaw, "/auth/handoff?t=xyz") {
+		t.Fatalf("portal card render failed: err=%v raw=%s", err, portalRaw)
 	}
 }
 

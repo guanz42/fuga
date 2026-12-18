@@ -189,6 +189,7 @@ type CommandService interface {
 	Cancel(taskID string) error
 	Ignore(taskID, reportAttemptID, findingID, reason string) (state.TaskState, error)
 	SubmitDecisionAndResume(taskID, feedback string) error
+	SteerAndResume(taskID string, opts engine.SteerOptions) error
 	Export(taskID string, force bool) (engine.ExportResult, error)
 	CommitLocal(taskID string, opts engine.CommitOptions) (engine.CommitResult, error)
 	StartResumeWithOptions(taskID string, opts engine.ResumeOptions) error
@@ -503,6 +504,20 @@ func (a *ActionService) SubmitDecisionAndResume(taskID, feedback string) error {
 		return err
 	}
 	return a.StartResume(taskID, "")
+}
+
+// SteerAndResume atomically records code-level human guidance (and optional local test failure
+// excerpt) into guidance.md, grants +1 revision round when requested, and resumes from StageDev
+// while preserving any approved design.md.
+func (a *ActionService) SteerAndResume(taskID string, opts engine.SteerOptions) error {
+	if _, err := resolveTaskDir(a.runsRoot, taskID); err != nil {
+		return err
+	}
+	eng := engine.New(a.baseCfg, nil, nil)
+	if _, err := eng.SteerTask(taskID, opts); err != nil {
+		return err
+	}
+	return a.StartResume(taskID, state.StageDev)
 }
 
 // Export synchronously rebuilds and verifies candidate.patch via engine.Export.

@@ -27,10 +27,13 @@ func TestNotificationTriggerRules(t *testing.T) {
 		{"WAITING_USER but unchanged status", evFor(2, "noop", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskWaitingUser}, false},
 		{"quality PASSED change", evFor(2, "ev", state.TaskRunning, state.QualityPassed), TaskCursor{LastTaskStatus: state.TaskRunning, LastQualityStatus: state.QualityPending}, true},
 		{"quality PASSED unchanged", evFor(2, "ev", state.TaskRunning, state.QualityPassed), TaskCursor{LastTaskStatus: state.TaskRunning, LastQualityStatus: state.QualityPassed}, false},
-		{"stage_completed always", evFor(2, "stage_completed", state.TaskRunning, state.QualityPending), TaskCursor{}, true},
-		{"stage_started progress", evFor(2, "stage_started", state.TaskRunning, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskRunning}, true},
-		{"stage_needs_fix progress", evFor(2, "stage_needs_fix", state.TaskRunning, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskRunning}, true},
+		// Stateless IM Doorbell (ADR-010): zero progress chatter while RUNNING.
+		{"stage_completed while RUNNING is silent on IM", evFor(2, "stage_completed", state.TaskRunning, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskRunning}, false},
+		{"stage_started while RUNNING is silent on IM", evFor(2, "stage_started", state.TaskRunning, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskRunning}, false},
+		{"stage_needs_fix while RUNNING is silent on IM", evFor(2, "stage_needs_fix", state.TaskRunning, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskRunning}, false},
 		{"task_initialized suppressed", evFor(1, "task_initialized", state.TaskWaitingUser, state.QualityPending), TaskCursor{}, false},
+		{"human_steered suppressed", evFor(3, "human_steered", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskWaitingUser}, false},
+		{"finding_ignored suppressed", evFor(3, "finding_ignored", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskWaitingUser}, false},
 		{"probe_failed after init never dropped", evFor(2, "probe_failed", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskWaitingUser}, true},
 		{"stage_failed after resume never dropped", evFor(4, "stage_failed", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskWaitingUser}, true},
 		{"validation_failed after resume never dropped", evFor(4, "validation_failed", state.TaskWaitingUser, state.QualityPending), TaskCursor{LastTaskStatus: state.TaskWaitingUser}, true},
@@ -199,10 +202,10 @@ func TestDispatchStopsOnContextCancel(t *testing.T) {
 	}
 	w.tick(context.Background())
 
-	if err := state.AppendEvent(filepath.Join(runsRoot, "task-cancel"), state.Event{TS: "t2", TaskID: "task-cancel", TransitionSeq: 2, Event: "stage_completed", TaskStatus: state.TaskRunning}); err != nil {
+	if err := state.AppendEvent(filepath.Join(runsRoot, "task-cancel"), state.Event{TS: "t2", TaskID: "task-cancel", TransitionSeq: 2, Event: "stage_blocked", TaskStatus: state.TaskWaitingUser}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
-	if err := state.AppendEvent(filepath.Join(runsRoot, "task-cancel"), state.Event{TS: "t3", TaskID: "task-cancel", TransitionSeq: 3, Event: "stage_blocked", TaskStatus: state.TaskWaitingUser}); err != nil {
+	if err := state.AppendEvent(filepath.Join(runsRoot, "task-cancel"), state.Event{TS: "t3", TaskID: "task-cancel", TransitionSeq: 3, Event: "task_cancelled", TaskStatus: state.TaskWaitingUser}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
 
@@ -218,39 +221,17 @@ type cancelOnRouter struct {
 }
 
 func (c *cancelOnRouter) Name() string { return "cancel-router" }
-func (c *cancelOnRouter) DispatchProgress(_ context.Context, _ Notification, _ map[string]string) map[string]string {
-	c.cancel()
-	return nil
-}
 func (c *cancelOnRouter) DispatchAlert(_ context.Context, _ Notification) error {
 	c.cancel()
 	return nil
 }
 
 type recordingRouter struct {
-	mu       sync.Mutex
-	alerts   []Notification
-	progress []struct {
-		existing map[string]string
-		n        Notification
-	}
-	nextID int
+	mu     sync.Mutex
+	alerts []Notification
 }
 
 func (r *recordingRouter) Name() string { return "recording" }
-func (r *recordingRouter) DispatchProgress(_ context.Context, n Notification, existing map[string]string) map[string]string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.progress = append(r.progress, struct {
-		existing map[string]string
-		n        Notification
-	}{existing: existing, n: n})
-	if len(existing) > 0 {
-		return nil
-	}
-	r.nextID++
-	return map[string]string{"feishu": "om_msg_" + string(rune('0'+r.nextID))}
-}
 func (r *recordingRouter) DispatchAlert(_ context.Context, n Notification) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -258,26 +239,29 @@ func (r *recordingRouter) DispatchAlert(_ context.Context, n Notification) error
 	return nil
 }
 
-func TestMultiChannelProgressCollapseAndRouting(t *testing.T) {
+func TestStatelessDoorbellSilencesRunningAndRoutesAlertsAndGlobalSSE(t *testing.T) {
 	runsRoot := setupRunsRoot(t)
 	statePath := filepath.Join(filepath.Dir(runsRoot), "serve-state.json")
 	st := mkState("task-prog", "2026-12-01T10:00:00Z")
-	st.Title = "多渠道主进度卡验证"
-	st.TransitionSeq = 4
-	st.TaskStatus = state.TaskCompleted
-	st.QualityStatus = state.QualityPassed
-	setPassingVerification(&st)
+	st.Title = "静默门铃与SSE广播验证"
+	st.TransitionSeq = 1
 	st.Models.Dev = &state.ModelBinding{CLI: "codex", ActualModel: "gpt-5.3-codex"}
 	st.Models.Review = &state.ModelBinding{CLI: "claude", ActualModel: "claude-sonnet-4-6"}
-	writeTask(t, runsRoot, st,
+	taskDir := writeTask(t, runsRoot, st,
 		state.Event{TS: "t1", TaskID: "task-prog", TransitionSeq: 1, Stage: state.StageDev, Event: "task_initialized", TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending},
 	)
 
+	hub := NewTaskEventHub()
 	rr := &recordingRouter{}
-	w := NewWatcher(runsRoot, statePath, time.Hour, nil, rr)
-	w.baselineSeeded = true
-	w.RegisterTaskRoute("task-prog", "feishu-main", "oc_origin_chat", "", "om_init_card")
+	w := NewWatcher(runsRoot, statePath, time.Hour, hub, rr)
+	// Seed baseline cursor (seq 1) before subscribing to live global SSE stream.
+	w.tick(context.Background())
+	w.RegisterTaskRoute("task-prog", "feishu-main", "oc_origin_chat", "")
 
+	globalCh, unsub := hub.SubscribeGlobal()
+	defer unsub()
+
+	// RUNNING stage progress must NOT ring the IM doorbell, while still fanning out to Web SSE.
 	if err := state.AppendEvent(filepath.Join(runsRoot, "task-prog"), state.Event{
 		TS: "t2", TaskID: "task-prog", TransitionSeq: 2, Stage: state.StageDev, Event: "stage_started",
 		TaskStatus: state.TaskRunning, QualityStatus: state.QualityPending, Summary: "starting dev (v1)",
@@ -287,16 +271,25 @@ func TestMultiChannelProgressCollapseAndRouting(t *testing.T) {
 	w.tick(context.Background())
 
 	if len(rr.alerts) != 0 {
-		t.Fatalf("progress update must not emit alert, got %d", len(rr.alerts))
+		t.Fatalf("RUNNING progress must keep IM doorbell silent, got %d alerts", len(rr.alerts))
 	}
-	if len(rr.progress) != 1 || rr.progress[0].existing["feishu-main"] != "om_init_card" {
-		t.Fatalf("expected 1 progress update with existing om_init_card, got %+v", rr.progress)
-	}
-	got := rr.progress[0].n
-	if got.TaskTitle != "多渠道主进度卡验证" || got.TargetChannelID != "feishu-main" || got.TargetChatID != "oc_origin_chat" || got.DevModel != "codex / gpt-5.3-codex" {
-		t.Fatalf("unexpected progress notification metadata: %+v", got)
+	select {
+	case gev := <-globalCh:
+		if gev.TaskID != "task-prog" || gev.Event == nil || gev.Event.TransitionSeq != 2 {
+			t.Fatalf("unexpected global SSE event: %+v", gev)
+		}
+	default:
+		t.Fatal("expected Web SSE global hub to receive RUNNING transition")
 	}
 
+	// Terminal completion rings the IM doorbell once with full verification & route metadata.
+	st.TransitionSeq = 4
+	st.TaskStatus = state.TaskCompleted
+	st.QualityStatus = state.QualityPassed
+	setPassingVerification(&st)
+	if err := state.SaveAtomic(taskDir, st); err != nil {
+		t.Fatal(err)
+	}
 	for _, ev := range []state.Event{
 		{TS: "t3", TaskID: "task-prog", TransitionSeq: 3, Stage: state.StageTest, Event: "stage_completed", TaskStatus: state.TaskRunning, QualityStatus: state.QualityPending},
 		{TS: "t4", TaskID: "task-prog", TransitionSeq: 4, Stage: "delivery", Event: "task_completed", TaskStatus: state.TaskCompleted, QualityStatus: state.QualityPassed},
@@ -308,14 +301,14 @@ func TestMultiChannelProgressCollapseAndRouting(t *testing.T) {
 	w.tick(context.Background())
 
 	if len(rr.alerts) != 1 || rr.alerts[0].Event != "task_completed" || rr.alerts[0].DeliveryMode != DeliveryModeAlert {
-		t.Fatalf("expected 1 alert for task_completed, got %+v", rr.alerts)
+		t.Fatalf("expected 1 doorbell alert for task_completed, got %+v", rr.alerts)
 	}
-	if len(rr.progress) != 2 || rr.progress[1].n.Event != "task_completed" {
-		t.Fatalf("expected main progress card synced on terminal alert, got %+v", rr.progress)
+	got := rr.alerts[0]
+	if got.TaskTitle != "静默门铃与SSE广播验证" || got.TargetChannelID != "feishu-main" || got.TargetChatID != "oc_origin_chat" || got.DevModel != "codex / gpt-5.3-codex" {
+		t.Fatalf("unexpected doorbell metadata: %+v", got)
 	}
-	if rr.alerts[0].VerificationConclusion != VerificationPassed || rr.progress[1].n.VerificationConclusion != VerificationPassed {
-		t.Fatalf("collapsed verification result was lost: alert=%q, progress=%q",
-			rr.alerts[0].VerificationConclusion, rr.progress[1].n.VerificationConclusion)
+	if got.VerificationConclusion != VerificationPassed {
+		t.Fatalf("verification conclusion = %q, want %q", got.VerificationConclusion, VerificationPassed)
 	}
 }
 
@@ -331,7 +324,7 @@ func TestDeliveryReceiptAndRecovery(t *testing.T) {
 	w := NewWatcher(root, path, time.Hour, nil, rr)
 	ctx := context.Background()
 	w.tick(ctx)
-	w.RegisterTaskRoute(st.TaskID, "feishu", "oc_a", "", "om_origin")
+	w.RegisterTaskRoute(st.TaskID, "feishu", "oc_a", "")
 	finish := w.BeginDelivery(st.TaskID, "feishu", "oc_a", "ou_a")
 	appendEvent := func(seq int64, name string) {
 		t.Helper()
@@ -351,8 +344,8 @@ func TestDeliveryReceiptAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.tick(ctx)
-	if len(rr.alerts) != 0 || len(rr.progress) != 1 || rr.progress[0].existing["feishu"] != "om_origin" {
-		t.Fatalf("receipt must suppress only the extra alert: alerts=%d progress=%+v", len(rr.alerts), rr.progress)
+	if len(rr.alerts) != 0 {
+		t.Fatalf("receipt must suppress duplicate doorbell alert after callback response: alerts=%d", len(rr.alerts))
 	}
 	for _, n := range []Notification{
 		{TaskID: st.TaskID, Event: "branch_committed", TransitionSeq: 2, DeliveryCommitSHA: "other", TargetChannelID: "feishu", TargetChatID: "oc_a"},

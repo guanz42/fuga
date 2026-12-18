@@ -385,3 +385,100 @@ func TestWebEmptyCorruptAndUnreadableReview(t *testing.T) {
 		t.Fatal("a readable report without findings must show the findings empty state")
 	}
 }
+
+func TestSSRDetailAdaptiveStatesRenderCleanly(t *testing.T) {
+	tmpl, err := newConsoleTemplates()
+	if err != nil {
+		t.Fatalf("newConsoleTemplates: %v", err)
+	}
+
+	// 1. Index with ActivityPulse, DiffStat, and WaitingUser verdict.
+	recIdx := httptest.NewRecorder()
+	tmpl.renderIndex(recIdx, []TaskSummary{
+		{
+			TaskID:        "t-run",
+			Title:         "运行中任务",
+			RepoAlias:     "fuga",
+			TaskStatus:    state.TaskRunning,
+			QualityStatus: state.QualityPending,
+			CurrentStage:  state.StageDev,
+			ActivityPulse: &ActivityPulse{Stage: state.StageDev, Activity: "编辑文件", ToolCalls: 4, ElapsedSec: 18},
+		},
+		{
+			TaskID:             "t-ready",
+			Title:              "待合入任务",
+			RepoAlias:          "fuga",
+			TaskStatus:         state.TaskCompleted,
+			QualityStatus:      state.QualityPassed,
+			CandidateAvailable: true,
+			DiffStat:           &DiffStat{Files: 2, Added: 30, Deleted: 5},
+		},
+	}, "csrf1", true)
+	if recIdx.Code != http.StatusOK || !strings.Contains(recIdx.Body.String(), "待审阅合入") || !strings.Contains(recIdx.Body.String(), "编辑文件") {
+		t.Fatalf("index adaptive render failed: code=%d body=%s", recIdx.Code, recIdx.Body.String())
+	}
+
+	// 2. Detail across DesignPause, ReviewBlocked, TestFailed, DeliveryPreflight, and PreEngineDraft.
+	states := []struct {
+		name   string
+		detail TaskDetail
+		expect string
+	}{
+		{
+			name: "design pause with copilot",
+			detail: TaskDetail{
+				TaskID:        "t-dp",
+				RepoAlias:     "fuga",
+				IsDesignPause: true,
+				StageTimeline: []StageTimelineItem{{Stage: state.StageDesign, Status: "done"}, {Stage: state.StageDesignReview, Status: "done"}},
+				State: state.TaskState{
+					TaskID: "t-dp", TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending,
+					CurrentStage: state.StageDesignReview, PauseAfterDesign: true,
+				},
+			},
+			expect: "设计副驾驶",
+		},
+		{
+			name: "review blocked with forward-fix steer card",
+			detail: TaskDetail{
+				TaskID: "t-rb",
+				State:  state.TaskState{TaskID: "t-rb", TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending, CurrentStage: state.StageReview},
+				ActiveReviews: []ReviewView{{
+					Stage: state.StageReview, AttemptID: "a1", BlockingIDs: []string{"F-1"},
+					Findings: []FindingView{{ID: "F-1", Severity: "HIGH", Disposition: "OPEN", Claim: "race"}},
+				}},
+			},
+			expect: "人工介入指引开发修复",
+		},
+		{
+			name: "test failure rescue card",
+			detail: TaskDetail{
+				TaskID: "t-tf",
+				State: state.TaskState{
+					TaskID: "t-tf", TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityFailed, CurrentStage: state.StageTest,
+					Evidence: state.EvidenceState{Test: &state.TestEvidence{AttemptID: "t1", ExitCode: 1, Passed: false}},
+				},
+			},
+			expect: "附带失败日志交回开发修复",
+		},
+		{
+			name: "pre-engine discussion draft mount",
+			detail: TaskDetail{
+				TaskID:     "disc-1234",
+				Discussion: &DiscussionProgress{Phase: "READY", Repo: "fuga", Inputs: 2, Version: 1},
+				State:      state.TaskState{TaskID: "disc-1234", TaskStatus: state.TaskWaitingUser, QualityStatus: state.QualityPending},
+			},
+			expect: "embedded-studio-mount",
+		},
+	}
+
+	for _, tc := range states {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tmpl.renderDetail(rec, tc.detail, "csrf1", true, true)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.expect) {
+				t.Fatalf("%s failed: code=%d missing %q", tc.name, rec.Code, tc.expect)
+			}
+		})
+	}
+}

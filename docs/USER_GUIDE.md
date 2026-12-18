@@ -184,7 +184,7 @@ fuga resume <task-id>
 | `review_provider` | `claude` | 只读评审后端配置（支持 `claude` / `codex` / `agy` / `pi` / `dsh`）；各后端均强制只读权限；自定义 `command` 仅全局允许 |
 | `hooks` | `{}` | 只读命令钩子配置（`pre_context` / `pre_code_review`），详见 §3.3 |
 | `remote` | 见上 | `fuga serve` 与飞书配置（含 `remote.allowed_repos` 可信仓库别名白名单），**仅允许在全局 `~/.fuga/config.json` 中配置** |
-| `remote.feishu.discussion` | 见上 | 飞书通道启用时默认开启讨论。设 `enabled: false` 恢复直接建单。预算、超时、保留期限和资料白名单均在全局配置 |
+| `remote.discussion` | 见上 | Web 需求工作台与设计副驾驶配置（设 `enabled: true` 启用；预算、超时、保留期限和资料白名单均在全局配置） |
 
 #### 独立配置各阶段的 Agent 和模型
 
@@ -211,7 +211,7 @@ fuga resume <task-id>
 | `review` | 只读代码评审和复审 | claude、codex、agy、pi、dsh |
 
 - 文件中每个阶段独立生效，必须填写 `cli`。配置的阶段整项优先于旧角色配置和 `stage_efforts`，请一并填写所需的上游、权限和推理档位。自定义 `command` 只允许写在全局 `config.json` 的对应角色下，且只在 CLI 一致时沿用。
-- 没有文件或省略某个阶段时，按旧配置回退。设计和开发使用 `dev_provider`，两类评审使用 `review_provider`，讨论使用 `remote.feishu.discussion.provider`，未单设的设计问答跟随讨论。项目配置无法指定独立文件。修改后重启 `fuga serve`。
+- 没有文件或省略某个阶段时，按旧配置回退。设计和开发使用 `dev_provider`，两类评审使用 `review_provider`，讨论使用 `remote.discussion.provider`，未单设的设计问答跟随讨论。项目配置无法指定独立文件。修改后重启 `fuga serve`。
 - 正式阶段的 `model` 留空时探测 CLI 默认模型。设计与设计评审、开发与代码评审分别要求实际模型不同。相同角色在探测条件一致时共享一次探测，额外探测计入调用预算。未启用设计的任务不探测设计模型。恢复已有任务若变更模型、CLI 或已记录的上游，需显式执行 `fuga resume <task-id> --rebind-models`。
 - 工程验证使用任务验证命令，交付使用本地 Git。两者无需配置 Agent。
 
@@ -266,9 +266,7 @@ fuga run <task-id>
 | 环境变量 | 用途 |
 | :--- | :--- |
 | `FUGA_SERVE_TOKEN` | `fuga serve` 非回环监听时的访问令牌（优先级高于 `--token-file`，须 ≥ 16 字节） |
-| `FUGA_FEISHU_APP_ID` | 覆盖 `remote.feishu.app_id` |
-| `FUGA_FEISHU_APP_SECRET` | 覆盖 `remote.feishu.app_secret` |
-| `FUGA_FEISHU_NOTIFY_CHAT_ID` | 覆盖 `remote.feishu.notify_chat_id` |
+| `env:VAR_NAME`（在 `remote.channels[]` 中引用） | 在全局配置中安全注入 IM 渠道密钥（如 `"app_secret": "env:FEISHU_APP_SECRET"`） |
 
 ### 3.5 工程验证命令与非零用例确认
 
@@ -313,8 +311,8 @@ fuga prune [--runs-root <path>] [--older-than 14d] [--status COMPLETED,FAILED] [
 # 刷新并导出 delivery.md 与经 Tree SHA 校验的 candidate.patch
 fuga export <task-id> [--force]
 
-# 启动本地/局域网 Web 控制台与飞书 Bot 长连接服务
-fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--no-feishu]
+# 启动移动端 PWA 工作台与可选 IM 门铃服务
+fuga serve [--listen 127.0.0.1:7788] [--runs-root <path>] [--token-file ~/.fuga/serve.token] [--init-token] [--no-im] [--channel <id>]
 
 # 查看版本号
 fuga version
@@ -397,6 +395,7 @@ Fuga 将**任务生命周期**与**候选代码质量结论**严格分离：
 | `task.md` 目标/验收正文 或 `decision.md`（启用设计） | `design` |
 | `design.md` | `design-review` |
 | `task.md` 目标/验收正文 或 `decision.md`（未启用设计） | `dev` |
+| `guidance.md`（代码级人工修复指引，保留已确认设计稿） | `dev` |
 | 隔离副本 `repo/` 内的代码 | `review` |
 | 仅修改 `task.md` 的 `## Verification Command` 或 `test_evidence_regex` | `test` |
 
@@ -404,130 +403,84 @@ Fuga 将**任务生命周期**与**候选代码质量结论**严格分离：
 
 ---
 
-## 6. 远程控制：Web 控制台与飞书 Bot
+## 6. 远程控制：移动端 PWA 工作台与 IM 门铃
 
-当你离开工位时，可通过 `fuga serve` 实时查看任务进展、接收阻塞/完成通知，并在手机或浏览器中遥控 `resume` / `ignore` / `export`。
+当你离开工位时，可通过 `fuga serve` 启动**独立移动端 PWA 工作台**（推荐通过 Tailscale 直连并「添加到手机主屏幕」），并按需开启飞书长连接作为**无状态随身门铃**（仅在需要人工拍板、失败或完成时推送通知）。
 
 ### 6.1 启动本机 Web 控制台（最简模式）
 
 ```bash
 # 默认监听 127.0.0.1:7788，仅本机可访问（免 Token，自动开启 CSRF/Host 防护）
-fuga serve --no-feishu
+fuga serve --no-im
 ```
 
-打开浏览器访问 `http://127.0.0.1:7788`，可查看所有任务列表、单任务详情、实时 SSE 事件时间线、评审 Findings、`delivery.md`，并直接在网页执行 `Resume`、`Ignore` 与 `Export`。
+### 6.2 Tailscale / 局域网远程访问与 6 位配对码（推荐）
 
-### 6.2 局域网 / Tailscale 远程访问（非回环监听）
-
-当监听非回环地址（如 `0.0.0.0:7788` 或局域网/Tailscale IP）时，Fuga 强制要求 Token 鉴权（**不提供命令行明文 `--token` 参数**，缺失或不安全权限将以退出码 `2` 拒绝启动）：
+当监听非回环地址（如 `0.0.0.0:7788`）时，Fuga 默认在缺少 Token 时以退出码 `2` 拒绝启动（**不提供明文 `--token` 参数**）。首次启动可显式传入 `--init-token` 自动创建 `0600` 权限的 `~/.fuga/serve.token`：
 
 ```bash
-# 方式一：生成 0600 权限的 Token 文件（须 >= 16 字节，非符号链接）
-mkdir -p ~/.fuga
-openssl rand -hex 24 > ~/.fuga/serve.token
-chmod 600 ~/.fuga/serve.token
-
-fuga serve --listen 0.0.0.0:7788 --token-file ~/.fuga/serve.token
-
-# 方式二：通过环境变量传入（优先级高于 --token-file）
-FUGA_SERVE_TOKEN="$(cat ~/.fuga/serve.token)" fuga serve --listen 0.0.0.0:7788
+fuga serve --listen 0.0.0.0:7788 --init-token --no-im
 ```
 
-手机或远端浏览器访问控制台时会自动跳转至 `/login`，输入 Token 后换取 `HttpOnly; SameSite=Strict` 会话 Cookie；程序调用 API 时使用 `Authorization: Bearer <token>` 请求头。
+启动后终端会自动探测本机 Tailscale IPv4（`100.64.0.0/10` 优先），打印：
+1. **5 分钟单次免密直达链接**；
+2. **6 位一次性配对码**（5 分钟有效、输错 5 次立即销毁）。
 
-### 6.3 接入飞书自建应用（长连接，免公网服务器）
+在手机 Safari / Chrome 打开该地址并选择**「添加到主屏幕」**，首次输入 6 位配对码（或完整 `serve.token`）即可建立 30 天安全会话。已登录的桌面浏览器也可随时点击顶栏 **「配对」** 按钮生成新的 6 位配对码。
 
-Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公网 IP、域名或反向代理**。
+### 6.3 移动端 PWA 工作台核心功能
 
-#### 第一步：在飞书开放平台配置自建应用
+- **收件箱（`/`）**：顶部汇总「待你定音 / 声部运行中 / 待审阅合入」计数，高亮需要人工决策的任务并显示精准行动结论；运行中任务实时展示脱敏活动脉冲，支持状态筛选与搜索。
+- **双模式需求工作台（`/new`）**：
+  - **对话梳理需求**：基于 `remote.discussion`（默认支持 `codex` / `claude` / `pi`），只读检索仓库文档与代码，提供带推荐项的单选题、自动探测默认验证命令（`go test ./...` 等）、可随时微调的规格卡，确认后沿用稳定 ID `disc-<id>` 进入研发。
+  - **10 秒极速直启**：点选仓库、4 种工作流卡片与目标正文，立即创建隔离 Worktree 启动。
+- **任务指挥室（`/tasks/<id>`）**：
+  - 5 阶段进度轨 + 全局 SSE 实时脉冲；
+  - **设计暂停态**：安全 Markdown 排版 + 章节目录阅读 `design.md`，配合持久化**设计副驾驶**追问并自动提取修改建议至待改清单，确认后一键写入 `decision.md` 重写或拍板进入开发；
+  - **评审阻塞态**：每条未关闭阻塞 Finding 自动内联 12 行代码 Diff 上下文，支持快捷忽略，或填写修复指引写入 `guidance.md`（**授权 +1 轮修订并保留已确认设计稿**交回开发修复）；
+  - **验证失败态**：直接展示 `checks.log` 尾部日志，一键附带日志交回开发 Agent 修复；
+  - **交付就绪态**：基于原仓只读预检自动推荐「合入本地当前分支」或「新建本地分支（`fuga/<id>`）」，严禁 `git push`；提交完成后提供「继续基于此仓库新建任务」入口。
 
-1. 创建企业自建应用，获取 **App ID** 与 **App Secret**，并启用**机器人**能力。
-2. 进入 **权限管理**，开通以下权限：
-   - `im:message:send_as_bot`（以应用身份发消息/卡片）。
-   - 使用需求讨论时，开通 `im:message.p2p_msg:readonly`（接收机器人单聊消息）。
-3. 进入 **事件与回调 → 事件配置**：
-   - 订阅方式选择 **「使用长连接接收事件」** 并保存；
-   - 添加事件 **`application.bot.menu_v6`**（机器人自定义菜单事件）。使用需求讨论时添加或保留 **`im.message.receive_v1`**。
-4. 进入 **事件与回调 → 回调配置**（启用 v0.3 交互卡片按钮必备）：
-   - 订阅方式选择 **「使用长连接接收回调」** 并保存；
-   - 添加回调 **`card.action.trigger`**（卡片回传交互）。
-5. 在 **机器人 → 机器人自定义菜单** 中，将「新建任务」「任务列表」「仓库列表」「帮助」设为 **「推送事件」**，事件键分别填 `new`、`list`、`repos`、`help`。确认联调用户在应用可用范围内，然后进入 **版本管理与发布**，创建并发布版本。 [飞书机器人菜单配置示例](https://open.feishu.cn/community/articles/7271149634339454978?lang=zh-CN)
+### 6.4 接入飞书作为无状态随身门铃（可选，免公网服务器）
 
-> 提示：长连接模式要求你的 `fuga serve` 先启动连上飞书，开放平台后台才能保存“使用长连接接收事件/回调”。
-
-已有菜单的部署应先升级并启动 `fuga serve`，确认长连接在线，再修改菜单动作并发布。菜单事件只有点击者的 `open_id`。启用菜单需要 `remote.feishu.allowed_chat_ids` 为空，并通过 `remote.feishu.allowed_open_ids` 授权点击者。
-
-#### 第二步：配置全局 `~/.fuga/config.json` 与获取白名单 ID
-
-1. 先填入 `app_id`、`app_secret`（或通过 `FUGA_FEISHU_APP_ID` / `FUGA_FEISHU_APP_SECRET` 环境变量注入），将 `enabled` 设为 `true`，按需配置 `remote.allowed_repos`（移动端远程建单的本机仓库白名单映射，键为短别名，值为绝对路径或 `~/` 路径），然后启动 `fuga serve`：
-   ```json
-   {
-     "remote": {
-       "allowed_repos": {
-         "fuga": "~/workspace/fuga"
-       },
-       "feishu": {
-         "enabled": true,
-         "app_id": "cli_xxxxxxxx",
-         "app_secret": "xxxxxxxx",
-         "notify_chat_id": "",
-         "allowed_open_ids": [],
-         "allowed_chat_ids": [],
-         "console_base_url": "http://<your-tailscale-ip>:7788"
-       }
-     }
-   }
-   ```
-2. 在机器人单聊点击「帮助」。白名单尚未配置时，服务会拒绝菜单事件，并在 **`fuga serve` 的本地日志**中记录点击者的 `open_id`。
-3. 将日志中的 `open_id` 填入 `allowed_open_ids` 并重启 `fuga serve`。需要给 CLI 发起的任务配置默认通知目标时，可填写 `notify_chat_id`。
-
-### 6.4 飞书菜单与任务卡片
-
-完整交互分工见[飞书交互与任务生命周期](FEISHU_INTERACTION.md)。在机器人单聊中使用「新建任务」「任务列表」「仓库列表」和「帮助」四个菜单。普通文本和群聊 @ 不触发任务指令。开启需求讨论后，单聊文字可补充已开启的需求草稿。
-
-- **新建任务表单卡片**：
-  - 需求讨论关闭时，点击「新建任务」会在授权用户的单聊发送建单表单。开启时，表单从讨论入口的「快速创建」打开。
-  - 在表单（`fuga_create_form`）中选择全局 `remote.allowed_repos` 已注册的仓库别名（单仓库自动预选）及流程模板（功能开发 / 含设计评审 / 设计评审后暂停确认 / 缺陷修复），填写任务目标（支持手机语音转文字）。也可填写任务标题（留空取目标首行）、基线引用（默认 `HEAD`，支持本地分支或提交 SHA）、验证命令和涉及路径（写入 `FUGA_TARGET_FILES` 供 `hooks` 消费）。
-  - 提交通过校验后初始化隔离副本并后台启动 `fuga run`，原卡片成为该任务的**实时进度主卡**，原地刷新阶段、执行 Agent 和模型、耗时及修订进度。
-  - 菜单发卡被权限或配置拒绝、或飞书发送失败时，到 `fuga serve` 本地日志查看原因。
-- **任务列表**：开启讨论后立即列入任务列表。点击「查看讨论」可翻阅聊天记录和草稿，查看不会切换当前讨论。确认后同一 ID 进入研发，第一阶段展示需求确认版本，保留期内可回看原讨论。点击「打开任务」查看进程状态、工程验证结论、待处置阻塞项和当前设计稿。
-  - 通知卡与任务详情共用操作规则，优先显示当前阶段能执行的动作。点「更多操作」可按状态指定恢复阶段、重绑模型、强制导出或自定义提交说明与本地分支。提交后在详情顶部查看分支和提交号。
-  - 操作后可刷新任务，或返回列表继续选择。
-- **通知卡片按钮与内嵌「忽略阻塞项」表单**：
-  - 常规推进（模型准入、阶段开始/完成、自动打回修订）原地刷新主进度卡；阻塞、失败、等待确认、取消与任务完成会新发强提醒卡片，展示任务标题、执行 Agent 与模型、质量结论、工程验证结论、简短诊断及截断后的事件摘要。例如验证未通过时显示「工程验证：验证未通过」，并提示到控制台或本机验证日志查阅详情。
-  - `RUNNING` 态（本服务托管）：主进度卡显示 **中止任务（Cancel）** 红色按钮（带二次确认弹窗）。
-  - `WAITING_USER`（设计评审后暂停确认）：正文直接展示设计评审总结与设计稿概要，提供 **确认设计并进入开发**、**查看完整设计稿**（分页卡片推送，超过 24,000 字符会显示截断提示）按钮。点「讨论这版设计」后可发“问：说明取舍”或以问号结尾的问题。讨论 Agent 会收到当前设计稿（最多 24000 字）、本次问答及已记录意见。其余文字作为修改意见，发“意见：”可明确指定意见，发“撤回上一条”可撤回。发“核对意见”或点同名按钮查看全文，再点「提交意见并重写设计」并确认，才写入 `decision.md` 并重跑。补充后需重新核对。退出、切换讨论、服务重启或 30 分钟无操作会清空未提交意见。关闭讨论时保留表单。
-  - `WAITING_USER` / `FAILED` 态且无阻塞项时，可恢复任务。
-  - 存在阻塞 Finding 且非 `RUNNING` 态：卡片底部内嵌 **忽略阻塞项表单**（`fuga_ignore_form`，单阻塞项自动预选），点选 Finding 并填写忽略原因提交后，原卡片原地刷新最新状态序号与剩余阻塞项；全部忽略后表单自动消失，可直接点击原卡片的 **恢复任务（Resume）** 继续推进。
-  - 存在候选快照且已通过（`COMPLETED` + `PASSED` / `ACCEPTED_WITH_RISKS`）：显示 **本地合并提交**（合入原仓当前本地分支并 `git commit`，严禁 `git push`，完成后可点击「新建任务」继续迭代）、**新建本地分支**（原仓有未提交改动时的零触碰兜底 `fuga/<task-id>`，均附二次确认弹窗）和 **导出补丁（Export）** 按钮。
-  - 存在候选快照但质量未通过或任务未完成时，空闲任务的「更多操作」显示 **强制导出（--force）** 红色按钮，点击会弹出飞书原生二次确认框。完成和强制导出卡均在按钮前展示质量和验证结论。没有控制台链接时，可在运行 Fuga 的主机上查阅该任务产物。
-  - 同一次本地提交优先更新原卡，异步更新失败时用文本兜底。已有回执时只同步刷新主进度卡。独立交付或未能回执时保留交付提醒。
-  - **防误触保护**：每张卡片绑定发卡时的状态序号，若任务已继续推进，再点击历史旧卡片按钮或提交旧卡忽略表单都会自动拦截、弹过期 Toast 并移除旧卡片控件。
-
-旧 Diff、验证日志和交付报告预览入口会提示已停用。在「任务列表」打开任务可查看结论。详细差异、验证日志和交付报告可通过 Web 控制台或本机任务产物查看。
-
-#### 在飞书讨论并确认需求
-
-飞书通道开启时默认提供需求讨论。完成 §6.3 的单聊权限和事件订阅后，按 §3.1 配置 `remote.feishu.discussion`。默认使用 Codex CLI 0.174.0 或以上版本，模型为 `gpt-6.3-astra`，推理档位为 `high`。服务账号需要可用的 Codex 登录或 API 凭据及模型访问权限。改用 `claude` 时，通过服务环境提供 `ANTHROPIC_API_KEY`。
-
-使用 Pi 1.10.0 及以上版本讨论时，在 `agents.json` 的 `discussion` 或 `design-qa` 填写下列对象。也兼容旧格式 `provider/模型ID`。示例使用本机 Magpie 的 CodeFree 路由，按你的 Pi 注册表调整。
+在全局 `~/.fuga/config.json` 中配置 `remote.channels` 与 `remote.allowed_repos`（推荐使用 `"env:VAR"` 引用密钥）：
 
 ```json
-{"cli":"pi","provider":"magpie","model":"codefree/DeepSeek-V4.1-Flash-1017-TokenPlan","effort":"low"}
+{
+  "remote": {
+    "console_base_url": "http://<your-tailscale-ip>:7788",
+    "allowed_repos": {
+      "fuga": "~/workspace/fuga"
+    },
+    "discussion": {
+      "enabled": true,
+      "context_paths": {
+        "fuga": ["docs/PRD.md", ".ket/rules/**"]
+      }
+    },
+    "channels": [
+      {
+        "id": "feishu-main",
+        "type": "feishu",
+        "enabled": true,
+        "default_notify": true,
+        "allowlist": {
+          "users": ["ou_xxxxxxxx"],
+          "chats": []
+        },
+        "feishu": {
+          "app_id": "cli_xxxxxxxx",
+          "app_secret": "env:FEISHU_APP_SECRET",
+          "notify_chat_id": ""
+        }
+      }
+    ]
+  }
+}
 ```
 
-使用 Pi 时，讨论和设计问答只加载 Pi 的 `models.json`（默认位于 `~/.pi/agent`，可用 `PI_CODING_AGENT_DIR` 指定目录），需要该注册表能独立完成鉴权。禁用工具、扩展、MCP 和会话保存。修改配置后重启服务。开发和评审仍各自读取对应配置。
-
-`context_paths` 默认留空，模型只接收讨论内容。可为已登记的仓库别名配置相对路径，例如 `"fuga": ["docs/PRD.md", ".ket/rules/**"]`。以 `/**` 结尾的路径允许读取该子树。
-
-1. 只有一个授权仓库时，直接在单聊发需求。第一条需求会保存并触发分析，确认前不创建工作区。多个仓库时，先点「新建任务」选择仓库，选好后再发需求。也可选择「快速创建」。配置会话白名单时，发“新建任务”取得入口。
-2. **直接在飞书聊天框对话。** 例如发送“接入 agy CLI”，收到问题后回复“是 Google Antigravity CLI，按 Codex 的功能验收”。也可以发“按建议整理”或“生成草稿”先看方案。发“完成这个任务”只会请求整理或展示草稿。若仍有待决问题，继续回答，或手动编辑并说明取舍。
-   - 发“查看草稿”打开操作卡，可编辑、调整配置或暂存。暂存后从「任务列表」→「查看讨论」→「继续讨论」恢复。引用回复只接受最新讨论消息，重启后请直接发消息。
-   - 缺少验证命令时，在「调整配置」填写并保存。设置、重试与启动结果优先更新原卡，失败后补发。放弃草稿只需确认一次。提示“本轮未核对仓库资料”表示本轮仅依据讨论内容分析。
-3. 在最新版卡片末页点击「确认需求并启动」。若基线移动，请在「调整配置」中固定原提交或保存新基线，再确认新版。建单回执显示任务号，研发进度随后从同一单聊推送。原会话路由缺失或授权撤销时，通知不会改发到全局通知群。
-4. 分析失败时可查看草稿并手动编辑，或修正讨论 Agent 的登录或模型配置后重试。建单结果待核对时，保留 `~/.fuga/discussions` 中的本机记录，并用任务号核对任务列表与状态。将 `remote.feishu.discussion.enabled` 设为 `false` 后重启，可回到直接建单菜单。回滚时保留已落盘任务、通知游标和待核对记录。
-
-启用前请按 [PRD 的发布验证](PRD.md#需求讨论发布验证)演练。
+- **运行期静默**：任务处于 `RUNNING` 自动推进期间，飞书保持静默；仅在 `WAITING_USER`、`FAILED`、`COMPLETED` 及本地提交完成时推送 Card 2.0 通知卡（验证事件仅展示固定中文结论，不泄露原始日志）。
+- **门铃交互**：在飞书单聊发送任意消息或点击任意菜单，机器人统一返回带 5 分钟单次免密跳转链接的「工作台传送门卡」；通知卡仅保留零输入的确定性快捷拍板（确认设计进入开发 / 合入本地分支 / 中止任务 / 刷新）与陈旧卡片自动刷新。
 
 ### 6.5 优雅停机与 macOS `launchd` 托管示例
 
@@ -559,10 +512,8 @@ Fuga 使用飞书 WebSocket 长连接收发消息与卡片回调，**无需公�
 
   <key>EnvironmentVariables</key>
   <dict>
-    <!-- 可选：通过环境变量注入飞书凭据，避免明文写入 ~/.fuga/config.json -->
-    <!-- <key>FUGA_FEISHU_APP_ID</key><string>cli_xxx</string> -->
-    <!-- <key>FUGA_FEISHU_APP_SECRET</key><string>xxx</string> -->
-    <!-- <key>FUGA_FEISHU_NOTIFY_CHAT_ID</key><string>oc_xxx</string> -->
+    <!-- 可选：通过环境变量注入渠道密钥，避免明文写入 ~/.fuga/config.json -->
+    <!-- <key>FEISHU_APP_SECRET</key><string>xxx</string> -->
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
@@ -603,7 +554,8 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.fuga.serve.plist
 ```text
 ~/.fuga/runs/<task-id>/
   task.md            # 任务目标、不做事项、验收清单与验证命令
-  decision.md        # 可选：人工补充的架构决策与约束
+  decision.md        # 可选：人工补充的架构决策与约束（触发重新设计）
+  guidance.md        # 可选：代码级人工修复指引（仅从 dev 恢复，保留已确认设计稿）
   state.json         # 任务状态、模型身份、修订计数、证据绑定与耗时/用量
   events.jsonl       # 按时间顺序记录的状态跃迁事件流
   repo/              # detached git worktree 隔离工作区（子进程注入 GIT_CONFIG 禁 push）
@@ -643,7 +595,7 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.fuga.serve.plist
 
 **Q5：飞书菜单没反应或提示“远程遥控未启用”？**
 
-这是安全默认策略（Fail-Closed）：`remote.feishu.allowed_open_ids` 为空时，菜单和卡片点击均会被拒绝（仅保留出站通知）。请从 `fuga serve` 本地终端日志复制你的 `open_id` 填入全局 `~/.fuga/config.json` 后重启服务。
+这是安全默认策略（Fail-Closed）：`remote.channels[].allowlist.users` 为空时，菜单和卡片点击均会被拒绝（仅保留出站通知）。请从 `fuga serve` 本地终端日志复制你的 `open_id` 填入全局 `~/.fuga/config.json` 后重启服务。
 
 **Q6：`fuga serve --listen 0.0.0.0:7788` 启动失败并返回退出码 `2`？**  
-非回环监听必须通过 `FUGA_SERVE_TOKEN` 或权限严格为 `0600`（且非软链接）的 `--token-file` 提供至少 16 字节的令牌。运行 `chmod 600 ~/.fuga/serve.token` 后重试。
+非回环监听必须通过 `FUGA_SERVE_TOKEN` 或权限严格为 `0600`（且非软链接）的 `--token-file` 提供至少 16 字节的令牌。首次使用可显式传 `--init-token` 自动生成，或运行 `chmod 600 ~/.fuga/serve.token` 后重试。

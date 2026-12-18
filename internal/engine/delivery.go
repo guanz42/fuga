@@ -82,7 +82,8 @@ func (e *Engine) Ignore(taskID, reportAttemptID, findingID, reason string) (stat
 	}
 	upstreamChanged := cur.TaskSpec != st.Hashes.TaskSpec ||
 		cur.DecisionMD != st.Hashes.DecisionMD ||
-		cur.DesignMD != st.Hashes.DesignMD
+		cur.DesignMD != st.Hashes.DesignMD ||
+		(review.Stage == state.StageReview && cur.GuidanceMD != st.Hashes.GuidanceMD)
 	if upstreamChanged || (dirty && review.Stage == state.StageReview) {
 		return st, newSafetyErr(CodeResumeRequired, "review inputs changed; resume before issuing a disposition", nil)
 	}
@@ -542,6 +543,162 @@ func (e *Engine) updateDecision(taskID, feedback string, target *DesignTarget) (
 		return st, fmt.Errorf("rename temp decision.md: %w", err)
 	}
 	return st, nil
+}
+
+// SteerOptions configures human-authorized code-level steering and forward-fix recovery.
+type SteerOptions struct {
+	Guidance           string
+	IncludeTestFailure bool
+	GrantRevision      bool
+}
+
+// SteerTask atomically appends code-level human guidance (plus any active code-review blockers or
+// local test failure excerpt) to <task-dir>/guidance.md without invalidating an approved design.md,
+// and optionally grants +1 human-authorized code revision round (audited in events.jsonl).
+func (e *Engine) SteerTask(taskID string, opts SteerOptions) (state.TaskState, error) {
+	taskDir, st, lock, err := e.openDeliveryTask(taskID, "steer")
+	if err != nil {
+		return st, err
+	}
+	defer lock.Release()
+
+	if mergedWorktreeRemoved(taskDir, st) {
+		return st, newSafetyErr(CodeStageBlocked,
+			"task worktree was removed after local merge; initialize a new task to continue", nil)
+	}
+	if _, err := state.ReconcileEvents(taskDir, st); err != nil {
+		return st, err
+	}
+
+	note := strings.TrimSpace(opts.Guidance)
+	var openFindingsJSON string
+	if cr := st.Evidence.CodeReview; cr != nil && cr.ReportPath != "" && filepath.IsLocal(cr.ReportPath) {
+		if len(remainingOpenBlocking(&st, state.StageReview, cr)) > 0 {
+			raw := extractOpenFindingsJSON(filepath.Join(taskDir, cr.ReportPath), &st, state.StageReview, cr)
+			if raw != "" && raw != "[]" {
+				openFindingsJSON = raw
+			}
+		}
+	}
+
+	var testLogTail string
+	if opts.IncludeTestFailure && st.Evidence.Test != nil && !st.Evidence.Test.IsPassed() {
+		testLogTail = readSafeTestTail(taskDir, st.Evidence.Test.LogPath, 4096)
+	}
+
+	if note == "" && openFindingsJSON == "" && testLogTail == "" {
+		return st, newUsageErr(CodeInvalidInput, "guidance text or active review blocker / test failure is required", nil)
+	}
+
+	guidancePath := filepath.Join(taskDir, "guidance.md")
+	var existing string
+	if data, rerr := os.ReadFile(guidancePath); rerr == nil {
+		existing = strings.TrimRight(string(data), "\n")
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return st, fmt.Errorf("read guidance.md: %w", rerr)
+	}
+
+	var next strings.Builder
+	if existing != "" {
+		next.WriteString(existing)
+		next.WriteString("\n\n")
+	}
+	fmt.Fprintf(&next, "## 人工修复指导 (%s)\n", e.opts.Now().Format(time.RFC3339))
+	if note != "" {
+		next.WriteString("\n")
+		next.WriteString(note)
+		next.WriteString("\n")
+	}
+	if openFindingsJSON != "" {
+		next.WriteString("\n### 待修复的阻塞代码评审项\n\n```json\n")
+		next.WriteString(strings.TrimSpace(openFindingsJSON))
+		next.WriteString("\n```\n")
+	}
+	if testLogTail != "" {
+		next.WriteString("\n### 上一轮本地验证失败日志摘录\n\n```text\n")
+		next.WriteString(strings.TrimSpace(testLogTail))
+		next.WriteString("\n```\n")
+	}
+
+	if err := writeAtomicText(guidancePath, next.String()); err != nil {
+		return st, fmt.Errorf("write guidance.md: %w", err)
+	}
+
+	if opts.GrantRevision && st.CheckpointSHA != "" {
+		if st.CodeRevisionCount >= st.MaxRevisions {
+			st.MaxRevisions = st.CodeRevisionCount + 1
+		}
+		st.CodeRevisionCount++
+		st.Version++
+	}
+	if minCalls := st.AgentCallsUsed + 2; st.MaxAgentCalls < minCalls {
+		st.MaxAgentCalls = minCalls
+	}
+
+	summary := fmt.Sprintf("recorded guidance.md (rev %d/%d, calls %d/%d)",
+		st.CodeRevisionCount, st.MaxRevisions, st.AgentCallsUsed, st.MaxAgentCalls)
+	if err := e.commitState(taskDir, &st, "human_steered", state.ReasonHumanSteered, state.StageDev, summary); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+func writeAtomicText(targetPath, content string) error {
+	tmpPath := targetPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func readSafeTestTail(taskDir, rel string, maxBytes int64) string {
+	rel = strings.TrimSpace(rel)
+	if rel == "" || !filepath.IsLocal(rel) {
+		return ""
+	}
+	root, err := filepath.EvalSymlinks(taskDir)
+	if err != nil {
+		return ""
+	}
+	p := filepath.Join(root, rel)
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return ""
+	}
+	if local, rerr := filepath.Rel(root, resolved); rerr != nil || !filepath.IsLocal(local) {
+		return ""
+	}
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		return ""
+	}
+	if int64(len(data)) > maxBytes {
+		data = data[int64(len(data))-maxBytes:]
+	}
+	return string(data)
 }
 
 func (e *Engine) openDeliveryTask(taskID, command string) (string, state.TaskState, *TaskLock, error) {

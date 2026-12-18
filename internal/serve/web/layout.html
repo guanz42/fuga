@@ -3,36 +3,73 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0E1015" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#F1EADC" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Fuga">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="apple-touch-icon" href="/static/icon.svg">
   <title>Fuga · 移动交付工作台</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body data-page="{{.Page}}" data-csrf="{{.CSRFToken}}">
   <header class="topbar">
     <a class="brand-link" href="/">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M5 4H19V7H8V11H16V14H8V20H5V4Z" fill="currentColor"/>
-        <path d="M11 9.5H19V12H13.5V16.5H11V9.5Z" fill="var(--brand)"/>
+      <svg width="26" height="26" viewBox="0 0 128 128" fill="none" aria-hidden="true" class="brand-mark">
+        <rect width="128" height="128" rx="28" fill="#0E1015"/>
+        <g transform="translate(14 14)">
+          <path fill="#E8B66A" d="M10 85V40C10 22 22 10 41 10H94L81 27H43C32 27 27 33 27 43V66Z"/>
+          <path fill="#F1EADC" d="M37 91V57C37 45 45 37 57 37H79L66 54H59Q54 54 54 60V72Z"/>
+        </g>
       </svg>
       <span class="brand-name">Fuga</span>
       <span class="brand-sub">多声部协作，一人定音</span>
     </a>
-    {{if .ShowLogout}}
-      <form method="post" action="/logout" style="margin:0">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-        <button type="submit" class="btn btn-sm">退出登录</button>
-      </form>
+    {{if ne .Page "login"}}
+    <div class="topbar-actions">
+      <span id="global-live-dot" class="live-dot" title="实时事件通道">在线</span>
+      {{if ne .Page "new"}}
+        <a href="/new" class="btn btn-sm btn-primary">＋ 新建</a>
+      {{end}}
+      {{if .ShowLogout}}
+        <button type="button" class="btn btn-sm" id="open-pair-btn" title="生成手机桌面 PWA 6 位配对码">配对</button>
+        <form method="post" action="/logout" style="margin:0">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <button type="submit" class="btn btn-sm">退出登录</button>
+        </form>
+      {{end}}
+    </div>
     {{end}}
   </header>
 
   <main class="container">
     {{if eq .Page "index"}}
       {{template "index" .}}
+    {{else if eq .Page "new"}}
+      {{template "new" .}}
     {{else if eq .Page "login"}}
       {{template "login" .}}
     {{else}}
       {{template "detail" .}}
     {{end}}
   </main>
+
+  {{if and (ne .Page "login") .ShowLogout}}
+  <dialog id="pair-dialog" class="confirm-dialog">
+    <h3 style="margin-top:0">手机桌面 PWA 免令牌配对</h3>
+    <p class="muted" style="font-size:.86rem;margin-top:0">
+      在手机 Safari / Chrome 打开本工作台地址并选择<strong>「添加到主屏幕」</strong>，首次启动输入下方 6 位一次性配对码即可建立 30 天安全会话：
+    </p>
+    <div class="pin-display mono" id="pair-pin-code">------</div>
+    <div class="muted mono" id="pair-pin-meta" style="text-align:center;font-size:.8rem;margin-top:4px">点击刷新生成 5 分钟单次配对码</div>
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="pair-refresh-btn">重新生成</button>
+      <button type="button" class="btn btn-primary" id="pair-close-btn">完成</button>
+    </div>
+  </dialog>
+  {{end}}
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>

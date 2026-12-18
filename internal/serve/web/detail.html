@@ -4,67 +4,200 @@
   {{if not .Detail.Discussion}}<span id="live-status" class="live-dot">连接实时事件…</span>{{end}}
 </div>
 
-<section class="hero-card">
+<section class="hero-card" id="task-hero" data-task-status="{{.Detail.State.TaskStatus}}" data-transition-seq="{{.Detail.State.TransitionSeq}}">
+  <div class="task-eyebrow">
+    {{if .Detail.RepoAlias}}<span class="repo-tag mono">{{.Detail.RepoAlias}}</span>{{end}}
+    <span class="muted mono" style="font-size:.76rem">{{.Detail.TaskID}}{{if gt .Detail.State.TransitionSeq 0}} · #{{.Detail.State.TransitionSeq}}{{end}}</span>
+  </div>
   <h1 class="hero-title">{{if .Detail.State.Title}}{{.Detail.State.Title}}{{else}}{{.Detail.TaskID}}{{end}}</h1>
   <div class="badges">
     <span class="badge st-{{.Detail.State.TaskStatus}}">{{taskStatus .Detail.State.TaskStatus}}</span>
     <span class="badge q-{{.Detail.State.QualityStatus}}">质量：{{qualityStatus .Detail.State.QualityStatus}}</span>
     <span class="badge" style="color:var(--muted);border-color:var(--border)">{{stage .Detail.State.CurrentStage}}</span>
   </div>
+
+  {{if .Detail.StageTimeline}}
+  <div class="stage-track" aria-label="研发阶段轨">
+    {{range .Detail.StageTimeline}}
+      <div class="stage-step st-step-{{.Status}}" title="{{.Executor}}">
+        <span class="step-dot"></span>
+        <span class="step-name">{{stage .Stage}}</span>
+      </div>
+    {{end}}
+  </div>
+  {{end}}
+
+  <div class="pulse-strip hero-pulse" id="detail-pulse-banner" {{if not .Detail.ActivityPulse}}style="display:none"{{end}}>
+    <span class="pulse-dot"></span>
+    <span id="detail-pulse-text">{{with .Detail.ActivityPulse}}{{.Activity}}{{end}}</span>
+    <span class="muted mono" id="detail-pulse-meta">{{with .Detail.ActivityPulse}}· {{.ToolCalls}} 次工具 · {{.ElapsedSec}}s{{end}}</span>
+  </div>
+
   <div class="hero-verdict">
     {{if .Detail.Discussion}}
-      需求讨论进行中（{{discussionPhase .Detail.Discussion.Phase}} · {{.Detail.Discussion.Inputs}} 条输入{{if .Detail.Discussion.Version}} · 草稿 v{{.Detail.Discussion.Version}}{{end}}）。请回到发起讨论的移动端单聊继续沟通或确认启动。
+      需求规格梳理中（{{discussionPhase .Detail.Discussion.Phase}} · {{.Detail.Discussion.Inputs}} 条输入{{if .Detail.Discussion.Version}} · 草稿 v{{.Detail.Discussion.Version}}{{end}}）。可直接在下方继续对话、微调规格并一键启动研发。
     {{else if .Detail.State.Evidence.Delivery}}
       已在本地分支 <code class="mono">{{.Detail.State.Evidence.Delivery.Branch}}</code> 完成提交（<code class="mono">{{shortSHA .Detail.State.Evidence.Delivery.CommitSHA}}</code>，绝未执行 push）。
     {{else if .IsDesignPause}}
-      设计评审已完成，等待你审阅设计稿后拍板进入开发，或提交修改意见重写设计。
+      独立设计评审已通过，请审阅下方设计稿，随时向「设计副驾驶」追问或暂存修改清单，确认无误后拍板进入开发。
+    {{else if .IsReviewBlocked}}
+      代码评审存在未清零阻塞项并已达自动修订上限。你可以对照代码上下文补充修复指引（保留设计稿交回开发），或核实后标记忽略。
+    {{else if .IsTestFailedPause}}
+      本地工程验证命令未通过。请查看下方失败日志摘要，可一键附带日志交回开发 Agent 修复。
     {{else if .CanDeliver}}
-      当前快照已通过评审与验证，待你审阅 Diff 后决定本地合并、新建分支或导出补丁。
+      当前快照已通过独立评审、本地验证与补丁校验，请核对下方本地分支预检后决定合入或新建分支。
     {{else if eq .Detail.State.TaskStatus "RUNNING"}}
-      任务正在执行「{{stage .Detail.State.CurrentStage}}」阶段（{{processState .Detail.State.ProcessState}}）。
+      任务正在隔离工作区执行「{{stage .Detail.State.CurrentStage}}」阶段（{{processState .Detail.State.ProcessState}}），关键决策点将自动通知。
     {{else if eq .Detail.State.TaskStatus "FAILED"}}
-      任务已终止或失败，请先查看评审与验证证据再决定恢复策略。
+      任务已终止或失败，请先核对下方评审与验证证据，可补充人工指引修复或恢复执行。
     {{else}}
-      任务处于「{{taskStatus .Detail.State.TaskStatus}}」状态，请核对下方证据与待处置事项。
+      任务处于「{{taskStatus .Detail.State.TaskStatus}}」状态，请核对下方待处置事项与证据。
     {{end}}
   </div>
 </section>
 
 {{if .Detail.Discussion}}
-<div class="card">
-  <p class="muted" style="margin:0">需求讨论正文仅保存在本机并限于原授权单聊查阅。<a href="/tasks/{{.Detail.TaskID}}" style="color:var(--brand)">刷新讨论进度</a></p>
+<div id="embedded-studio-mount" data-draft-id="{{.Detail.TaskID}}" data-csrf="{{.CSRFToken}}">
+  <div class="card">
+    <p class="muted" style="margin:0 0 10px">正在连接需求工作台…</p>
+    <a class="btn btn-primary" href="/new?draft={{.Detail.TaskID}}">在全屏需求工作台中打开</a>
+  </div>
 </div>
+<script src="/static/console.js"></script>
+<script src="/static/studio.js"></script>
 {{else}}
 
 <nav class="tabs" id="detail-tabs" role="tablist" aria-label="任务视图">
   <button type="button" class="tab-btn active" data-tab="overview">概览与决策</button>
-  <button type="button" class="tab-btn" data-tab="diff">Diff 审阅</button>
+  <button type="button" class="tab-btn" data-tab="diff">Diff 审阅{{with .Detail.DiffStat}} ({{.Files}}){{end}}</button>
   <button type="button" class="tab-btn" data-tab="evidence">设计与证据</button>
   <button type="button" class="tab-btn" data-tab="stream">实时流</button>
 </nav>
 
-<!-- Tab 1: Overview & Triage -->
+<!-- Tab 1: Overview & State-Adaptive Triage -->
 <section class="tab-panel active" id="panel-overview" data-panel="overview">
-  <div class="card">
-    <h3>核心指标 <span class="muted mono" style="font-size:.78rem">{{.Detail.TaskID}} · #{{.Detail.State.TransitionSeq}}</span></h3>
-    <div class="metric-grid">
-      <div class="metric"><div class="metric-label">当前阶段</div><div class="metric-value">{{stage .Detail.State.CurrentStage}}</div></div>
-      <div class="metric"><div class="metric-label">进程状态</div><div class="metric-value">{{processState .Detail.State.ProcessState}}{{if .ActiveJob}}（托管中）{{end}}</div></div>
-      <div class="metric"><div class="metric-label">修订轮次</div><div class="metric-value mono">设计 {{.Detail.State.DesignRevisionCount}}/{{.Detail.State.MaxRevisions}} · 代码 {{.Detail.State.CodeRevisionCount}}/{{.Detail.State.MaxRevisions}}</div></div>
-      <div class="metric"><div class="metric-label">模型调用</div><div class="metric-value mono">{{.Detail.State.AgentCallsUsed}}/{{.Detail.State.MaxAgentCalls}}</div></div>
-      {{if .Detail.State.CheckpointSHA}}
-      <div class="metric"><div class="metric-label">检查点快照</div><div class="metric-value mono">{{shortSHA .Detail.State.CheckpointSHA}}</div></div>
-      {{end}}
-      {{with .Detail.State.DiscussionSource}}
-      <div class="metric"><div class="metric-label">需求来源</div><div class="metric-value">讨论已确认 v{{.Version}}</div></div>
-      {{end}}
-      {{with .Detail.State.Models.Design}}<div class="metric"><div class="metric-label">设计 Agent</div><div class="metric-value mono">{{.CLI}} / {{.ActualModel}}</div></div>{{end}}
-      {{with .Detail.State.Models.DesignReview}}<div class="metric"><div class="metric-label">设计评审 Agent</div><div class="metric-value mono">{{.CLI}} / {{.ActualModel}}</div></div>{{end}}
-      {{if .Detail.State.Models.Dev}}<div class="metric"><div class="metric-label">开发 Agent</div><div class="metric-value mono">{{.Detail.State.Models.Dev.CLI}} / {{.Detail.State.Models.Dev.ActualModel}}</div></div>{{end}}
-      {{if .Detail.State.Models.Review}}<div class="metric"><div class="metric-label">代码评审 Agent</div><div class="metric-value mono">{{.Detail.State.Models.Review.CLI}} / {{.Detail.State.Models.Review.ActualModel}}</div></div>{{end}}
-      <div class="metric"><div class="metric-label">更新时间</div><div class="metric-value mono">{{.Detail.State.UpdatedAt}}</div></div>
+
+  {{if .IsDesignPause}}
+  <div class="card accent-card-awaiting">
+    <h3>
+      <span>待审阅设计稿（design.md）</span>
+      <button type="button" class="btn btn-sm" id="overview-design-raw-toggle">源码 / 排版</button>
+    </h3>
+    <div id="overview-design-toc" class="md-toc" style="display:none"></div>
+    <div id="overview-design-reader" class="md-prose muted">正在加载设计文档…</div>
+  </div>
+
+  {{if .ActionsEnabled}}
+  <div class="card" id="design-copilot-card" data-task="{{.Detail.TaskID}}" data-csrf="{{.CSRFToken}}">
+    <h3>
+      <span>设计副驾驶 · 追问与修改清单</span>
+      <span class="muted mono" id="copilot-quota-badge" style="font-size:.76rem"></span>
+    </h3>
+    <p class="muted" style="font-size:.84rem;margin:0 0 10px">
+      对架构方案有疑问或调整想法？在下方提问，副驾驶将结合设计稿解答并自动提取可执行的修改条目；确认清单后一键触发重新设计。
+    </p>
+    <div id="copilot-turns" class="copilot-turns"></div>
+    <form id="copilot-ask-form" class="copilot-ask-row">
+      <input type="text" id="copilot-question-input" placeholder="例如：高并发下锁粒度是否会阻塞读请求？建议改用 RWMutex…" maxlength="1500" required>
+      <button type="submit" class="btn btn-sm btn-primary" id="copilot-ask-btn">提问</button>
+    </form>
+    <label class="muted" style="display:inline-flex;align-items:center;gap:6px;font-size:.8rem;margin-top:6px">
+      <input type="checkbox" id="copilot-autostage" checked> 自动将回答中的修改建议加入下方待改清单
+    </label>
+
+    <div class="copilot-notes-box">
+      <div class="section-label" style="margin-bottom:6px">待提交的设计修改清单（写入 decision.md）</div>
+      <div id="copilot-notes-list" class="copilot-notes-list"></div>
+      <div class="copilot-note-add">
+        <input type="text" id="copilot-manual-note" placeholder="手动添加一条明确的设计修改要求…" maxlength="600">
+        <button type="button" class="btn btn-sm" id="copilot-add-note-btn">＋ 添加</button>
+      </div>
+      <div class="dialog-actions" style="margin-top:10px">
+        <button type="button" class="btn btn-primary" id="copilot-submit-notes-btn" disabled>提交清单并重写设计</button>
+      </div>
     </div>
   </div>
+  {{end}}
+  {{end}}
+
+  {{if and .ActionsEnabled .IsReviewBlocked}}
+  <div class="card accent-card-risk">
+    <h3>人工介入指引开发修复（保留已确认设计稿）</h3>
+    <p class="muted" style="font-size:.85rem;margin:0 0 10px">
+      补充你的修复思路或边界约束（写入 <code>guidance.md</code>），系统将自动授权 <strong>+1 轮代码修订</strong> 并直接从「代码开发」阶段继续，不会推翻已确认的设计稿。
+    </p>
+    <form id="steer-review-form" class="form-stack" data-task="{{.Detail.TaskID}}">
+      <textarea name="guidance" rows="3" placeholder="告诉开发 Agent 如何修复下方阻塞项（例如：按评审建议加锁，但保持公开函数签名不变）…" required></textarea>
+      <div class="dialog-actions" style="margin-top:4px">
+        <button type="submit" class="btn btn-primary">授权 +1 轮修订并交回开发修复</button>
+      </div>
+    </form>
+  </div>
+  {{end}}
+
+  {{if and .ActionsEnabled .IsTestFailedPause}}
+  <div class="card accent-card-failed">
+    <h3>本地工程验证未通过 · 一键排障修复</h3>
+    <div id="overview-testlog-tail" class="muted" style="margin-bottom:10px;font-size:.84rem">正在读取验证失败日志尾部…</div>
+    <form id="steer-test-form" class="form-stack" data-task="{{.Detail.TaskID}}">
+      <input type="hidden" name="include_test_failure" value="true">
+      <textarea name="guidance" rows="2" placeholder="可选：补充排障提示（留空也将自动附带上方失败日志交回开发 Agent 修复）…"></textarea>
+      <div class="dialog-actions" style="margin-top:4px">
+        <button type="button" class="btn" data-inline-resume="test">仅重跑验证命令</button>
+        <button type="submit" class="btn btn-primary">附带失败日志交回开发修复</button>
+      </div>
+    </form>
+  </div>
+  {{end}}
+
+  {{if .Detail.State.Evidence.Delivery}}
+  <div class="card accent-card-passed">
+    <h3>本地提交已完成 · 可继续迭代</h3>
+    <p style="font-size:.88rem;margin:0 0 12px">
+      补丁已安全写入本地分支 <code class="mono">{{.Detail.State.Evidence.Delivery.Branch}}</code>（提交 <code class="mono">{{shortSHA .Detail.State.Evidence.Delivery.CommitSHA}}</code>，严禁且未执行远端 push）。
+    </p>
+    <a class="btn btn-primary" href="/new?repo={{.Detail.RepoAlias}}&source={{.Detail.TaskID}}">＋ 基于此仓库最新提交继续新建任务</a>
+  </div>
+  {{else if and .ActionsEnabled .CanDeliver}}
+  <div class="card accent-card-passed" id="delivery-preflight-card">
+    <h3>本地 Git 交付预检 <span class="muted mono" style="font-size:.76rem">严禁 git push</span></h3>
+    {{with .Detail.DeliveryReadiness}}
+      <div class="metric-grid" style="margin-bottom:10px">
+        <div class="metric"><div class="metric-label">原仓当前分支</div><div class="metric-value mono">{{if .Detached}}游离 HEAD{{else if .Branch}}{{.Branch}}{{else}}未知{{end}}</div></div>
+        <div class="metric"><div class="metric-label">原仓工作区</div><div class="metric-value">{{if .Clean}}干净无改动{{else}}存在未提交改动{{end}}</div></div>
+        <div class="metric"><div class="metric-label">补丁合并预检</div><div class="metric-value">{{if .CanMergeCleanly}}可直接无冲突合入{{else}}建议新建本地分支{{end}}</div></div>
+      </div>
+      {{if not .CanMergeCleanly}}
+        <div class="alert-banner alert-warn" style="margin-bottom:10px">
+          原仓当前状态不适合直接合入当前分支（{{.Reason}}）。推荐使用<strong>「新建本地分支提交」</strong>，既不丢失任务成果，也不破坏原仓现场。
+        </div>
+      {{end}}
+    {{end}}
+    <details class="advanced-box">
+      <summary>自定义本地分支名或 Commit Message（选填）</summary>
+      <form id="custom-commit-form" class="form-stack" style="margin-top:10px">
+        <div class="grid-2">
+          <div>
+            <label class="field-label">提交方式</label>
+            <select name="new_branch" id="custom-commit-mode">
+              <option value="false" {{if or (not .Detail.DeliveryReadiness) .Detail.DeliveryReadiness.CanMergeCleanly}}selected{{end}}>合入原仓当前分支</option>
+              <option value="true" {{if and .Detail.DeliveryReadiness (not .Detail.DeliveryReadiness.CanMergeCleanly)}}selected{{end}}>新建本地分支提交</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">自定义新分支名（新建分支时生效）</label>
+            <input type="text" name="branch" placeholder="默认 fuga/{{.Detail.TaskID}}">
+          </div>
+        </div>
+        <label class="field-label">自定义 Commit Message（留空自动生成）</label>
+        <input type="text" name="message" placeholder="例如 feat(serve): standalone mobile workbench">
+        <div class="dialog-actions">
+          <button type="submit" class="btn btn-primary">按自定义参数执行本地提交</button>
+        </div>
+      </form>
+    </details>
+  </div>
+  {{end}}
 
   {{range .Detail.ActiveReviews}}
   {{$attemptID := .AttemptID}}
@@ -74,7 +207,7 @@
       <p class="corrupt">评审报告无法读取（{{.ReportPath}}）</p>
     {{else if .Findings}}
       {{range .Findings}}
-        <div class="finding-item">
+        <div class="finding-item" data-finding-id="{{.ID}}" data-finding-disp="{{.Disposition}}" data-finding-file="{{.Location.File}}" data-finding-line="{{.Location.Line}}">
           <div class="finding-head">
             <div class="badges">
               <span class="badge sev-{{.Severity}}">{{severity .Severity}}</span>
@@ -87,6 +220,7 @@
           </div>
           <div class="finding-claim">{{.Claim}}</div>
           {{if .Suggestion}}<div class="muted" style="font-size:.83rem">建议：{{.Suggestion}}</div>{{end}}
+          <div class="finding-diff-snippet" data-snippet-target></div>
           {{if and $.ActionsEnabled (eq .Disposition "OPEN")}}
             <form class="inline-ignore action-form" data-action="ignore" method="post" action="/api/tasks/{{$.Detail.TaskID}}/ignore">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
@@ -126,9 +260,30 @@
   </div>
   {{end}}
 
+  <div class="card">
+    <h3>核心指标 <span class="muted mono" style="font-size:.78rem">v{{.Detail.State.Version}} · #{{.Detail.State.TransitionSeq}}</span></h3>
+    <div class="metric-grid">
+      <div class="metric"><div class="metric-label">当前阶段</div><div class="metric-value">{{stage .Detail.State.CurrentStage}}</div></div>
+      <div class="metric"><div class="metric-label">进程状态</div><div class="metric-value">{{processState .Detail.State.ProcessState}}{{if .ActiveJob}}（托管中）{{end}}</div></div>
+      <div class="metric"><div class="metric-label">修订轮次</div><div class="metric-value mono">设计 {{.Detail.State.DesignRevisionCount}}/{{.Detail.State.MaxRevisions}} · 代码 {{.Detail.State.CodeRevisionCount}}/{{.Detail.State.MaxRevisions}}</div></div>
+      <div class="metric"><div class="metric-label">模型调用</div><div class="metric-value mono">{{.Detail.State.AgentCallsUsed}}/{{.Detail.State.MaxAgentCalls}}</div></div>
+      {{if .Detail.State.CheckpointSHA}}
+      <div class="metric"><div class="metric-label">检查点快照</div><div class="metric-value mono">{{shortSHA .Detail.State.CheckpointSHA}}</div></div>
+      {{end}}
+      {{with .Detail.State.DiscussionSource}}
+      <div class="metric"><div class="metric-label">需求来源</div><div class="metric-value">工作台草稿 v{{.Version}}</div></div>
+      {{end}}
+      {{with .Detail.State.Models.Design}}<div class="metric"><div class="metric-label">设计 Agent</div><div class="metric-value mono">{{.CLI}} / {{.ActualModel}}</div></div>{{end}}
+      {{with .Detail.State.Models.DesignReview}}<div class="metric"><div class="metric-label">设计评审 Agent</div><div class="metric-value mono">{{.CLI}} / {{.ActualModel}}</div></div>{{end}}
+      {{if .Detail.State.Models.Dev}}<div class="metric"><div class="metric-label">开发 Agent</div><div class="metric-value mono">{{.Detail.State.Models.Dev.CLI}} / {{.Detail.State.Models.Dev.ActualModel}}</div></div>{{end}}
+      {{if .Detail.State.Models.Review}}<div class="metric"><div class="metric-label">代码评审 Agent</div><div class="metric-value mono">{{.Detail.State.Models.Review.CLI}} / {{.Detail.State.Models.Review.ActualModel}}</div></div>{{end}}
+      <div class="metric"><div class="metric-label">更新时间</div><div class="metric-value mono">{{.Detail.State.UpdatedAt}}</div></div>
+    </div>
+  </div>
+
   {{if .ActionsEnabled}}
   <details class="card" id="actions" data-task="{{.Detail.TaskID}}" data-csrf="{{.CSRFToken}}">
-    <summary style="cursor:pointer;font-weight:600">高级控制（指定阶段恢复 / 手动忽略 / 强制导出 / 自定义提交）</summary>
+    <summary style="cursor:pointer;font-weight:600">高级控制（指定阶段恢复 / 手动忽略 / 强制导出）</summary>
     <div style="margin-top:12px" class="form-stack">
       <form class="action-form form-stack" data-action="resume" method="post" action="/api/tasks/{{.Detail.TaskID}}/resume">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -160,7 +315,10 @@
 <!-- Tab 2: Diff Review -->
 <section class="tab-panel" id="panel-diff" data-panel="diff">
   <div class="card">
-    <h3>候选补丁 Diff 审阅 <span id="diff-meta" class="muted mono" style="font-size:.78rem"></span></h3>
+    <h3>
+      <span>候选补丁 Diff 审阅 <span id="diff-meta" class="muted mono" style="font-size:.78rem"></span></span>
+      <button type="button" class="btn btn-sm" id="diff-wrap-toggle">自动折行</button>
+    </h3>
     <div id="diff-container" class="muted">切换到此页签时自动加载变更明细…</div>
   </div>
 </section>
@@ -191,14 +349,31 @@
   </div>
 
   <div class="card">
-    <h3>设计文档（design.md）</h3>
-    <div id="design-container" class="muted">加载设计文档…</div>
+    <h3>
+      <span>设计文档（design.md）</span>
+      <button type="button" class="btn btn-sm" id="evidence-design-raw-toggle">源码 / 排版</button>
+    </h3>
+    <div id="design-container" class="md-prose muted">加载设计文档…</div>
   </div>
+
+  {{if .Detail.GuidanceMarkdown}}
+  <div class="card">
+    <h3>人工开发修复指引（guidance.md）</h3>
+    <pre class="doc-block">{{.Detail.GuidanceMarkdown}}</pre>
+  </div>
+  {{end}}
+
+  {{if .Detail.DecisionMarkdown}}
+  <div class="card">
+    <h3>设计决策记录（decision.md）</h3>
+    <pre class="doc-block">{{.Detail.DecisionMarkdown}}</pre>
+  </div>
+  {{end}}
 
   {{if .Detail.DeliveryMarkdown}}
   <div class="card">
     <h3>交付报告（delivery.md）</h3>
-    <pre class="doc-block">{{.Detail.DeliveryMarkdown}}</pre>
+    <div class="md-prose" data-render-markdown>{{.Detail.DeliveryMarkdown}}</div>
   </div>
   {{end}}
 </section>
@@ -215,20 +390,26 @@
 <!-- Context-Aware Sticky Bottom Decision Dock -->
 <div class="sticky-dock" id="sticky-dock" data-task="{{.Detail.TaskID}}" data-csrf="{{.CSRFToken}}">
   <div class="sticky-dock-inner">
-    <span class="sticky-dock-hint">本地受控操作 · 严禁 push</span>
+    <span class="sticky-dock-hint">本地受控 · 严禁 push</span>
     {{if .ActiveJob}}
       <button type="button" class="btn btn-danger" data-quick-action="cancel" data-confirm-title="确认中止正在运行的任务？" data-confirm-text="将安全停止当前阶段子进程组并暂停任务，后续可随时恢复。">中止任务</button>
     {{else if .IsDesignPause}}
-      <button type="button" class="btn" id="open-decision-dialog">提交设计意见</button>
-      <button type="button" class="btn btn-primary" data-quick-action="resume" data-confirm-title="确认设计并进入开发？" data-confirm-text="将按当前 design.md 启动代码开发、评审与本地验证。">确认设计并进入开发</button>
+      <button type="button" class="btn" id="open-decision-dialog">直接写意见重写</button>
+      <button type="button" class="btn btn-primary" data-quick-action="resume" data-confirm-title="确认设计并进入开发？" data-confirm-text="将按当前 design.md 启动代码开发、独立评审与本地验证。">确认设计进入开发</button>
     {{else if .CanDeliver}}
       <button type="button" class="btn" data-quick-action="export">导出补丁</button>
       {{if not .Detail.State.Evidence.Delivery}}
-        <button type="button" class="btn" data-quick-action="commit_branch" data-confirm-title="确认新建本地分支提交？" data-confirm-text="将在原仓库创建本地分支 fuga/{{.Detail.TaskID}} 并提交（绝不执行 push）。">新建本地分支</button>
-        <button type="button" class="btn btn-primary" data-quick-action="commit_merge" data-confirm-title="确认本地合并提交？" data-confirm-text="将已校验补丁合入原仓库当前本地分支并执行 git commit（绝不执行 push）。">本地合并提交</button>
+        {{if and .Detail.DeliveryReadiness (not .Detail.DeliveryReadiness.CanMergeCleanly)}}
+          <button type="button" class="btn btn-primary" data-quick-action="commit_branch" data-confirm-title="确认新建本地分支提交？" data-confirm-text="将在原仓库创建本地分支 fuga/{{.Detail.TaskID}} 并提交（绝不执行 push）。">新建本地分支提交</button>
+        {{else}}
+          <button type="button" class="btn" data-quick-action="commit_branch" data-confirm-title="确认新建本地分支提交？" data-confirm-text="将在原仓库创建本地分支 fuga/{{.Detail.TaskID}} 并提交（绝不执行 push）。">新建本地分支</button>
+          <button type="button" class="btn btn-primary" data-quick-action="commit_merge" data-confirm-title="确认本地合并提交？" data-confirm-text="将已校验补丁合入原仓库当前本地分支{{with .Detail.DeliveryReadiness}}{{if .Branch}}（{{.Branch}}）{{end}}{{end}}并执行 git commit（绝不 push）。">合入本地{{with .Detail.DeliveryReadiness}}{{if .Branch}} {{.Branch}}{{end}}{{end}}</button>
+        {{end}}
+      {{else}}
+        <a class="btn btn-primary" href="/new?repo={{.Detail.RepoAlias}}&source={{.Detail.TaskID}}">＋ 继续新建任务</a>
       {{end}}
     {{else if or (eq .Detail.State.TaskStatus "WAITING_USER") (eq .Detail.State.TaskStatus "FAILED")}}
-      <button type="button" class="btn btn-primary" data-quick-action="resume" data-confirm-title="确认恢复任务执行？" data-confirm-text="将按最新状态与有效检查点恢复任务执行。">恢复任务</button>
+      <button type="button" class="btn btn-primary" data-quick-action="resume" data-confirm-title="确认恢复任务执行？" data-confirm-text="将按最新有效检查点与状态恢复任务执行。">恢复任务执行</button>
     {{end}}
   </div>
 </div>
@@ -256,5 +437,6 @@
 {{end}}
 
 <script src="/static/console.js"></script>
+<script src="/static/studio.js"></script>
 {{end}}
 {{end}}

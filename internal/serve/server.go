@@ -27,6 +27,7 @@ type Server struct {
 	discussion *DiscussionService
 	auth       *AuthPolicy
 	handoff    *HandoffManager
+	pairing    *PairingManager
 
 	// jobActive reports whether an in-process resume is running for a task.
 	jobActive func(taskID string) bool
@@ -85,6 +86,7 @@ func New(opts Options) (*Server, error) {
 		actions:  opts.Actions,
 		auth:     opts.Auth,
 		handoff:  handoff,
+		pairing:  NewPairingManager(),
 	}
 	if opts.Actions != nil {
 		srv.jobActive = opts.Actions.Jobs().IsActive
@@ -99,6 +101,9 @@ func New(opts Options) (*Server, error) {
 
 // Handoff returns the server's IM -> Mobile Web handoff ticket manager.
 func (s *Server) Handoff() *HandoffManager { return s.handoff }
+
+// Pairing returns the server's 6-digit PIN pairing manager for mobile / standalone PWA installation.
+func (s *Server) Pairing() *PairingManager { return s.pairing }
 
 // SetDiscussion enables read-only lifecycle views before the server starts.
 func (s *Server) SetDiscussion(d *DiscussionService) { s.discussion = d }
@@ -135,10 +140,17 @@ func (s *Server) Watcher() *Watcher { return s.watcher }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleRoot)
+	mux.HandleFunc("/new", s.handleNewTaskPage)
+	mux.HandleFunc("/manifest.webmanifest", s.handleManifest)
 	mux.HandleFunc("/login", s.handleLogin)
 	mux.HandleFunc("/logout", s.handleLogout)
 	mux.HandleFunc("/auth/handoff", s.handleAuthHandoff)
 	mux.HandleFunc("/tasks/", s.handleTaskPage)
+	mux.HandleFunc("/api/bootstrap", s.handleAPIBootstrap)
+	mux.HandleFunc("/api/auth/pair-pin", s.handleAPIPairPIN)
+	mux.HandleFunc("/api/events/stream", s.handleAPIGlobalStream)
+	mux.HandleFunc("/api/discussions", s.handleAPIDiscussions)
+	mux.HandleFunc("/api/discussions/", s.handleAPIDiscussionSubtree)
 	mux.HandleFunc("/api/tasks", s.handleAPITasks)
 	mux.HandleFunc("/api/tasks/", s.handleAPITaskSubtree)
 	mux.Handle("/static/", staticHandler())
@@ -170,9 +182,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		nextPath := safeNextPath(r.PostFormValue("next"))
 		cand := strings.TrimSpace(r.PostFormValue("token"))
-		if !subtleEqual(cand, s.auth.Token) {
+		authed := subtleEqual(cand, s.auth.Token) || (s.pairing != nil && s.pairing.Consume(cand))
+		if !authed {
 			s.auth.setCSRFCookie(w, r)
-			s.tmpl.renderLogin(w, http.StatusUnauthorized, nextPath, s.auth.CSRFToken, "令牌无效。")
+			s.tmpl.renderLogin(w, http.StatusUnauthorized, nextPath, s.auth.CSRFToken, "令牌无效（或 6 位配对码已失效/过期）。")
 			return
 		}
 		s.auth.setSessionCookie(w, r)
@@ -224,9 +237,26 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "任务列表无法读取", http.StatusInternalServerError)
 		return
 	}
+	if s.auth != nil && !s.auth.Loopback {
+		s.auth.setSessionCookie(w, r)
+	}
 	s.auth.setCSRFCookie(w, r)
 	csrf, showLogout := s.pageAuthView()
 	s.tmpl.renderIndex(w, tasks, csrf, showLogout)
+}
+
+func (s *Server) handleNewTaskPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "请求方式不受支持", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.auth != nil && !s.auth.Loopback {
+		s.auth.setSessionCookie(w, r)
+	}
+	s.auth.setCSRFCookie(w, r)
+	csrf, showLogout := s.pageAuthView()
+	s.tmpl.renderNew(w, csrf, showLogout)
 }
 
 func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +278,9 @@ func (s *Server) handleTaskPage(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "任务状态无法读取", http.StatusInternalServerError)
 		return
+	}
+	if s.auth != nil && !s.auth.Loopback {
+		s.auth.setSessionCookie(w, r)
 	}
 	s.auth.setCSRFCookie(w, r)
 	csrf, showLogout := s.pageAuthView()
@@ -348,7 +381,15 @@ func (s *Server) handleAPITaskSubtree(w http.ResponseWriter, r *http.Request) {
 		s.handleCommit(w, r, taskID)
 	case "decision":
 		s.handleDecision(w, r, taskID)
+	case "steer":
+		s.handleSteer(w, r, taskID)
+	case "design-copilot":
+		s.handleDesignCopilot(w, r, taskID, "")
 	default:
+		if strings.HasPrefix(parts[1], "design-copilot/") {
+			s.handleDesignCopilot(w, r, taskID, strings.TrimPrefix(parts[1], "design-copilot/"))
+			return
+		}
 		if strings.HasPrefix(parts[1], "attempts/") {
 			s.handleAttemptSubtree(w, r, taskID, strings.TrimPrefix(parts[1], "attempts/"))
 			return

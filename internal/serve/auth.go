@@ -95,7 +95,7 @@ func LoadServeToken(tokenFile string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("non-loopback listen requires FUGA_SERVE_TOKEN or a 0600 token file at %s", path)
+			return "", fmt.Errorf("non-loopback listen requires FUGA_SERVE_TOKEN or a 0600 token file at %s (pass --init-token to generate one)", path)
 		}
 		return "", fmt.Errorf("stat token file %s: %w", path, err)
 	}
@@ -117,6 +117,47 @@ func LoadServeToken(tokenFile string) (string, error) {
 		return "", fmt.Errorf("token file %s must contain a non-empty token of at least %d bytes", path, MinServeTokenBytes)
 	}
 	return tok, nil
+}
+
+// EnsureServeToken creates a 0600 random token file when missing, then validates via LoadServeToken.
+func EnsureServeToken(tokenFile string) (token, resolvedPath string, created bool, err error) {
+	if envTok := strings.TrimSpace(os.Getenv("FUGA_SERVE_TOKEN")); envTok != "" {
+		tok, lerr := LoadServeToken(tokenFile)
+		return tok, "", false, lerr
+	}
+	path := strings.TrimSpace(tokenFile)
+	if path == "" {
+		path, err = DefaultTokenFilePath()
+		if err != nil {
+			return "", "", false, err
+		}
+	}
+	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(filepath.Dir(path), 0o700); mkErr != nil {
+			return "", path, false, fmt.Errorf("create token directory: %w", mkErr)
+		}
+		var raw [32]byte
+		if _, rerr := rand.Read(raw[:]); rerr != nil {
+			return "", path, false, fmt.Errorf("generate token: %w", rerr)
+		}
+		f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if oerr != nil {
+			return "", path, false, fmt.Errorf("create token file %s: %w", path, oerr)
+		}
+		_, werr := f.WriteString(hex.EncodeToString(raw[:]) + "\n")
+		cerr := f.Close()
+		if werr != nil {
+			_ = os.Remove(path)
+			return "", path, false, werr
+		}
+		if cerr != nil {
+			_ = os.Remove(path)
+			return "", path, false, cerr
+		}
+		created = true
+	}
+	tok, err := LoadServeToken(path)
+	return tok, path, created, err
 }
 
 // AuthPolicy enforces loopback Host/Origin/CSRF defenses and non-loopback Bearer/cookie token
@@ -143,11 +184,23 @@ func NewAuthPolicy(loopback bool, token string) (*AuthPolicy, error) {
 	}, nil
 }
 
+func isPublicStaticAsset(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch r.URL.Path {
+	case "/static/app.css", "/static/icon.svg", "/manifest.webmanifest":
+		return true
+	default:
+		return false
+	}
+}
+
 // Wrap returns an http.Handler enforcing authentication and write CSRF/Host/Origin checks.
 func (a *AuthPolicy) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		usedCookieAuth := false
-		if !a.Loopback && r.URL.Path != "/login" && r.URL.Path != "/auth/handoff" {
+		if !a.Loopback && r.URL.Path != "/login" && r.URL.Path != "/auth/handoff" && !isPublicStaticAsset(r) {
 			ok, viaCookie := a.checkToken(r)
 			if !ok {
 				if shouldRedirectToLogin(r) {
@@ -298,7 +351,7 @@ func (a *AuthPolicy) setSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Name:     sessionCookieName,
 		Value:    a.Token,
 		Path:     "/",
-		MaxAge:   7 * 24 * 3600,
+		MaxAge:   30 * 24 * 3600,
 		HttpOnly: true,
 		Secure:   isSecureRequest(r),
 		SameSite: http.SameSiteStrictMode,
